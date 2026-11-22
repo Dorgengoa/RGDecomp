@@ -9,8 +9,8 @@
 
 ## Set up (once)
 
-1. Unzip `RogueGalaxyPC-1112b-win32.zip` to a folder you can write to, for example
-   `Documents\RogueGalaxyPC`. Don't use `Program Files`.
+1. Unzip `RogueGalaxyPC-1122a-win32.zip` (or the 64-bit `RogueGalaxyPC-1122a-win64.zip`) to a
+   folder you can write to, for example `Documents\RogueGalaxyPC`. Don't use `Program Files`.
 2. Copy your `.iso` into that folder, next to `Setup.exe`.
 3. Double-click `Setup.exe`. It checks the disc, unpacks it into a `data` folder and
    builds `rg-game.exe`. This takes a few minutes. When it says "All done", press Enter.

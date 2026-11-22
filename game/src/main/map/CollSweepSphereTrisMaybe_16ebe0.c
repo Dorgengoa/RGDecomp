@@ -14,7 +14,7 @@
 /*rgp*/
 
 s32 CollSweepSphereTrisMaybe_16ebe0(u8 *e, s32 n, Vec4 *a, Vec4 *b, s32 max, s32 *idx, Vec4 *hit, s32 sort, s32 mask)
-{ RG_VU0_FRAME;
+{ 
     Vec4 best __attribute__((aligned(16)));
     Vec4 tmax __attribute__((aligned(16)));
     Vec4 tmin __attribute__((aligned(16)));

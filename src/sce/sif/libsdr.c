@@ -25,7 +25,6 @@
 #define SDR_SID 0x80000701u
 #define SDR_CB_SID 0x80000704u
 
-#if RG_IOP_ORACLE /* RG_NATIVE_ONLY: no sdremote client (docs/NATIVE-ONLY.md) */
 static struct {
     int bound;
     uint32_t buf[16];
@@ -45,7 +44,6 @@ void sdr_reset(void)
     memset(&R, 0, sizeof R);
     R.cb_thread = -1;
 }
-#endif
 
 int sceSdRemoteInit(int unused)
 {
@@ -57,14 +55,12 @@ int sceSdRemoteInit(int unused)
         rg_iop_unconverted("sceSdRemoteInit", 0);
         return 0;
     }
-#if RG_IOP_ORACLE
     sceSifInitRpc(0);
     uint32_t tok;
     if (sif_rpc_bind(SDR_SID, &tok) < 0)
         return -1; /* retail would spin re-binding; the report already names the SID */
     R.bound = 1;
     return 0;
-#endif
 }
 
 int sceSdRemote(int sync, int command, ...)
@@ -81,7 +77,6 @@ int sceSdRemote(int sync, int command, ...)
         (void)sync;
         return 0;
     }
-#if RG_IOP_ORACLE
     if (!R.bound && sceSdRemoteInit(0) < 0)
         return -1;
     uint32_t *buf = R.buf;
@@ -123,11 +118,9 @@ int sceSdRemote(int sync, int command, ...)
     if (cmd == 0x8160u || cmd == 0x8170u)
         ret = (int)old;
     return ret;
-#endif
 }
 
 /* ---- callback server 0x80000704 ----------------------------------------------------- */
-#if RG_IOP_ORACLE
 static void *sdr_cb_dispatch(unsigned int fno, void *data, int size)
 {
     (void)fno;
@@ -150,7 +143,6 @@ static void sdr_cb_thread(void *arg)
     sceSifRegisterRpc(&R.sd, SDR_CB_SID, sdr_cb_dispatch, R.cb_buf, NULL, NULL, &R.qd);
     sceSifRpcLoop(&R.qd);
 }
-#endif
 
 int sceSdRemoteCallbackInit(int priority)
 {
@@ -160,7 +152,6 @@ int sceSdRemoteCallbackInit(int priority)
         (void)priority;
         return -1;
     }
-#if RG_IOP_ORACLE
     if (R.cb_thread >= 0)
         return -1; /* retail returns -1 when the thread already exists */
     memset(R.trans, 0, sizeof R.trans);
@@ -174,7 +165,6 @@ int sceSdRemoteCallbackInit(int priority)
     if (ps2k_start_thread(id, NULL) < 0)
         return -1;
     return id;
-#endif
 }
 
 void sceSdRemoteCallbackQuit(void)
@@ -182,7 +172,6 @@ void sceSdRemoteCallbackQuit(void)
     RG_IOP_API("sceSdRemoteCallbackQuit");
     if (rg_iop_native())
         return;
-#if RG_IOP_ORACLE
     if (R.cb_thread < 0)
         return;
     sceSdRemote(1, 0xE630);
@@ -190,5 +179,4 @@ void sceSdRemoteCallbackQuit(void)
     ps2k_delete_thread(R.cb_thread);
     sif_ee_server_detach(SDR_CB_SID);
     R.cb_thread = -1;
-#endif
 }

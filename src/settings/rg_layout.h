@@ -9,11 +9,11 @@
  *
  *   x' = a + (x - a) * s,  a = left edge | screen centre | right edge.
  *
- * Where: at the game's own 2D packet builder.  Every EE-built 2D primitive goes
- * through a GsPkt (GsPktOpen .. GsPktClose, game/src/main/gs); the GsPktClose
- * override hands the finished packet to rg_layout_packet, which records where
- * its vertex X words (XYZ2 / XYZ3 / XYZF2 / XYZF3, A+D, PACKED and REGLIST) and
- * scissor rectangles are.  Packets are grouped by the game task that drew them
+ * Where: at the native 2D API (include/port/rg2d.h).  Every EE-built 2D primitive
+ * goes through a 2D segment (rg2d_prims .. rg2d_flush; the GsPkt builder before
+ * emufinal); rg2d_flush hands the segment's journal of typed items to
+ * rg_layout_items, which records where its vertex positions and scissor
+ * rectangles are (emufinal api2d: the packet form, rg_layout_packet, is gone).  Packets are grouped by the game task that drew them
  * (TaskTableRun_1f5340 override: rg_layout_task_begin / _end) and, inside a task,
  * by overlap; each group gets one anchor from its bounding box, so a window and
  * its text move together.  Nothing is rewritten for:
@@ -51,6 +51,9 @@ enum { RG_UI_LAYOUT_KEEP = 0, RG_UI_LAYOUT_STRETCH = 1 };
 void rg_layout_set_frame(float s, int field);
 /* the X squeeze runs (s < 1): the WIDE-aware HUD sites then draw at full width */
 int rg_layout_active(void);
+/* (apicut, 2026-11-13) the layout reads / later rewrites the segments it is handed (the transform or the
+ * menu-screen detection is on): the segment's record then waits for the deferred rewrite */
+int rg_layout_scans_packets(void);
 /* accessibility.ui_scale (docs/WIDESCREEN.md "UI scale"): u != 1 (0.5 .. 2) also activates
  * the transform, on any canvas (4:3 included), before rg_layout_set_frame.  Every laid-out
  * group (in-field windows, message text, the HUD) is scaled by u in X (times s) and Y about
@@ -64,6 +67,21 @@ void rg_layout_set_ui_scale(float u);
 void rg_layout_set_menu_position(int left, float margin);
 /* a menu task that stays centred whatever the menu position (help sheets, battle results) */
 void rg_layout_menu_centred_task(const void *fn);
+/* (lane inswide 2026-11-13, docs/WIDESCREEN.md "Insectron versus screens") a task whose 2D is a
+ * full-screen menu drawn over the live 3D, with no background of its own (the INSMENU mode
+ * list and its sub-menus over the stadium; the Insectron rematch prompt and tally): a menu task
+ * from its first packet whether or not it drew a covering background, so its 2D is ONE 4:3
+ * block at the menu position (bars running off the 4:3 screen reach the canvas edge) instead
+ * of per-element anchors.  RG_LAYOUT_SCENE_MENU=0: as before (read each packet). */
+void rg_layout_menu_scene_task(const void *fn);
+/* (inswide) the loading screen (LoadingScreenThread_343510 -> LoadingScreenFrame_3435d0, drawn
+ * outside the task table on the loading thread: the INSMENU "INSECTRON BATTLE / Press X"
+ * splash, the story screens): its packets count as one centred menu task, so a covering
+ * indexed-colour picture is squeezed to 4:3 in the middle, the black frame clear at the sides
+ * (like the title's pillarbox), instead of being stretched over the wide canvas.
+ * RG_LAYOUT_LOADING_WIDE=0: as before; =2: with mirrored edge strips like a menu background. */
+void rg_layout_loading_begin(void);
+void rg_layout_loading_end(void);
 /* 3D on menu screens (docs/WIDESCREEN.md "Menu 3D models"): a camera view packet (VU qw 0-19,
  * CameraWriteViewPacket_148740 override) written while a stage 3 menu task runs with the menu
  * block off the centre (menu_position left) gets its screen-centre X (screen matrix ox, GS
@@ -117,9 +135,13 @@ float rg_layout_scale(void);
 /* the hooks (game overrides) */
 void rg_layout_task_begin(const void *fn);
 void rg_layout_task_end(void);
-/* returns 1 when the packet's X was squeezed (s != 1): the GsPktClose override tells the
- * native renderer (nr_im_note_xscaled) so upscaled point sprites keep every texel column */
-int rg_layout_packet(void *pkt, const void *caller);
+/* the layout on a 2D segment's journal of n typed items (16 bytes each; src/native/render/nr_api.h nr_api_item:
+ * float window positions and texel coordinates); items the layout adds (menu strips) go through the function set
+ * here.  Returns 1 when the segment's X was squeezed (s != 1): rg2d_flush tells the native renderer
+ * (nr_im_note_xscaled) so upscaled point sprites keep every texel column.  (emufinal api2d: rg_layout_packet,
+ * the packet form, is gone) */
+int rg_layout_items(void *pkt, const void *caller, void *items, int n);
+void rg_layout_set_item_append(int (*fn)(void *pkt, const uint64_t *payload, const uint8_t *op, const uint32_t *ex, int k));
 void rg_layout_suppress(int on);       /* nesting counter */
 int rg_layout_suppressed(void);
 /* world-anchored text (NPC name labels, damage numbers: ScreenMarkerDrawAll_31af50,
@@ -169,11 +191,9 @@ float rg_layout_map(float x, int anchor, float left, float width, float s);
 float rg_layout_fit_scale(float u, int ax, int ay, float x0, float x1, float y0, float y1,
                           float left, float w, float top, float h, float s);
 
-/* A GIF-tagged packet scan: every vertex X (u16 at *x) and scissor X pair.
- * buf points at the first GIF tag, qwc qwords long.  Returns the number of X
- * fields found (also when out == NULL); out receives pointers (max n). */
+/* a journal scan's reference: every vertex position (float pixels at *x, *y) and scissor X pair */
 typedef struct rg_layout_xref {
-    uint16_t *x;     /* vertex X (12.4 GS units, offset included) */
+    uint16_t *x;     /* vertex X (the item's float window position; XV / XW read and write it in 12.4 units) */
     uint16_t *y;
     void *tc;        /* vertex: its texture coordinate (the UV / ST written before it), or NULL */
     uint8_t tck;     /* 0 none, 1 UV (u16 U, 14 bits, 10.4), 2 ST (float S) */
@@ -185,7 +205,6 @@ typedef struct rg_layout_xref {
     uint64_t *sc;    /* scissor qword */
     uint8_t *col;    /* vertex: the A+D RGBAQ qword written before it, or NULL */
 } rg_layout_xref;
-int rg_layout_scan_gif(uint8_t *buf, int qwc, rg_layout_xref *out, int max);
 
 /* counters for logs / tests */
 typedef struct rg_layout_stats {

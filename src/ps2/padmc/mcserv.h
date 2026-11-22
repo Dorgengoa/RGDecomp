@@ -11,6 +11,7 @@
 #define RG_PS2_MCSERV_H
 #include <stdint.h>
 
+#include "mc_cardtime.h" /* oracle-only card time model (lane emurt dev) */
 #include "mccard.h"
 
 #ifdef __cplusplus
@@ -57,7 +58,7 @@ typedef struct mcserv_rep {
 } mcserv_rep;
 #define MCSERV_REP_SHORT 20 /* reply bytes without `path` */
 
-/* The card time model is the native save service's (mccard.h mc_time_*): these are
+/* The card time model (mc_cardtime.h, oracle only: the shipping save calls have no card time):
  * the same configuration under the HLE's names. */
 typedef mc_time_config mcserv_config;
 void mcserv_default_config(mcserv_config *c);

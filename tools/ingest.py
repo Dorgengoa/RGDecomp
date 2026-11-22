@@ -162,9 +162,10 @@ class Stage:
 # Transform stages, in run order (tools/portxform.py documents each):
 #   int128      u128 hazard          -- also rewrites include/ (vec.h)
 #   gccvarargs  gcc-island varargs
-#   vu0asm      transform 4 (inline VU0 asm -> VU0 model calls)
+#   vu0asm      transform 4 (inline VU0 asm -> VU0 model calls) -- the input language of
+#               the vu0plain stage only (emufinal fold: no model text stays in game/)
 #   vu0bind     mwcc VU0 register bindings -> lvalues on the VU0 model +
-#               port/vu0intrin.h intrinsics (docs/LINK.md)
+#               port/vu0intrin.h intrinsics (docs/LINK.md) -- vu0plain input, as vu0asm
 #   asmexclude  transform 6 (asm-bodied functions cut, EXCLUDED.tsv)
 #   wideret     4-byte definitions whose retail $v0 is 64 bits (chains,
 #               accumulators) return long long (tools/stages/wideret.py,
@@ -183,7 +184,7 @@ class Stage:
 #               every function that names the model, frame helpers take the
 #               caller's file (tools/stages/vu0frame.py, docs/NATIVE-CPU.md
 #               section 4) -- after protos/dialect (it adds a parameter to
-#               static helpers); extra output VU0FRAME.tsv
+#               static helpers) -- vu0plain input; (emufinal fold) no VU0FRAME.tsv
 #   ovlsyms     `<ov>_` prefix on each overlay's own data/bss names
 #               (tools/stages/ovlsyms.py, docs/OVERLAY.md) -- before protos
 #   datareloc   MAIN data C for the host: raw PS2 address words -> link-time
@@ -207,6 +208,11 @@ class Stage:
 #               lvalue of its container, `#define D_x (*(__typeof__(D_x) *)((u8 *)&D_y +
 #               off))` (tools/stages/interior.py, docs/LINUX.md "Linux ABI differences")
 #               -- after hwaccess, on the final declarations; extra output INTERIOR.tsv
+#   vu0plain    the VU0-model code as plain vector math on locals (port/vmath.h;
+#               tools/vu0/vu0plain.py, docs/NATIVE-CPU.md section 10) -- LAST, on the
+#               final text: game/ carries no VU0-model spelling (emufinal fold folded
+#               RG_VU0_PLAIN into the defaults; the protocols' shared values are
+#               include/port/vmath_ctx.h, checked against the translation)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "stages"))
 import portxform  # noqa: E402
@@ -221,6 +227,8 @@ import fnvoid  # noqa: E402
 import retwiden  # noqa: E402
 import wideret  # noqa: E402
 import interior  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "vu0"))
+import vu0plain  # noqa: E402
 
 ASM_EXCLUDE = portxform.AsmExclude()
 
@@ -237,6 +245,7 @@ def make_stages() -> list[Stage]:
     rt = retwiden.RetWidenStage()
     wr = wideret.WideRetStage()
     it = interior.InteriorStage()
+    vp = Vu0PlainCheck(vu0plain.Vu0PlainStage())
     return [
         Stage("int128", portxform.stage_int128, ("unit", "data", "include")),
         Stage("gccvarargs", portxform.stage_gccvarargs),
@@ -249,13 +258,48 @@ def make_stages() -> list[Stage]:
         Stage("protos", pr.apply, ("unit", "data"), pr),
         Stage("dialect", portxform.stage_dialect),
         Stage("fnvoid", fnvoid.apply, ("unit",)),
-        Stage("vu0frame", vf.apply, ("unit",), vf),
+        Stage("vu0frame", vf.apply, ("unit",), _NoExtraOutputs(vf)),
         Stage("devirt", dv.apply, ("unit", "include"), dv),
         Stage("retwiden", rt.apply, ("unit",), rt),
         Stage("spin", sp.apply, ("unit",), sp),
         Stage("hwaccess", hw.apply, ("unit",), hw),
         Stage("interior", it.apply, ("unit",), it),
+        Stage("vu0plain", vp.apply, ("unit",), vp),
     ]
+
+
+class _NoExtraOutputs:
+    """a stage object without its extra_outputs hook (vu0frame's VU0FRAME.tsv: emufinal fold)"""
+    def __init__(self, o):
+        self._o = o
+
+    def __getattr__(self, n):
+        if n == "extra_outputs":
+            raise AttributeError(n)
+        return getattr(self._o, n)
+
+
+class Vu0PlainCheck:
+    """the vu0plain stage + a check that the protocols' shared values still match
+    include/port/vmath_ctx.h (a mismatch is an ingest error: the header is checked in since the
+    fold; give it the translation's members, vu0plain.ctx_header_text)"""
+    def __init__(self, st):
+        self.st = st
+        self.apply = st.apply
+        self.stats = st.stats
+
+    @property
+    def errors(self):
+        e = list(self.st.errors)
+        if self.st.ctxregs:
+            want = vu0plain.ctx_header_text(self.st.ctxregs)
+            h = PORT / "include" / "port" / "vmath_ctx.h"
+            if not h.is_file() or h.read_text(encoding="utf-8") != want:
+                e.append("include/port/vmath_ctx.h differs from the translation's shared values")
+        return e
+
+    def report(self):
+        return self.st.report()
 
 
 STAGES: list[Stage] = make_stages()

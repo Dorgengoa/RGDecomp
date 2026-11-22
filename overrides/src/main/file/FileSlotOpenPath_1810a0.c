@@ -2,7 +2,8 @@
  * why: native files (docs/NATIVE-FS.md, PLAN.md D9): "cdrom:" files and "cddat:" archive
  *      members are opened by name through the host file service (rg_fs_open) instead of
  *      sceCdSearchFile LSNs.  The slot keeps its layout: u.info.f0 = rg_fs handle (was 0),
- *      f2 = first 2048-byte block inside that file (was the disc LSN), f1/f3/f4/f5 as before. */
+ *      f2 = first 2048-byte block inside that file (was the disc LSN), f1/f3/f4/f5 as before.
+ *      The file-system lock is the C2 kernel boundary (rg_sync_wait / rg_sync_signal, emufinal lane kern). */
 /* rgp:protos */
 #define RGP_SELF_FileSlotOpenPath_1810a0 1
 #define RGP_SELF_lookup 1
@@ -10,6 +11,8 @@
 #line 1
 #include "types.h"
 #include "port/native_fs.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
+#define sceOpen_11b928 rg_fio_open
 
 typedef struct { s32 f0, f1, f2, f3, f4, f5; } Info;
 typedef struct { s32 x0, x4, x8, xC, x10, x14, x18, x1C; } DirEnt;
@@ -35,8 +38,6 @@ s32 sceOpen_11b928(char *, s32);
 /*rgp*/
 /*rgp*/
 /*rgp*/
-s32 SignalSema(s32);
-s32 WaitSema(s32);
 char *strcpy(char *, const char *);
 u32 strlen(const char *);
 extern s32 D_0047E028;
@@ -46,8 +47,8 @@ extern s32 D_004811DC;
 extern s32 D_004811E0;
 extern Dev D_00495FB0[];
 
-#define LOCK() { if (D_0047E028 >= 0) WaitSema(D_0047E028); D_004811C4++; }
-#define UNLOCK() { if (D_0047E028 >= 0) SignalSema(D_0047E028); D_004811C4--; }
+#define LOCK() { if (D_0047E028 >= 0) rg_sync_wait(D_0047E028); D_004811C4++; }
+#define UNLOCK() { if (D_0047E028 >= 0) rg_sync_signal(D_0047E028); D_004811C4--; }
 
 /* rg-override: the archive's rg_fs handle per D_00495FB0 slot (CdDatArchiveOpen_183110) */
 extern int rg_cddat_fd[2];

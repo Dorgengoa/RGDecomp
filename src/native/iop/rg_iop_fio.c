@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 /* Native libkernl fileio host files (docs/NATIVE-IOP.md): the device mapping and the
- * stdio calls FILEIO 0x80000001 made on the IOP, as a plain host service.  The native
- * sceOpen/... (src/sce/sif/fileio.c, RG_IOP=native) call it directly; the FILEIO HLE
+ * stdio calls FILEIO 0x80000001 made on the IOP, as a plain host service.  The game's
+ * file overrides (FileSlot* type-0 path, host0: writes) call it directly; the FILEIO HLE
  * server (src/ps2/iop/iop_hle.c, the oracle) calls the same functions, so both paths
- * map names and flags identically. */
-#include "rg_iop.h"
+ * map names and flags identically.  Built into rg_native_fs (src/native/iop/CMakeLists.txt, emufinal av r4):
+ * a host file service, nothing of the IOP. */
 #include "rg_iop_fio.h"
 
 #include <errno.h>

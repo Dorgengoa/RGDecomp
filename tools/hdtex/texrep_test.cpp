@@ -2,7 +2,7 @@
 /* ctest native.texrep (docs/TEXTURES.md "Checks"): nr_texrep.cpp's pieces without the game.
  *   1. names: format (hashes without leading zeros) and parse (1..16 digits, any case);
  *   2. the lazy CPU copy of local memory: transfers recorded per block and made on demand give
- *      the same texture blocks (and data hash) as an eager per-pixel swizzle (nr_px_word), for
+ *      the same texture blocks (and data hash) as an eager per-pixel swizzle (nr_tc_word), for
  *      CT32 / T8 / T4 / CT16 textures and partly overlapping transfers;
  *   3. the data hash = XXH3-64 of the blocks in raster order, the CLUT hash = XXH3-64 of the
  *      entries as 32-bit words (docs/TEXTURES.md "Names");
@@ -14,6 +14,24 @@
  * --control: one transfer byte flipped after the eager copy: must FAIL. */
 #define RG_NATIVE_ONLY 1
 #include "../../src/native/render/nr_texrep.cpp"
+/* (emurt tex) the texture as the typed reference the device hands over (nr_draw.h), from the test's words */
+static const nr_texref *TRP(uint64_t w)
+{
+    static nr_texref ring[4];
+    static int i;
+    nr_texref &t = ring[i++ & 3];
+    memset(&t, 0, sizeof t);
+    t.base = TBITS(w, 0, 14);
+    t.stride = (uint16_t)(TBITS(w, 14, 6) << 6);
+    t.fmt = nr_tf_from_game(TBITS(w, 20, 6));
+    t.w = (uint16_t)(1u << TBITS(w, 26, 4));
+    t.h = (uint16_t)(1u << TBITS(w, 30, 4));
+    t.pal.base = TBITS(w, 37, 14);
+    t.pal.fmt = nr_tf_from_game(TBITS(w, 51, 4));
+    t.pal.layout = (uint8_t)TBITS(w, 55, 1);
+    t.pal.offset = (uint8_t)TBITS(w, 56, 5);
+    return &t;
+}
 
 #include <random>
 
@@ -27,10 +45,10 @@ static std::vector<uint8_t> g_ref(4u << 20);   /* eager reference copy */
 
 static void ref_xfer(const gs_mem_rect &rc, const uint8_t *data, uint32_t npx)
 {
-    int bpp = nr_psm_bpp(rc.psm);
+    int bpp = nr_tc_bpp(rc.psm);
     for (uint32_t i = 0; i < npx; i++) {
         uint32_t x = rc.x + i % rc.w, y = rc.y + i / rc.w, w, m, sh, v;
-        nr_px_word(rc.psm, rc.bp, rc.bw, x, y, &w, &m, &sh);
+        nr_tc_word(rc.psm, rc.bp, rc.bw, x, y, &w, &m, &sh);
         if (bpp == 32) memcpy(&v, data + 4 * i, 4);
         else if (bpp == 16) v = data[2 * i] | (data[2 * i + 1] << 8);
         else if (bpp == 8) v = data[i];
@@ -49,7 +67,7 @@ static uint64_t ref_hash(uint64_t tex0)
     std::vector<uint8_t> b;
     for (int by = 0; by < (h / bhk > 1 ? h / bhk : 1); by++)
         for (int bx = 0; bx < (w / bwk > 1 ? w / bwk : 1); bx++) {
-            uint32_t a = nr_px_addr(psm, bp, bw, (uint32_t)(bx * bwk), (uint32_t)(by * bhk), NULL) & ~255u;
+            uint32_t a = nr_tc_addr(psm, bp, bw, (uint32_t)(bx * bwk), (uint32_t)(by * bhk), NULL) & ~255u;
             b.insert(b.end(), g_ref.begin() + a, g_ref.begin() + a + 256);
         }
     return XXH3_64bits(b.data(), b.size());
@@ -90,7 +108,7 @@ int main(int argc, char **argv)
     for (const T &t : tex) {
         /* the texture written by two transfers: the whole rectangle, then a part not aligned to
          * blocks over it (partly covered blocks: made at once) */
-        int bpp = nr_psm_bpp(t.psm);
+        int bpp = nr_tc_bpp(t.psm);
         for (int pass = 0; pass < 2; pass++) {
             gs_mem_rect rc = { t.bp, t.bw, t.psm, pass ? 3u : 0u, pass ? 5u : 0u, pass ? t.w / 2 + 1 : t.w, pass ? t.h / 2 + 3 : t.h };
             uint32_t npx = rc.w * rc.h;
@@ -107,7 +125,7 @@ int main(int argc, char **argv)
         uint16_t clut[512];
         for (int i = 0; i < 512; i++) clut[i] = (uint16_t)(i * 2654435761u >> 7);
         char nm[80];
-        EXPECT(nr_texrep_name(tex0, 0, clut, nm, sizeof nm), "psm %02x: not nameable", t.psm);
+        EXPECT(nr_texrep_name(TRP(tex0), NULL, clut, nm, sizeof nm), "psm %02x: not nameable", t.psm);
         Name n;
         EXPECT(parse_name(nm, &n), "name %s", nm);
         EXPECT(n.th == ref_hash(tex0), "psm %02x %ux%u: data hash %llx vs eager %llx", t.psm, t.w, t.h,
@@ -152,7 +170,7 @@ int main(int argc, char **argv)
     {
         uint64_t tex0 = 1024 | (4ull << 14) | ((uint64_t)CT32 << 20) | (8ull << 26) | (7ull << 30);   /* tex[0] */
         char nm[80], nm2[80];
-        EXPECT(nr_texrep_name(tex0, 0, NULL, nm, sizeof nm), "toggle: tex[0] not nameable");
+        EXPECT(nr_texrep_name(TRP(tex0), NULL, NULL, nm, sizeof nm), "toggle: tex[0] not nameable");
         const std::string rdir = troot + "/SCUS-97490/replacements";
         mkdir_p(rdir);
         {
@@ -164,15 +182,15 @@ int main(int argc, char **argv)
         for (int i = 0; i < 16; i++) px4[i] = 0x80123456u + (uint32_t)i;
         EXPECT(stbi_write_png((rdir + "/" + nm + ".png").c_str(), 4, 4, 4, px4, 16), "toggle: write pack file");
         nr_texrep_config(0, 0);
-        EXPECT(S->mem.empty() && !nr_texrep_on() && !nr_texrep_name(tex0, 0, NULL, nm2, sizeof nm2), "both off: CPU copy kept");
+        EXPECT(S->blk.empty() && !nr_texrep_on() && !nr_texrep_name(TRP(tex0), NULL, NULL, nm2, sizeof nm2), "both off: CPU copy kept");
         EXPECT(nr_texrep_config(0, 1) == 1, "replace on again: no new CPU copy");
         nr_texrep_load_all(g_ref.data());   /* (the device fills it from its mirror) */
-        EXPECT(nr_texrep_name(tex0, 0, NULL, nm2, sizeof nm2) && !strcmp(nm, nm2), "after the reload: %s vs %s", nm2, nm);
+        EXPECT(nr_texrep_name(TRP(tex0), NULL, NULL, nm2, sizeof nm2) && !strcmp(nm, nm2), "after the reload: %s vs %s", nm2, nm);
         EXPECT(S->pack.size() == 1, "pack file added while off not indexed (%zu)", S->pack.size());
         uint32_t key[8] = { 0x1234, 1, 2, 3, 4, 5, 6, 7 };
         const NrRepImg *im = NULL;
         for (int i = 0; i < 500 && !im; i++) {
-            im = nr_texrep_draw(key, tex0, 0, NULL, 1);
+            im = nr_texrep_draw(key, TRP(tex0), NULL, NULL, 1);
             if (!im) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT(im && im->w == 4 && im->h == 4 && im->px[0] == 0x80123456u && nr_texrep_valid(im), "replacement not loaded");
@@ -184,17 +202,17 @@ int main(int argc, char **argv)
         uint64_t d0 = S->n_dumped;
         uint32_t k2[8] = { 0x5678, 1, 2, 3, 4, 5, 6, 7 };
         nr_gs_movie = 1;
-        nr_texrep_draw(k2, tex0, 0, NULL, 1);
+        nr_texrep_draw(k2, TRP(tex0), NULL, NULL, 1);
         EXPECT(S->n_dumped == d0 && S->n_movie_skip == 1, "dumped during a movie (%llu)", (unsigned long long)(S->n_dumped - d0));
         nr_gs_movie = 0;
-        nr_texrep_draw(k2, tex0, 0, NULL, 1);
+        nr_texrep_draw(k2, TRP(tex0), NULL, NULL, 1);
         EXPECT(S->n_dumped == d0 + 1, "not dumped after the movie");
         uint64_t tex1 = 3000 | (4ull << 14) | ((uint64_t)T8 << 20) | (8ull << 26) | (8ull << 30);   /* tex[1] */
         uint16_t clut[512] = {};
         uint32_t k3[8] = { 0x9abc, 1, 2, 3, 4, 5, 6, 7 };
         nr_texrep_config(2, 0);
         nr_gs_movie = 1;
-        nr_texrep_draw(k3, tex1, 0, clut, 1);
+        nr_texrep_draw(k3, TRP(tex1), NULL, clut, 1);
         nr_gs_movie = 0;
         EXPECT(S->n_dumped == d0 + 2, "mode 2: movie-time texture not dumped");
         nr_texrep_config(0, 0);

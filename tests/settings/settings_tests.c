@@ -885,7 +885,8 @@ static int menu_every_setting(int kb)
             else { fprintf(stderr, "cannot type into %s (%s)\n", d->id, e.m.status); CHECK(!"text"); }
             continue;
         }
-        if (d->type == RG_SET_BINDING && kb && !strcmp(d->id, "input.overlay_chord")) {
+        if (d->type == RG_SET_BINDING && kb &&
+            (!strcmp(d->id, "input.overlay_chord") || !strcmp(d->id, "input.free_camera_chord"))) {
             /* gamepad buttons only (a key is refused): from the keyboard,
              * remove one (row 0, Remove) */
             cmd(&e, U_ACCEPT);

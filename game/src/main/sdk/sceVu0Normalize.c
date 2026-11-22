@@ -9,21 +9,21 @@
    normalise xyz through VU0's Q register. */
 
 void sceVu0Normalize(Vec4 *pd, const Vec4 *pv)
-{ RG_VU0_FRAME;
+{  rg_u128 vf4 = 0; rg_u128 vf5 = 0; rg_u128 vf6 = 0; float vq = 0.0f;
     { /* [port] vu0asm: asm block -> VU0 model */
-rg_vu0_lqc2(4, (char *)(pv)); /* lqc2       vf4, 0(pv) */
-rg_vu0_fmac(RG_VMUL, RG_XYZ, 5, 4, 4, RG_BC_NONE); /* vmul.xyz   vf5, vf4, vf4 */
-rg_vu0_fmac(RG_VADD, RG_X, 5, 5, 5, RG_BC_Y); /* vaddy.x    vf5, vf5, vf5y */
-rg_vu0_fmac(RG_VADD, RG_X, 5, 5, 5, RG_BC_Z); /* vaddz.x    vf5, vf5, vf5z */
-rg_vu0_sqrt(5, RG_BC_X); /* vsqrt      Q, vf5x */
+vf4 = rgv_ld((char *)(pv)); /* lqc2       vf4, 0(pv) */
+vf5 = rgv_mul(vf5, RGV_XYZ, vf4, vf4); /* vmul.xyz   vf5, vf4, vf4 */
+vf5 = rgv_addbc(vf5, RGV_X, vf5, vf5, RGV_FY); /* vaddy.x    vf5, vf5, vf5y */
+vf5 = rgv_addbc(vf5, RGV_X, vf5, vf5, RGV_FZ); /* vaddz.x    vf5, vf5, vf5z */
+vq = rgv_sqrt(vf5, RGV_FX); /* vsqrt      Q, vf5x */
 /* vwaitq */
-rg_vu0_fmac(RG_VADD, RG_X, 5, 0, RG_FT_Q, RG_BC_NONE); /* vaddq.x    vf5, vf0, Q */
+vf5 = rgv_adds(vf5, RGV_X, RGV_VF0, vq); /* vaddq.x    vf5, vf0, Q */
 /* vnop */
 /* vnop */
-rg_vu0_div(0, RG_BC_W, 5, RG_BC_X); /* vdiv       Q, vf0w, vf5x */
-rg_vu0_fmac(RG_VSUB, RG_XYZW, 6, 0, 0, RG_BC_NONE); /* vsub.xyzw  vf6, vf0, vf0 */
+vq = rgv_div(RGV_VF0, RGV_FW, vf5, RGV_FX); /* vdiv       Q, vf0w, vf5x */
+vf6 = rgv_sub(vf6, RGV_XYZW, RGV_VF0, RGV_VF0); /* vsub.xyzw  vf6, vf0, vf0 */
 /* vwaitq */
-rg_vu0_fmac(RG_VMUL, RG_XYZ, 6, 4, RG_FT_Q, RG_BC_NONE); /* vmulq.xyz  vf6, vf4, Q */
-rg_vu0_sqc2(6, (char *)(pd)); /* sqc2       vf6, 0(pd) */
+vf6 = rgv_muls(vf6, RGV_XYZ, vf4, vq); /* vmulq.xyz  vf6, vf4, Q */
+rgv_st((char *)(pd), vf6); /* sqc2       vf6, 0(pd) */
 }
 }

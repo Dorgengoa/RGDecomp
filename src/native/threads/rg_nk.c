@@ -31,13 +31,13 @@ unsigned nk_guest_csr;
  * switch restores the flow's own MXCSR and x87 control word) */
 volatile int nk_fpdiag;
 ps2k_tap_fn nk_tap;
+void ps2k_set_census_tap(ps2k_tap_fn fn) { nk_tap = fn; }
 ps2k_start_hook_fn nk_start_hook;
 ps2k_signal_hook_fn nk_signal_hook;
 ps2k_phase_hook_fn nk_phase_hook;
 ps2k_parked_hook_fn nk_parked_hook;
 ps2k_block_hook_fn nk_block_hook;
 
-void ps2k_set_census_tap(ps2k_tap_fn fn) { nk_tap = fn; }
 void ps2k_set_start_hook(ps2k_start_hook_fn fn) { nk_start_hook = fn; }
 void ps2k_set_signal_hook(ps2k_signal_hook_fn fn) { nk_signal_hook = fn; }
 void ps2k_set_phase_hook(ps2k_phase_hook_fn fn) { nk_phase_hook = fn; }

@@ -8,6 +8,7 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 3 (src/settings/rg_layout.h) */
 extern int rg_layout_capture_wide(const u8 *src, u8 *dst);
 typedef rg_u128 u128;
@@ -135,7 +136,7 @@ typedef struct {
 /*rgp*/
 /*rgp*/
 
-extern u8 D_00445C60[];
+int nr_comp_program_raw(void *h);   /* (emufinal mesh) src/native/render/nr_scene.c, nr_comp.h */
 extern f32 D_0047D244;
 extern f32 D_0047D248;
 extern f32 D_0047D24C;
@@ -338,23 +339,23 @@ s32 ModelDrawOffscreenCompositeMaybe_16aac0(Obj *o, s32 id, f32 scale, f32 alpha
     DrawEnvSetFrameFromDesc_144fe0(mgr, o->tex, 0);
     DrawListAddEnv_1421d0(mgr);
     c = ((s32)DrawListBeginPrim_141b00(mgr));
-    GsPktSetOriginMode_13e2f0(c, 2);
-    GsPktEnableZTest_13e460(c, 0);
-    GsPktSetZWriteMask_13e430(c, 1);
-    GsPktEnableAlphaTest_13e4d0(c, 0);
-    GsPktOpenPrim_13f730(c, 6);
-    GsPktSetTexa_13eca0(c, 0x8080 | ((u64)0x80 << 32));
-    GsPktSetRGBAQ_13ee40(c, 0, 0, 0, 0);
+    rg2d_origin_mode(c, 2);
+    rg2d_ztest_on(RG2D_H(c), 0);
+    rg2d_zwrite_mask(c, 1);
+    rg2d_atest_on(c, 0);
+    rg2d_prims(c, RG2D_SPRITE);
+    rg2d_texa(c, 0x80, 1, 0x80);
+    rg2d_rgbaq(c, 0, 0, 0, 0);
     for (x0 -= 16; x0 < x1 + 16; x0 += 0x200) {
-        GsPktSetXYZ_13ef10(c, x0, y0 - 16, 0);
+        rg2d_xy16(c, x0, y0 - 16, 0);
         t = x0 + 0x200;
         if (x1 + 16 < t) t = x1 + 16;
-        GsPktSetXYZ_13ef10(c, t, y1 + 16, 0);
+        rg2d_xy16(c, t, y1 + 16, 0);
     }
-    GsPktClose_13f5b0(c);
-    GsPktOpenPrim_13f730(c, 6);
-    GsPktSetTexa_13eca0(c, 0x8080 | ((u64)0x80 << 32));
-    GsPktClose_13f5b0(c);
+    rg2d_flush(c);
+    rg2d_prims(c, RG2D_SPRITE);
+    rg2d_texa(c, 0x80, 1, 0x80);
+    rg2d_flush(c);
     DrawListEndPrim_141a20(mgr);
     DrawListResetClipRangeMaybe_148040(mgr);
     for (i = 0; i < n; i++) {
@@ -386,20 +387,20 @@ s32 ModelDrawOffscreenCompositeMaybe_16aac0(Obj *o, s32 id, f32 scale, f32 alpha
         col[k] = (s32)((1.0f - D_0047DF54) * (f32)col[k] + D_0047DF54 * D_0047DF60[k]);
     }
     c = ((s32)DrawListBeginPrim_141b00(mgr));
-    GsPktOpen_13f4a0(c);
-    GsPktRawWriteBeginStubMaybe_13f250();
-    GsPktAddDmaCallTag_13f1f0(c, D_00445C60);
-    GsPktRawWriteEndStubMaybe_13f1e0();
-    GsPktCommit_13f190(c);
-    GsPktSetOriginMode_13e2f0(c, 2);
-    GsPktEnableZTest_13e460(c, 0);
-    GsPktSetZWriteMask_13e430(c, 1);
-    GsPktSetTextured_13e400(c, 1);
-    GsPktSetTexFilter_13e3d0(c, 1);
-    GsPktSetAlphaBlend_13e500(c, 1);
-    GsPktSetBlendMode_13e4f0(c, 1);
-    GsPktEnableAlphaTest_13e4d0(c, 1);
-    GsPktSetAlphaTestFunc_13e4c0(c, 6, 0);
+    /* (emufinal finisher mesh r2) the composite program's raw session (C1): its program flag (the renderer takes the
+     * clip range at it; the sprites ScreenTexOverlayWriteSpriteMaybe_16a890 adds are the program's strips) */
+    rg2d_raw_open(RG2D_H((u32)c));
+    (void)nr_comp_program_raw(RG2D_H((u32)c));
+    rg2d_raw_commit(RG2D_H((u32)c));
+    rg2d_origin_mode(c, 2);
+    rg2d_ztest_on(RG2D_H(c), 0);
+    rg2d_zwrite_mask(c, 1);
+    rg2d_textured(c, 1);
+    rg2d_filter(c, 1);
+    rg2d_blend_on(c, 1);
+    rg2d_blend_mode(c, 1);
+    rg2d_atest_on(c, 1);
+    rg2d_atest(c, 6, 0);
     mode = o->f64;
     if (D_0047DF70 >= 0) mode = D_0047DF70;
     if (!(o->f24 <= 0.0f) && !(alpha < 1.0f) && ox > 0 && !(fade < D_0047D244) && mode > 0) {
@@ -421,11 +422,11 @@ s32 ModelDrawOffscreenCompositeMaybe_16aac0(Obj *o, s32 id, f32 scale, f32 alpha
     if (o->f28 != 0) {
         o->f3C = 1.0f;
         if (ProjectToScreen_15d340(buf, o->f30) != 0) {
-            GsPktSetZWriteMask_13e430(c, 0);
+            rg2d_zwrite_mask(c, 0);
             a = buf[2];
         }
     }
-    GsPktSetAlphaBlend_13e500(c, 1);
+    rg2d_blend_on(c, 1);
     {
         S4 rgba_ __attribute__((aligned(16))) = *(S4 *)D_0047DF80;
         (*(Blend *)(rgp_blk1 + 0x0)).f0 = 0;
@@ -434,24 +435,24 @@ s32 ModelDrawOffscreenCompositeMaybe_16aac0(Obj *o, s32 id, f32 scale, f32 alpha
         (*(Blend *)(rgp_blk1 + 0x0)).f6 = 1;
         t = (s32)(128.0f * alpha);
         (*(Blend *)(rgp_blk1 + 0x0)).alpha = t;
-        GsPktEnableAlphaTest_13e4d0(c, 1);
-        GsPktSetAlphaTestFunc_13e4c0(c, 5, 1);
+        rg2d_atest_on(c, 1);
+        rg2d_atest(c, 5, 1);
         if (o->f60 == 0) {
             rgba_.v[3] = t;
-            GsPktSetBlendMode_13e4f0(c, 1);
+            rg2d_blend_mode(c, 1);
             Qd(c, lx, ly, hx, hy, &tex, rgba_.v, a);
         } else if (!(o->f24 <= 0.0f)) {
             tex.lod = old;
-            GsPktSetAlphaReg_13e4e0(c, &(*(Blend *)(rgp_blk1 + 0x0)));
+            rg2d_blend_data(c, &(*(Blend *)(rgp_blk1 + 0x0)));
             Qd(c, lx, ly, hx, hy, &tex, rgba_.v, a);
         } else {
             rgba_.v[3] = t;
-            GsPktSetBlendMode_13e4f0(c, 1);
+            rg2d_blend_mode(c, 1);
             Qd(c, lx, ly, hx, hy, &tex, rgba_.v, a);
             rgba_.v[3] = 0x80;
             tex.lod = old;
-            GsPktSetAlphaTestFunc_13e4c0(c, 5, 0x81);
-            GsPktSetAlphaReg_13e4e0(c, &(*(Blend *)(rgp_blk1 + 0x0)));
+            rg2d_atest(c, 5, 0x81);
+            rg2d_blend_data(c, &(*(Blend *)(rgp_blk1 + 0x0)));
             Qd(c, lx, ly, hx, hy, &tex, rgba_.v, a);
         }
     }
@@ -464,17 +465,17 @@ s32 ModelDrawOffscreenCompositeMaybe_16aac0(Obj *o, s32 id, f32 scale, f32 alpha
         DrawEnvSetFrameFromDesc_144fe0(mgr, sh, 0);
         DrawListAddEnv_1421d0(mgr);
         c = ((s32)DrawListBeginPrim_141b00(mgr));
-        GsPktSetFrameMask_13e420(c, 2);
-        GsPktDisableTests_13f9e0(c);
-        GsPktSetTexFilter_13e3d0(c, 1);
-        GsPktSetTextured_13e400(c, 1);
-        GsPktSetAlphaBlend_13e500(c, 1);
-        GsPktSetBlendMode_13e4f0(c, 1);
-        GsPktEnableAlphaTest_13e4d0(c, 1);
-        GsPktSetAlphaTestFunc_13e4c0(c, 5, 1);
-        GsPktOpenPrim_13f730(c, 6);
-        GsPktSetTexture_13ec00(c, &tex);
-        GsPktSetRGBAQ_13ee40(c, 0x80, 0x80, 0x80, (s32)(128.0f * f0));
+        rg2d_frame_mask(c, 2);
+        rg2d_disable_tests(c);
+        rg2d_filter(c, 1);
+        rg2d_textured(c, 1);
+        rg2d_blend_on(c, 1);
+        rg2d_blend_mode(c, 1);
+        rg2d_atest_on(c, 1);
+        rg2d_atest(c, 5, 1);
+        rg2d_prims(c, RG2D_SPRITE);
+        rg2d_texture_node(c, &tex);
+        rg2d_rgbaq(c, 0x80, 0x80, 0x80, (s32)(128.0f * f0));
         w = tex.w;
         tw = sh->w;
         h = tex.h;
@@ -485,11 +486,11 @@ s32 ModelDrawOffscreenCompositeMaybe_16aac0(Obj *o, s32 id, f32 scale, f32 alpha
         v0 = ly / 16 + hh + 1;
         u1 = hx / 16 + hw - 1;
         v1 = hy / 16 + hh - 1;
-        GsPktSetUV_13ed60(c, u0, v0);
-        GsPktSetXYZPixel_13f110(c, u0 * tw / w, v0 * th / h, 0);
-        GsPktSetUV_13ed60(c, u1, v1);
-        GsPktSetXYZPixel_13f110(c, u1 * tw / w, v1 * th / h, 0);
-        GsPktClose_13f5b0(c);
+        rg2d_uv(c, u0, v0);
+        rg2d_xy(c, u0 * tw / w, v0 * th / h, 0);
+        rg2d_uv(c, u1, v1);
+        rg2d_xy(c, u1 * tw / w, v1 * th / h, 0);
+        rg2d_flush(c);
         DrawListEndPrim_141a20(mgr);
         DrawEnvPop_144800(mgr);
         DrawListAddEnv_1421d0(mgr);

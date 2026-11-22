@@ -12,6 +12,8 @@
 typedef rg_u128 u128;
 
 void nr_note_cammtx(u32 ctx, u32 pkt);
+void nr_api3d_rows(u32 key, int row, int n, const void *rows, int flags);   /* (cut3d2) typed constants, nr_api3d.h */
+void nr_api3d_pkt_done(u32 pkt, int kind);   /* (cut3d3) RG_NR_API3D >= 9: the packet's VIF data is not sent */
 
 s32 DrawPktBuildCameraMatrix_1486c0(u8 *p0, u8 *p1)
 {
@@ -35,6 +37,8 @@ s32 DrawPktBuildCameraMatrix_1486c0(u8 *p0, u8 *p1)
     *(u128 *)(p1 + 0x50) = *(u128 *)(q + 0x170);
     *(u32 *)(p1 + 0xC) = 0x6C050018;
     *(u32 *)(p1 + 0x0) = 0x60000005;
+    nr_api3d_rows((u32)p1, 24, 5, p1 + 0x10, 1);
     nr_note_cammtx((u32)p0, (u32)p1);
+    nr_api3d_pkt_done((u32)p1, 0);
     return 6;
 }

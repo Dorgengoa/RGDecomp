@@ -20,15 +20,19 @@
 # libraries rg-game must not link (the ctest native_only.link_audit checks the result)
 set(RG_NONLY_DROP
   rg_ps2_sif rg_ps2_iop rg_ps2_iop_hle rg_ps2_padmc rg_ps2_sound rg_snd_tools rg_ps2_spu
-  rg_ps2_cdvd rg_native_fs_oracle)
+  rg_ps2_cdvd rg_native_fs_oracle
+  rg_sce_graphics)
+# (emurt kern) the native game loop (src/native/threads/rg_loop.c, rg_native_loop) replaces the EE kernel: no
+# kernel table, no fibers, no spin stage, no libkernl in rg-game (rg_ps2_kernel's headers stay visible)
+list(APPEND RG_NONLY_DROP rg_ps2_kernel)
 # replaced by a native implementation of the same SDK surface.  The EE kernel HLE goes too
 # (docs/NATIVE-THREADS.md "Native-only"): the native kernel table under the real ps2k names
 # (no scheduler, no dispatcher), the spin runtime over it and libkernl without the census
 # recorder.  A replacement's own dependencies are mapped like any library's (it is cloned
 # when one of them changes, e.g. rg_native_threads -> its clone).
-set(RG_NONLY_REPLACE rg_sce_cdvd=rg_sce_cdvd_native rg_ps2_kernel=rg_native_kernel_ps2k
-  rg_ps2_spin=rg_native_spin rg_sce_kernel=rg_sce_kernel_native
-  rg_sce_graphics=rg_sce_graphics_native rg_ps2_hwbus=rg_ovl_data)
+set(RG_NONLY_REPLACE rg_sce_cdvd=rg_sce_cdvd_native
+  rg_ps2_spin=rg_native_loop rg_sce_kernel=rg_native_loop rg_native_threads=rg_native_loop
+   rg_ps2_hwbus=rg_ovl_data)
 # the renderer lane's models that left rg-game (docs/NATIVE-RENDER.md "DMA without the DMAC",
 # "Hardware register sites"): libdma moves the sends itself (rg_sce_graphics_native), the frame
 # chain is walked natively, the GS privileged / VIF1_FBRST sites go through port/hwaccess.h;
@@ -49,11 +53,11 @@ get_property(_rg_nonly_nd GLOBAL PROPERTY RG_NATIVE_DEVICE)
 if(_rg_nonly_nd AND NOT TARGET rg_gpu)
   list(APPEND RG_NONLY_DROP rg_ps2_gs)
 endif()
-# VU0 (docs/NATIVE-CPU.md section 9): libvu0 as plain C lanes + the microprogram and the
-# shared contexts (rg_native_vu0) in place of the libvu0 transcription on the VU register
-# struct; RG_VU0_MODE=model keeps the model on purpose
+# VU0 (docs/NATIVE-CPU.md section 9): the game's vector math as plain math (rg_native_math:
+# the sceVu0* functions and rgv_srt, src/native/math; emurt fold) in place of the libvu0
+# transcription on the VU register struct; RG_VU0_MODE=model keeps the model on purpose
 if(NOT RG_VU0_MODE STREQUAL "model")
-  list(APPEND RG_NONLY_REPLACE rg_sce_vu0=rg_native_vu0)
+  list(APPEND RG_NONLY_REPLACE rg_sce_vu0=rg_native_math)
 endif()
 # Overlays (docs/OVERLAY.md section 8): the native module table (rg_native_ovl + the
 # generated rg_ovl_native_game objects, cmake/game_link.cmake) in place of the arena
@@ -62,10 +66,19 @@ if(RG_NATIVE_OVL)
   list(APPEND RG_NONLY_REPLACE rg_ps2_overlay=rg_native_ovl)
   list(APPEND RG_NONLY_DROP rg_ps2_overlay_bind rg_ovl_arena)
 endif()
+# Device services (lane L5dev; RG_NATIVE_DEVSVC folded by emufinal fold): the game calls them directly
+# (game pad service, save service, file service), so the SDK surfaces they replace
+# leave the link: libpad + libmc (rg_sce_padmc) and libmpeg (never run).  libcdvd too (lane L5t:
+# SoundRpcInit_1bc840 no longer names sceCdChangeThreadPriority, its last user); the SIF
+# surface stays for the audio transport (sdremote, sound RPC, SIF DMA, AudioDec heap: R18).
+# The oracle twin and the tests keep linking them.
+# (emufinal av) the SIF / IOP SDK surface (rg_sce_sif) too: no game caller is left (sound RPC, sdremote,
+# SIF DMA, AudioDec IOP heap, IOP boot: docs/NATIVE-IOP.md 6)
+list(APPEND RG_NONLY_DROP rg_sce_padmc rg_sce_sif rg_sce_cdvd)   # (L5t) rg_sce_cdvd; (emufinal fold) libmpeg deleted
 # sources with oracle branches (#if RG_IOP_ORACLE / RG_THREADS_ORACLE / RG_NATIVE_ONLY):
 # always cloned
-set(RG_NONLY_GUARDED rg_runtime rg_sce_sif rg_sce_padmc rg_native_iop rg_native_audio
-  rg_native_threads rg_native_render)
+set(RG_NONLY_GUARDED rg_runtime rg_sce_padmc rg_native_iop rg_native_audio
+  rg_native_render)
 
 # include directories a dropped library (and what it links) would have given
 function(_rg_nonly_dropped_includes tgt out)
@@ -206,6 +219,7 @@ function(_rg_nonly_item item out)
           target_include_directories(${v} PUBLIC ${drop_inc})
         endif()
         target_compile_definitions(${v} PRIVATE RG_NATIVE_ONLY=1)
+        target_compile_definitions(${v} PRIVATE RG_NATIVE_DEVSVC=1)   # lane L5dev: no SDK device shims
         get_target_property(nd ${item} RG_NONLY_DEFINITIONS)   # clone-only definitions (Linux RG_HAVE_GPU)
         if(nd)
           target_compile_definitions(${v} PRIVATE ${nd})

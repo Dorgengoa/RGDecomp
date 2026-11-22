@@ -79,4 +79,33 @@ static inline void nr_fpukeep_leave(const nr_fpukeep *k)
 #define NR_FPU_KEEP(what) ((void)0)
 #endif
 
+/* (emurt finisher scene r1) NR_HOST_FLOAT_SCOPE at the top of a renderer entry the game calls synchronously (the frame
+ * list's send): the game's own code runs with MXCSR = round toward zero + flush-to-zero + denormals-are-zero (the game
+ * float mode, docs/BRINGUP.md "Retail parity"); the renderer's host math wants round to nearest without FTZ / DAZ.  The
+ * scope switches to nearest only when the caller's rounding control is not nearest, and puts the caller's MXCSR back
+ * at every exit of the scope.  A no-op off x86 and when the game float mode is off. */
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+#include <xmmintrin.h>
+static inline unsigned nr_hostfp_enter(void)
+{
+    unsigned o = _mm_getcsr();
+    if (o & 0x6000u) {           /* rounding control != nearest: the game float mode */
+        _mm_setcsr(o & ~0xE040u);
+        __asm__ volatile("" ::: "memory");
+    }
+    return o;
+}
+static inline void nr_hostfp_leave(const unsigned *o)
+{
+    if (*o & 0x6000u) {
+        __asm__ volatile("" ::: "memory");
+        _mm_setcsr(*o);
+    }
+}
+#define NR_HOST_FLOAT_SCOPE \
+    unsigned nr_hostfp_saved_ __attribute__((cleanup(nr_hostfp_leave), unused)) = nr_hostfp_enter()
+#else
+#define NR_HOST_FLOAT_SCOPE ((void)0)
+#endif
+
 #endif

@@ -9,11 +9,9 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_loop.h" /* rg-override: C2 kernel boundary */
 #include "port/native_threads.h" /* rg-override */
 
-extern void DelayThread_117618(s32);
-extern void TerminateThread(s32);
-extern void DeleteThread(s32);
 
 /* Decoded by the pass-11 symbolic executor (build/w1_gen11.py):
    stores in listing order, return value read off $v0 at the jr,
@@ -42,12 +40,11 @@ void LoadingScreenStop_3431e0(void)
             rg_frame_wait_cond(rg_LsThreadDone, 0, "LoadingScreenStop");
         }
         while (!D_00482D74) {
-            DelayThread_117618(0x64);
+            rg_loop_wait_us(0x64);
         }
         t1 = D_0047F650;
-        TerminateThread(t1);
-        t2 = D_0047F650;
-        DeleteThread(t2);
+        t2 = t1;
+        rg_task_delete(t2); /* rg-override: C2 (Terminate + Delete) */
         D_0047F650 = -1;
     }
 }

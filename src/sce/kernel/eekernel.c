@@ -1,11 +1,19 @@
 /* SPDX-License-Identifier: CC0-1.0
- * EE kernel SDK surface: thin wrappers over ps2k (src/ps2/kernel).
+ * EE kernel SDK surface: thin wrappers over ps2k (src/ps2/kernel), and the C2 kernel boundary
+ * (include/port/rg_sync.h, rg_loop.h) forwarding to the same kernel.  The oracle twin, the default build
+ * and the tests only: rg-game has the native game loop (src/native/threads/rg_loop.c, emurt lane kern),
+ * which implements the C2 names itself, and no game source calls a libkernl name (emufinal lane kern r3).
  * Do not include <windows.h> here (see eekernel.h). */
 #include "eekernel.h"
 
 #include "ps2k.h"
 #include "kcensus.h" /* RG_KCENSUS (docs/NATIVE-THREADS.md): one branch per call when off */
 #include "rg_threads.h" /* frame driver (src/native/threads) */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "../../../include/port/rg_sync.h" /* C2 (emufinal lane kern) */
+#include "../../../include/port/rg_loop.h"
 
 typedef char check_tp_size[sizeof(struct ThreadParam) == 48 || sizeof(void *) != 4 ? 1 : -1];
 typedef char check_sp_size[sizeof(struct SemaParam) == 24 ? 1 : -1];
@@ -40,15 +48,19 @@ int ChangeThreadPriority(int id, int prio) { RG_KC("CP", id, prio, 0, 0); return
 int iChangeThreadPriority(int id, int prio) { RG_KC("iCP", id, prio, 0, 0); return ps2k_change_thread_priority(id, prio, 1); }
 /* RG_THREADS=native|frame: a rotate (ThreadYield_1d2b70: RotateThreadReadyQueue(own
  * priority)) is a frame-driver point; natively a yield with no other flow ready waits
- * until anything else ran (docs/NATIVE-THREADS.md). */
-int RotateThreadReadyQueue(int prio)
+ * until anything else ran (docs/NATIVE-THREADS.md).  rg_loop_yield (C2) is the same. */
+static int rotate_ready(int prio)
 {
-    RG_KC("RQ", prio, 0, 0, 0);
     if (rg_frame_native() && !ps2k_in_handler() && ps2k_get_thread_id() > 0) {
         rg_frame_yield(prio);
         return prio;
     }
     return ps2k_rotate_thread_ready_queue(prio, 0);
+}
+int RotateThreadReadyQueue(int prio)
+{
+    RG_KC("RQ", prio, 0, 0, 0);
+    return rotate_ready(prio);
 }
 int iRotateThreadReadyQueue(int prio) { RG_KC("iRQ", prio, 0, 0, 0); return ps2k_rotate_thread_ready_queue(prio, 1); }
 int ReleaseWaitThread(int id) { RG_KC("RW", id, 0, 0, 0); return ps2k_release_wait_thread(id, 0); }
@@ -91,6 +103,16 @@ static void note_wait(void *ra)
     if (t >= 0 && t < RG_WAIT_SLOTS)
         rg_kernel_wait_caller[t] = (uintptr_t)ra;
 }
+/* census rows carry the count and waiter number before the call (peeked,
+ * no kernel call) */
+#define KC_SEMA(kind, id)                                                        \
+    do {                                                                         \
+        if (rg_kcensus_on) {                                                     \
+            int32_t c_ = -1, w_ = -1;                                            \
+            ps2k_peek_sema((id), &c_, &w_);                                      \
+            rg_kcensus_ev((kind), __builtin_return_address(0), (id), c_, w_, 0); \
+        }                                                                        \
+    } while (0)
 int SleepThread(void) { RG_KC("SL", 0, 0, 0, 0); note_wait(__builtin_return_address(0)); return ps2k_sleep_thread(); }
 int WakeupThread(int id) { RG_KC("WK", id, 0, 0, 0); return ps2k_wakeup_thread(id, 0); }
 int iWakeupThread(int id) { RG_KC("iWK", id, 0, 0, 0); return ps2k_wakeup_thread(id, 1); }
@@ -121,16 +143,6 @@ int CreateSema(struct SemaParam *p)
     return id;
 }
 
-/* census rows carry the count and waiter number before the call (peeked,
- * no kernel call) */
-#define KC_SEMA(kind, id)                                                        \
-    do {                                                                         \
-        if (rg_kcensus_on) {                                                     \
-            int32_t c_ = -1, w_ = -1;                                            \
-            ps2k_peek_sema((id), &c_, &w_);                                      \
-            rg_kcensus_ev((kind), __builtin_return_address(0), (id), c_, w_, 0); \
-        }                                                                        \
-    } while (0)
 int DeleteSema(int id) { KC_SEMA("DS", id); return ps2k_delete_sema(id, 0); }
 int iDeleteSema(int id) { KC_SEMA("iDS", id); return ps2k_delete_sema(id, 1); }
 int SignalSema(int id) { KC_SEMA("SS", id); return ps2k_signal_sema(id, 0); }
@@ -219,7 +231,6 @@ int iReleaseAlarm(int id) { RG_KC("iRA", id, 0, 0, 0); return ps2k_release_alarm
  * coherent and the DMA models read it directly: a no-op.  (Moved here from
  * src/crt/crt_ee.c.)  iFlushCache is the handler-context form. */
 void FlushCache(int mode) { (void)mode; }
-void iFlushCache(int mode) { (void)mode; }
 /* SyncDCache(start, end) / InvalidDCache: the same for an address range
  * (GfxFlipBuffersMaybe_143650 syncs its DBuff before the GS reads it):
  * no-ops for the same reason. */
@@ -227,6 +238,307 @@ void SyncDCache(void *start, void *end) { (void)start; (void)end; }
 void iSyncDCache(void *start, void *end) { (void)start; (void)end; }
 void InvalidDCache(void *start, void *end) { (void)start; (void)end; }
 void iInvalidDCache(void *start, void *end) { (void)start; (void)end; }
+
+/* ---- C2 kernel boundary (include/port/rg_sync.h, rg_loop.h; emufinal lane kern) ----------
+ * The game reaches the kernel's synchronisation and the loop through these calls (converted
+ * sites: tools/native/rg_sync_rewrite.py).  rg-game: the native kernel table (src/native/threads);
+ * rg-game-oracle: the same calls forward to the HLE kernel, so its kernel oracle sees the same
+ * objects.  Ids are the kernel's (retail numbering: the game stores them). */
+
+int rg_sync_create(int init, int max, const char *name)
+{
+    (void)name;
+    int id = ps2k_create_sema(init, max, 0, 0);
+    RG_KC("CS", id, init, max, 0);
+    return id;
+}
+void rg_sync_delete(int id)
+{
+    KC_SEMA("DS", id);
+    ps2k_delete_sema(id, ps2k_in_handler());
+}
+void rg_sync_wait(int id)
+{
+    KC_SEMA("WS", id);
+    note_wait(__builtin_return_address(0));
+    ps2k_wait_sema(id);
+}
+int rg_sync_poll(int id)
+{
+    KC_SEMA("PS", id);
+    return ps2k_poll_sema(id, ps2k_in_handler());
+}
+void rg_sync_signal(int id)
+{
+    KC_SEMA("SS", id);
+    ps2k_signal_sema(id, ps2k_in_handler());
+}
+int rg_sync_count(int id)
+{
+    ps2k_sema_info i;
+    int r = ps2k_refer_sema_status(id, &i, ps2k_in_handler());
+    return r < 0 ? r : i.current_count;
+}
+
+/* sceGsSyncV(0) without the field parity: the kernel-private VBlank wait, then a driver point */
+void rg_loop_wait_fields(int n)
+{
+    static int warned;
+    for (int k = 0; k < n; k++) {
+        if (ps2k_get_thread_id() == 0 || ps2k_in_handler()) {
+            if (!warned++)
+                fprintf(stderr, "rg_loop_wait_fields: not called from a game flow; not waiting\n");
+        } else if (ps2k_wait_vblank() < 0 && !warned++) {
+            fprintf(stderr, "rg_loop_wait_fields: no VBLANK_START can arrive (VBlank events off?)\n");
+        }
+        if (rg_frame_native())
+            rg_frame_point();
+    }
+}
+
+int rg_loop_field(void) { return (int)ps2k_vblank_count(); }
+
+/* logic time: bus cycles (147.456 MHz) x 15625 / 2304 = ns, rounded up (so ns * 48000 / 1e9 rounded
+ * down is exactly cycles / 3072: the audio frame clock); field n starts at n * 1001e9 / 60000 */
+int64_t rg_loop_time_ns(void)
+{
+    uint64_t c = ps2k_now();
+    return (int64_t)((c / 2304u) * 15625u + ((c % 2304u) * 15625u + 2303u) / 2304u); /* ceil */
+}
+
+int rg_loop_wait_us(unsigned int us)
+{
+    RG_KC("DL", (int)us, 0, 0, 0);
+    note_wait(__builtin_return_address(0));
+    return delay_thread((int)us);
+}
+
+void rg_loop_yield(void)
+{
+    ps2k_thread_info i;
+    if (ps2k_refer_thread_status(ps2k_get_thread_id(), &i, 0) < 0)
+        return;
+    RG_KC("RQ", i.current_priority, 0, 0, 0);
+    rotate_ready(i.current_priority);
+}
+
+/* the game's critical sections (DisableIntr / EnableIntr): the previous state is returned as before */
+int rg_loop_mask(void)
+{
+    RG_KC("DX", 0, 0, 0, 0);
+    return ps2k_di();
+}
+int rg_loop_unmask(void)
+{
+    RG_KC("EX", 0, 0, 0, 0);
+    return ps2k_ei();
+}
+
+int rg_task_priority(int id, int prio)
+{
+    RG_KC("CP", id, prio, 0, 0);
+    return ps2k_change_thread_priority(id, prio, ps2k_in_handler());
+}
+
+/* tasks: a former game thread.  The task IS the retail thread function: the kernel object keeps its
+ * retail id (next-fit numbering, the game stores it) and its priority; under the native loop a thread
+ * whose function has a registered conversion (rg_threads_convertible) runs as a driven step of the
+ * loop, a registered flow (rg_threads_flow: the loading screen) as a flow; the oracle kernel runs it as
+ * a thread.  No game stack / gp: the native table never ran on them (host stacks), and no game code
+ * reads them back (ReferThreadStatus has no game caller). */
+#define RG_TASK_MAX 32
+static struct rg_task_slot {
+    int id;
+    void *arg;
+    const char *name;
+} rg_tasks[RG_TASK_MAX];
+
+static struct rg_task_slot *rg_task_find(int id)
+{
+    for (int i = 0; i < RG_TASK_MAX; i++)
+        if (rg_tasks[i].name && rg_tasks[i].id == id)
+            return &rg_tasks[i];
+    return 0;
+}
+
+int rg_task_create(const char *name, void (*step)(void *), void *arg, int prio)
+{
+    int id = ps2k_create_thread((ps2k_entry_fn)step, 0, 0, 0, prio, 0, 0);
+    RG_KC("CT", id, prio, 0, (void *)step);
+    if (id < 0)
+        return id;
+    struct rg_task_slot *t = rg_task_find(id);
+    for (int i = 0; !t && i < RG_TASK_MAX; i++)
+        if (!rg_tasks[i].name)
+            t = &rg_tasks[i];
+    if (!t) {
+        fprintf(stderr, "rg_task_create(%s): no task slot left\n", name ? name : "?");
+        ps2k_delete_thread(id);
+        return -1;
+    }
+    t->id = id;
+    t->arg = arg;
+    t->name = name ? name : "task";
+    return id;
+}
+
+void rg_task_start(int id)
+{
+    struct rg_task_slot *t = rg_task_find(id);
+    if (ps2k_in_handler()) /* libkernl: StartThread from a handler returns -1 */
+        return;
+    RG_KC("ST", id, 0, 0, 0);
+    ps2k_start_thread(id, t ? t->arg : 0);
+}
+
+void rg_task_wake(int id) { ps2k_wakeup_thread(id, ps2k_in_handler()); }
+
+void rg_task_delete(int id)
+{
+    struct rg_task_slot *t = rg_task_find(id);
+    if (t)
+        t->name = 0;
+    if (id == ps2k_get_thread_id()) {
+        RG_KC("XD", 0, 0, 0, 0);
+        ps2k_exit_delete_thread();
+        return;
+    }
+    RG_KC("TT", id, 0, 0, 0);
+    ps2k_terminate_thread(id, 0);
+    RG_KC("DT", id, 0, 0, 0);
+    ps2k_delete_thread(id);
+}
+
+int rg_task_self(void) { return ps2k_get_thread_id(); }
+
+/* VBlank phases (native table: a direct phase call, no chain) and completions */
+static struct { void (*fn)(void *); void *arg; int id; } rg_vbp[2];
+static int rg_vbp_start(int c) { (void)c; if (rg_vbp[0].fn) rg_vbp[0].fn(rg_vbp[0].arg); return 0; }
+static int rg_vbp_end(int c) { (void)c; if (rg_vbp[1].fn) rg_vbp[1].fn(rg_vbp[1].arg); return 0; }
+
+void rg_loop_call_vblank(void (*fn)(void *), void *arg, int phase)
+{
+    int p = phase == RG_VBLANK_END;
+    int cause = p ? PS2K_INTC_VBLANK_END : PS2K_INTC_VBLANK_START;
+    if (!fn) {
+        if (rg_vbp[p].id > 0) {
+            ps2k_disable_intc(cause, ps2k_in_handler());
+            ps2k_remove_intc_handler(cause, rg_vbp[p].id);
+        }
+        rg_vbp[p].fn = 0;
+        rg_vbp[p].id = 0;
+        return;
+    }
+    rg_vbp[p].fn = fn;
+    rg_vbp[p].arg = arg;
+    if (rg_vbp[p].id <= 0) {
+        rg_vbp[p].id = ps2k_add_intc_handler(cause, p ? rg_vbp_end : rg_vbp_start, 0);
+        ps2k_enable_intc(cause, ps2k_in_handler());
+    }
+}
+
+/* E4 (emurt kern): field-start callbacks over the kernel's VBlank observer (it runs where every VBlank observer
+ * runs, at the VBLANK_START edge before the game's handler; rg-game: src/native/threads/rg_loop.c) */
+#define RG_ONF_MAX 16
+static struct rg_onf { void (*fn)(void *); void *arg; int order; } rg_onf[RG_ONF_MAX];
+static int rg_onf_n, rg_onf_obs;
+static void rg_onf_run(int which, uint64_t field, void *user)
+{
+    (void)field;
+    (void)user;
+    if (which != PS2K_VBLANK_START)
+        return;
+    struct rg_onf snap[RG_ONF_MAX];
+    int n = rg_onf_n;
+    memcpy(snap, rg_onf, sizeof snap);
+    for (int i = 0; i < n; i++)
+        snap[i].fn(snap[i].arg);
+}
+void rg_loop_off_field(void (*fn)(void *), void *arg)
+{
+    for (int i = 0; i < rg_onf_n; i++)
+        if (rg_onf[i].fn == fn && rg_onf[i].arg == arg) {
+            memmove(&rg_onf[i], &rg_onf[i + 1], (size_t)(rg_onf_n - i - 1) * sizeof rg_onf[0]);
+            rg_onf_n--;
+            return;
+        }
+}
+void rg_loop_on_field(void (*fn)(void *), void *arg, int order)
+{
+    if (!fn)
+        return;
+    rg_loop_off_field(fn, arg);
+    if (rg_onf_n >= RG_ONF_MAX) {
+        fprintf(stderr, "rg_loop_on_field: no slot left\n");
+        return;
+    }
+    int i = rg_onf_n;
+    while (i > 0 && rg_onf[i - 1].order > order)
+        i--;
+    memmove(&rg_onf[i + 1], &rg_onf[i], (size_t)(rg_onf_n - i) * sizeof rg_onf[0]);
+    rg_onf[i].fn = fn;
+    rg_onf[i].arg = arg;
+    rg_onf[i].order = order;
+    rg_onf_n++;
+    if (rg_onf_obs <= 0) /* the runtime registers after ps2k_init (which clears observers) */
+        rg_onf_obs = ps2k_add_vblank_observer(rg_onf_run, NULL);
+}
+
+/* (emurt kern) step machines: the oracle runs the task's function as a thread, so the machine's parking points
+ * wait and return 1 (go on); the registration is the native loop's */
+void rg_loop_task_steps(void *fn, const char *name, int (*machine)(void *arg))
+{
+    (void)fn;
+    (void)name;
+    (void)machine;
+}
+int rg_loop_park_sync(int id)
+{
+    KC_SEMA("WS", id);
+    note_wait(__builtin_return_address(0));
+    ps2k_wait_sema(id);
+    return 1;
+}
+int rg_loop_park_field(void)
+{
+    if (ps2k_get_thread_id() != 0 && !ps2k_in_handler())
+        ps2k_wait_vblank();
+    return 1;
+}
+/* RG_FPTRAP (src/game/rg_game_main.c): invalid operations unmasked in game code (the kernel step's MXCSR, and
+ * each flow's own MXCSR / x87 control word when it resumes: rg_nk.c) */
+extern unsigned nk_guest_csr;
+extern volatile int nk_fpdiag;
+void rg_loop_fp_trap(void)
+{
+    if (nk_guest_csr)
+        nk_guest_csr &= ~0x80u;
+    nk_fpdiag |= 2;
+}
+int rg_task_status(int id, int *state, int *prio, int *wait, int *wait_id, uintptr_t *caller)
+{
+    ps2k_thread_info ti;
+    if (ps2k_refer_thread_status(id, &ti, 0) < 0)
+        return -1;
+    if (state)
+        *state = (int)ti.status;
+    if (prio)
+        *prio = (int)ti.current_priority;
+    if (wait)
+        *wait = (int)ti.wait_type;
+    if (wait_id)
+        *wait_id = (int)ti.wait_id;
+    if (caller)
+        *caller = id >= 0 && id < RG_WAIT_SLOTS ? rg_kernel_wait_caller[id] : 0;
+    return 0;
+}
+
+void rg_loop_complete(int what, void (*fn)(void *), void *arg)
+{
+    (void)what;
+    if (fn)
+        fn(arg);
+}
 
 /* ---- game-tree symbol names ------------------------------------------ */
 /* Each logs its own census row so the row's caller is the game function. */

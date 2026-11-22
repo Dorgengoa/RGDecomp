@@ -61,6 +61,7 @@ static const action_info k_act[RG_ACT_COUNT] = {
     { "ui_page_prev", "Menu: previous page", -1 },
     { "ui_page_next", "Menu: next page", -1 },
     { "ui_overlay", "Open / close settings", -1 },
+    { "ui_free_camera", "Free camera on / off", -1 },
 };
 
 const char *rg_action_id(int a) { return a >= 0 && a < RG_ACT_COUNT ? k_act[a].id : NULL; }
@@ -331,6 +332,7 @@ void rg_actions_default(rg_actions *a)
     K(RG_ACT_UI_PAGE_NEXT, SDL_SCANCODE_PAGEDOWN);
     K(RG_ACT_UI_PAGE_NEXT, SDL_SCANCODE_E);
     K(RG_ACT_UI_OVERLAY, SDL_SCANCODE_F1);
+    K(RG_ACT_UI_FREE_CAMERA, SDL_SCANCODE_F6);   /* docs/INPUT.md "Free camera" */
     /* gamepad (SDL positional layout: SOUTH = DS2 cross, whatever the label) */
     AX(RG_ACT_MOVE_LEFT, SDL_GAMEPAD_AXIS_LEFTX, 0);
     AX(RG_ACT_MOVE_RIGHT, SDL_GAMEPAD_AXIS_LEFTX, 1);
@@ -412,7 +414,7 @@ int rg_actions_register_settings(rg_settings *s)
 {
     rg_actions d;
     rg_actions_default(&d);
-    rg_setting_def defs[RG_ACT_COUNT + 32];
+    rg_setting_def defs[RG_ACT_COUNT + 40];
     int n = 0;
     memset(defs, 0, sizeof defs);
     for (int a = 0; a < RG_ACT_COUNT; a++) {
@@ -508,6 +510,24 @@ int rg_actions_register_settings(rg_settings *s)
         { .id = "input.overlay_chord_hold", .type = RG_SET_FLOAT, .category = "controls_ui",
           .label = "Open / close settings: hold time", .help = "seconds the chord must be held",
           .flags = RG_SETF_HAS_ORIGINAL, .def_f = 1.0, .orig_f = 1.0, .min_f = 0.5, .max_f = 3.0, .step_f = 0.25 },
+        /* docs/INPUT.md "Free camera": a photo mode (the game pauses, the view flies free, the
+         * game's camera is untouched).  Live input only; Original = off (no key, no chord) */
+        { .id = "input.free_camera", .type = RG_SET_BOOL, .category = "controls_ui",
+          .label = "Free camera (photo mode)",
+          .help = "the free camera key / chord pauses the game and flies the view freely; the game's own "
+                  "camera and the game itself continue exactly where they were when you leave it",
+          .flags = RG_SETF_HAS_ORIGINAL, .def_i = 1, .orig_i = 0 },
+        { .id = "input.free_camera_chord", .type = RG_SET_BINDING, .category = "controls_ui",
+          .label = "Free camera: hold together",
+          .help = "gamepad buttons held together for the settings hold time turn the free camera on or off. "
+                  "While they are held together the game never sees them; a lone press of one reaches the "
+                  "game 0.1 s late. Empty = off",
+          .def_s = "pad:leftstick, pad:rightstick", .validate = rg_chord_validate, .max_len = RG_BIND_MAX * 40 },
+        { .id = "input.free_camera_speed", .type = RG_SET_FLOAT, .category = "controls_ui",
+          .label = "Free camera: speed", .help = "1.0: about a run's speed; hold fast / slow for x4 / x0.25",
+          .def_f = 1.0, .min_f = 0.25, .max_f = 4.0, .step_f = 0.25 },
+        { .id = "input.free_camera_hud", .type = RG_SET_BOOL, .category = "controls_ui",
+          .label = "Free camera: show the HUD", .help = "off: menus, messages, gauges and the map are hidden" },
     };
     for (size_t i = 0; i < sizeof tune / sizeof tune[0]; i++) defs[n++] = tune[i];
     int rc = rg_settings_register(s, defs, n);
@@ -1101,6 +1121,20 @@ void rg_chord_from_settings(rg_chord *c, const rg_settings *s)
     if (n < 0 || rg_chord_set(c, b, n) != 0) rg_chord_set(c, b, 0);
     double hold = rg_settings_get_float(s, "input.overlay_chord_hold");
     c->hold_ms = (uint32_t)(hold * 1000.0 + 0.5);
+    int f = rg_settings_find(s, "input.min_press_fields") >= 0 ? rg_settings_get_int(s, "input.min_press_fields") : 2;
+    c->tap_fields = f < 2 ? 2 : f;
+}
+
+void rg_freecam_chord_from_settings(rg_chord *c, const rg_settings *s)
+{
+    rg_binding b[RG_BIND_MAX];
+    memset(b, 0, sizeof b);
+    int n = 0;
+    if (rg_settings_find(s, "input.free_camera_chord") >= 0 && rg_settings_get_bool(s, "input.free_camera"))
+        n = rg_binding_parse_list(rg_settings_get_string(s, "input.free_camera_chord"), b, NULL, 0);
+    if (n < 0 || rg_chord_set(c, b, n) != 0) rg_chord_set(c, b, 0);
+    if (rg_settings_find(s, "input.overlay_chord_hold") >= 0)
+        c->hold_ms = (uint32_t)(rg_settings_get_float(s, "input.overlay_chord_hold") * 1000.0 + 0.5);
     int f = rg_settings_find(s, "input.min_press_fields") >= 0 ? rg_settings_get_int(s, "input.min_press_fields") : 2;
     c->tap_fields = f < 2 ? 2 : f;
 }

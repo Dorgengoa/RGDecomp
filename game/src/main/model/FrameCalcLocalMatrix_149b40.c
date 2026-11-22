@@ -4,29 +4,29 @@
 #define RGP_SELF_StoreZero 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 
 #pragma optimization_level 3
 #pragma vu0_mmi_reg_binding on
 typedef rg_u128 __attribute__((aligned(4))) rgvb_vz149b40_t; /* rg:vu0bind vf0 */
-#define vz149b40 RG_VU0_BIND_VF(0, rgvb_vz149b40_t)
+/* #define vz149b40 RG_VU0_BIND_VF(0, rgvb_vz149b40_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v1_149b40_t; /* rg:vu0bind vf1 */
-#define v1_149b40 RG_VU0_BIND_VF(1, rgvb_v1_149b40_t)
+/* #define v1_149b40 RG_VU0_BIND_VF(1, rgvb_v1_149b40_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v2_149b40_t; /* rg:vu0bind vf2 */
-#define v2_149b40 RG_VU0_BIND_VF(2, rgvb_v2_149b40_t)
+/* #define v2_149b40 RG_VU0_BIND_VF(2, rgvb_v2_149b40_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v3_149b40_t; /* rg:vu0bind vf3 */
-#define v3_149b40 RG_VU0_BIND_VF(3, rgvb_v3_149b40_t)
+/* #define v3_149b40 RG_VU0_BIND_VF(3, rgvb_v3_149b40_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v4_149b40_t; /* rg:vu0bind vf4 */
-#define v4_149b40 RG_VU0_BIND_VF(4, rgvb_v4_149b40_t)
+/* #define v4_149b40 RG_VU0_BIND_VF(4, rgvb_v4_149b40_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_va149b40_t; /* rg:vu0bind vf10 */
-#define va149b40 RG_VU0_BIND_VF(10, rgvb_va149b40_t)
+/* #define va149b40 RG_VU0_BIND_VF(10, rgvb_va149b40_t)  (rg:vu0plain: a local of each function) */
 
 typedef volatile rg_u128 VQ149b40;
 #define SPLIT149b40(p, T) if (p) { p = (T *)(s32)(u32)p; }
@@ -48,37 +48,29 @@ typedef struct {
 /*rgp*/
 /*rgp*/
 
-static inline void StoreMatrix(rg_vu0_state *rg_vu0_p_, void *d0)
+static inline void StoreMatrix(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf4, void *d0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149b40 *d = (VQ149b40 *)(s32)d0;
     SPLIT149b40(d, VQ149b40)
-    d[0] = v1_149b40;
-    d[1] = v2_149b40;
-    d[2] = v3_149b40;
-    d[3] = v4_149b40;
+    d[0] = *rgp_vf1;
+    d[1] = *rgp_vf2;
+    d[2] = *rgp_vf3;
+    d[3] = *rgp_vf4;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
-static inline void StoreZero(rg_vu0_state *rg_vu0_p_, void *d0)
+static inline void StoreZero(void *d0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149b40 *d = (VQ149b40 *)(s32)d0;
     SPLIT149b40(d, VQ149b40)
-    *d = vz149b40;
+    *d = RGV_VF0;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 void FrameCalcLocalMatrix_149b40(Obj *self, Mtx4 *out)
-{ RG_VU0_FRAME;
+{  rg_u128 v1_149b40 = 0; rg_u128 v2_149b40 = 0; rg_u128 v3_149b40 = 0; rg_u128 v4_149b40 = 0; rg_u128 va149b40 = 0;
     Mtx4 m __attribute__((aligned(16)));
     Vec4 save __attribute__((aligned(16)));
     Vec4 *scale;
@@ -95,11 +87,11 @@ void FrameCalcLocalMatrix_149b40(Obj *self, Mtx4 *out)
         v3_149b40 = *(VQ149b40 *)&self->unk80;
         v4_149b40 = *(VQ149b40 *)&self->unk90;
         SPLIT149b40(pm, Mtx4)
-        v1_149b40 = _vmulbc(v1_149b40, 0xF, v1_149b40, va149b40, 8);
-        v2_149b40 = _vmulbc(v2_149b40, 0xF, v2_149b40, va149b40, 4);
-        v3_149b40 = _vmulbc(v3_149b40, 0xF, v3_149b40, va149b40, 2);
+        v1_149b40 = rgv_mulbc(v1_149b40, RGV_XYZW, v1_149b40, va149b40, RGV_FX);
+        v2_149b40 = rgv_mulbc(v2_149b40, RGV_XYZW, v2_149b40, va149b40, RGV_FY);
+        v3_149b40 = rgv_mulbc(v3_149b40, RGV_XYZW, v3_149b40, va149b40, RGV_FZ);
         SPLIT149b40(pm, Mtx4)
-        StoreMatrix(&rg_vu0, pm);
+        StoreMatrix(&v1_149b40, &v2_149b40, &v3_149b40, &v4_149b40, pm);
     } else {
         m.r[0] = self->unk60;
         m.r[1] = self->unk70;
@@ -116,7 +108,7 @@ void FrameCalcLocalMatrix_149b40(Obj *self, Mtx4 *out)
         } else {
             *(u128 *)&save = *(u128 *)&m.r[3];
             pv = &m.r[3];
-            StoreZero(&rg_vu0, pv);
+            StoreZero(pv);
             MatRotateVu0_13bc20(&m, self->unk18);
             if (self->unk14 != 0) {
                 VecAdd_13be20(&m.r[3], &save, self->unk14);

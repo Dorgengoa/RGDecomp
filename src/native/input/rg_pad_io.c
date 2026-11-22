@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* Pad input/output shared by the native pad service and the padman HLE: input source,
- * latched reports, rumble hook, scripted replay.  See rg_pad_io.h, docs/NATIVE-IOP.md. */
+/* Host input for the game pad (and the oracle's pad HLE): input source, latched reports,
+ * rumble hook, scripted replay.  See rg_pad_io.h, docs/NATIVE-IOP.md section 6. */
 #include "rg_pad_io.h"
 
 #include <ctype.h>

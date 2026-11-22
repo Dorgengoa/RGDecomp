@@ -2,7 +2,7 @@
  * The native kernel table (docs/NATIVE-THREADS.md "Native kernel table"): private state
  * shared by rg_nk.c (flows, the driver loop, the game-visible thread / semaphore ids,
  * waits, trace) and rg_nk_irq.c (logic clock, event list, handler ids and their chains,
- * timers T0..T3).
+ * the VBlank phase calls, the frame line clock T0).
  *
  * The frame-driven implementation of the ps2k API (kapi/ps2k.h, RG_THREADS=native): no
  * EE scheduler, no priorities beyond the order of simultaneous wakes, no preemption, no
@@ -81,14 +81,8 @@ typedef struct nkalarm {
     void         *arg;
 } nkalarm;
 
-typedef struct nktimer {
-    uint32_t mode, comp, hold;
-    uint32_t count_base;
-    uint64_t tick_base;
-} nktimer;
-
 /* event kinds (the same numbering as the HLE's, so the event order is identical) */
-enum { NEV_VBS = 1, NEV_VBE, NEV_TCMP, NEV_TOVF, NEV_ALARM, NEV_POST_INTC, NEV_POST_DMAC, NEV_KWAKE };
+enum { NEV_VBS = 1, NEV_VBE, NEV_ALARM = 5, NEV_POST_INTC, NEV_POST_DMAC, NEV_KWAKE }; /* 3, 4: the HLE's timers */
 
 #define PS2K_TSW_KWAIT 0x100 /* kernel-private wait: ReferThreadStatus reports wait type 0 */
 enum { KW_NONE = 0, KW_VBLANK, KW_TIME, KW_POLL, KW_DRIVEN };
@@ -111,7 +105,7 @@ typedef struct nkevent {
     int      a;
 } nkevent;
 #define NKEVMAX 512
-#define NKTRACE_RING 4096
+#define NKTRACE_RING 256 /* diagnostic tail (ps2k_trace_dump; not in rg-game); the run hash folds every record */
 
 typedef struct nkstate {
     int         inited;
@@ -138,12 +132,13 @@ typedef struct nkstate {
     int         in_step;
     ps2k_native_stats nst;
 
-    /* interrupts: game-visible handler ids and their chains, the STAT / MASK latch */
+    /* interrupts: rg-game has the two VBlank phase calls only (vbp, below; emufinal kern r4); handler
+     * ids, the chains, the STAT / MASK latch and alarms exist only in the default build's table */
+    int       next_handler_id;
     uint32_t  intc_stat, intc_mask;
     uint32_t  dmac_stat, dmac_mask;
     nkhandler chain[NKCHAINS][NKCHAINMAX];
     int       chain_len[NKCHAINS];
-    int       next_handler_id;
     nkalarm   alarms[PS2K_MAX_ALARMS];
     int       fired_fifo[PS2K_MAX_ALARMS];
     int       fired_n;
@@ -155,7 +150,6 @@ typedef struct nkstate {
     int      nev;
     uint64_t vbs_k, vbe_k;
     uint64_t vblank_count;
-    nktimer  timers[4];
     ps2k_pacing_fn pacing;
     void          *pacing_user;
     uint64_t       idle_since;
@@ -165,10 +159,10 @@ typedef struct nkstate {
     int        nobs;
     nkdevice   dev[PS2K_MAX_DEVICES];
     int        ndev;
+    int        in_device_poll;
     int        next_glue_id;
     int        kwait_fifo[PS2K_MAX_THREADS];
     int        kwait_n;
-    int        in_device_poll;
 
     /* trace (folded into the run hash) */
     uint64_t       trace_hash;
@@ -179,17 +173,24 @@ typedef struct nkstate {
 
     ps2k_violation_fn violation;
     uint32_t          violations;
+
+    /* the native game loop (docs/NATIVE-THREADS.md "Native game loop"; the only path since emufinal)
+     * stage 1: the frame line clock (the game's T0: CLKS = HBLANK lines, 16 bit) */
+    uint32_t fc_mode, fc_base;
+    uint64_t fc_line0;
+    /* stage 2: the two VBlank phase calls (0 = VBLANK_START, 1 = VBLANK_END) */
+    struct { int id; void *fn; int armed; int due; } vbp[2];
 } nkstate;
 
 extern nkstate NK;
 
 /* host state (outside NK: a save-state load keeps the loading process's) */
-extern ps2k_tap_fn nk_tap;
 extern ps2k_start_hook_fn nk_start_hook;
 extern ps2k_signal_hook_fn nk_signal_hook;
 extern ps2k_phase_hook_fn nk_phase_hook;
 extern ps2k_parked_hook_fn nk_parked_hook;
 extern ps2k_block_hook_fn nk_block_hook;
+extern ps2k_tap_fn nk_tap;
 #define NK_TAP(kind, a, b, fn) do { if (nk_tap) nk_tap((kind), (a), (b), (fn)); } while (0)
 
 /* rg_nk.c */
@@ -207,6 +208,7 @@ void nk_deliver(void);
 int  nk_ev_add(uint64_t time, int kind, int a);
 void nk_ev_remove(int kind, int a);
 uint64_t nk_hsync_index(uint64_t t);
+int  nk_vbp_index(int slot);   /* the native loop: VBlank phase index of an INTC slot, else -1 */
 int  nk_next_due(uint64_t *due);
 
 /* EE FPU arithmetic for game code (docs/BRINGUP.md "Retail parity"): the EE FPU rounds

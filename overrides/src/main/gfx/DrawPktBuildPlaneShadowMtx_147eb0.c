@@ -14,6 +14,9 @@
 typedef rg_u128 u128;
 
 void nr_note_plane(u32 ctx, u32 pkt);
+void nr_api3d_rows(u32 key, int row, int n, const void *rows, int flags);   /* (cut3d2) typed constants, nr_api3d.h */
+void nr_api3d_pkt_done(u32 pkt, int kind);   /* (cut3d3) RG_NR_API3D >= 9: the packet's VIF data is not sent */
+void nr_api3d_shadow_regs(u32 ctx, int with, u64 alpha35, u64 alpha38, const u32 *rgba35, const u32 *rgba38);
 
 /*rgp*/
 
@@ -59,11 +62,14 @@ s32 DrawPktBuildPlaneShadowMtx_147eb0(u8 *arg0, u32 *arg1, u128 *arg2, s32 arg3)
         p[21] = 1;
         p[22] = 1;
         p[23] = 0x80;
+        nr_api3d_shadow_regs((u32)arg0, 1, 0x48, 0x42, p + 8, p + 20);
         p += 0x18;
     }
     n = (s32)((u8 *)p - (u8 *)start) / 4 / 4;
     *cnt = ((n - 1) << 16) | 0x6C00001E;
     *tag = (n - 1) | 0x60000000;
+    nr_api3d_rows((u32)arg1, 30, n - 1, start + 4, 1);
     nr_note_plane((u32)arg0, (u32)arg1);
+    nr_api3d_pkt_done((u32)arg1, 0);
     return n;
 }

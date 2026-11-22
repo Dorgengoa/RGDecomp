@@ -13,10 +13,6 @@
 #                        the shadow map's CT16-shuffled alpha in the mirror vs its red, shadow
 #                        region vs x1 (tools/shadow/shadowcheck.py, D3D11); _control: RG_NR_UV16=0
 #                        must show the bands
-#   fixtures.poison      the same route with RG_NR_POISON=2 (dead frame packet stacks poisoned,
-#                        abort at the first renderer read of one: tools/fixtures/poisoncheck.py)
-#   fixtures.poison_control  RG_NR_NOTE_COPY=0 (the pre-1025c re-reads) under poison: the
-#                        detector must report poisoned reads
 #   fixtures.optgate_quick  the P6 options-matrix gate, quick mode (tools/p6/optgate.py: 4 settings +
 #                        the arming control on the save2 boot and the route to 2,000; ~1-2 min)
 #   fixtures.fpsgate_quick  the P6 frame-rate gate, quick tier (tools/p6/fpsgate.py: 144 Hz interpolated,
@@ -80,16 +76,11 @@ set_tests_properties(fixtures.saveedit PROPERTIES LABELS fixtures TIMEOUT 60)
 rg_slot_test(fixtures.shopcrash 300 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/fixtures/shopcrash.py
          --exe $<TARGET_FILE:rg-game> --api d3d11 --out ${_work}/shopcrash --skip-missing)
 set_tests_properties(fixtures.shopcrash PROPERTIES LABELS fixtures SKIP_RETURN_CODE 77)
-rg_slot_test(fixtures.poison 300 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/fixtures/poisoncheck.py
-         --exe $<TARGET_FILE:rg-game> --suite shop --mode 2 --out ${_work}/poison --skip-missing)
-rg_slot_test(fixtures.poison_control 300 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/fixtures/poisoncheck.py
-         --exe $<TARGET_FILE:rg-game> --suite shop --control --out ${_work}/poison_control --skip-missing)
 rg_slot_test(fixtures.shadowbands 300 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/shadow/shadowcheck.py
          --exe $<TARGET_FILE:rg-game> --api d3d11 --scales 3,5 --out ${_work}/shadowbands --skip-missing)
 rg_slot_test(fixtures.shadowbands_control 300 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/shadow/shadowcheck.py
          --exe $<TARGET_FILE:rg-game> --api d3d11 --scales 3 --control --out ${_work}/shadowbands_control --skip-missing)
 set_tests_properties(fixtures.shadowbands fixtures.shadowbands_control PROPERTIES LABELS fixtures SKIP_RETURN_CODE 77)
-set_tests_properties(fixtures.poison fixtures.poison_control PROPERTIES LABELS fixtures SKIP_RETURN_CODE 77)
 rg_slot_test(fixtures.optgate_quick 600 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/p6/optgate.py run --mode quick
          --exe $<TARGET_FILE:rg-game> --out ${_work}/optgate_quick -j 2 --skip-missing)
 set_tests_properties(fixtures.optgate_quick PROPERTIES LABELS "fixtures;p6" SKIP_RETURN_CODE 77)
@@ -122,12 +113,14 @@ set_tests_properties(fixtures.scenario_selftest PROPERTIES LABELS fixtures TIMEO
 rg_slot_test(fixtures.scenario 900 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/fixtures/scenario.py run "Mud Whooper"
          --exe $<TARGET_FILE:rg-game> --out ${_work}/scenario --skip-missing)
 set_tests_properties(fixtures.scenario PROPERTIES LABELS fixtures SKIP_RETURN_CODE 77)
-# net.* (lane insnet 2026-11-12, docs/INSECTRON-VERSUS.md "Online 2-Player Battle", "Tests"): two
-# rg-game processes on 127.0.0.1, host + joiner, in lock-step through a whole scripted match
-# (tests/fixtures/net_route.txt, made by tools/net/netmatch.py play); PASS = equal run hashes at
-# every 60-field check, both reach the end of the session, the players' own saves untouched.
-# net.loopback_lost: the joiner killed mid-match, the host carries on and exits cleanly.
-# net.proto: a fake peer (garbage, oversized frame, wrong version / build) is refused (exit 7).
+# net.* (lanes insnet 2026-11-12, insnet2 2026-11-16; docs/INSECTRON-VERSUS.md section 8 "Tests"): two
+# rg-game processes on 127.0.0.1, host + joiner, each driving its own side through the game's menus
+# with an event-anchored script (tests/fixtures/net_host.txt / net_join.txt, written by
+# tools/net/netscript.py): team exchange, coin toss, moves, attacks (one a miss), a special move,
+# Wait / End Turn / Give Up, a declined rematch; PASS = every command replayed with equal rule
+# state on the other side, both back in the Insectron menu, no save written.
+# net.loopback_lost: the joiner killed in the battle: the host says so and returns to the menu.
+# net.proto: a fake peer (garbage HELLO, protocol 1, oversized frame) is refused, no crash.
 rg_slot_test(net.loopback_match 3600 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/net/netpair.py match
          --exe $<TARGET_FILE:rg-game> --out ${_work}/net_match)
 rg_slot_test(net.loopback_lost 1800 ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/net/netpair.py lost

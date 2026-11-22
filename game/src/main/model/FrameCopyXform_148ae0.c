@@ -7,7 +7,7 @@
 #define RGP_SELF_SetScale 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 /* FrameCopyXform_148ae0 -- asm-free (s88m): the old vu0inline.h Vu0CopyVectorXYZ
  * (lqc2 vf1,d; lqc2 vf2,s; vaddx.xyz vf1,vf2,vf0x; sqc2 vf1,d) is spelled with mwcc
@@ -21,31 +21,27 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz148ae0_t; /* rg:vu0bind vf0 */
-#define vz148ae0 RG_VU0_BIND_VF(0, rgvb_vz148ae0_t)
+/* #define vz148ae0 RG_VU0_BIND_VF(0, rgvb_vz148ae0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_va148ae0_t; /* rg:vu0bind vf1 */
-#define va148ae0 RG_VU0_BIND_VF(1, rgvb_va148ae0_t)
+/* #define va148ae0 RG_VU0_BIND_VF(1, rgvb_va148ae0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_vb148ae0_t; /* rg:vu0bind vf2 */
-#define vb148ae0 RG_VU0_BIND_VF(2, rgvb_vb148ae0_t)
+/* #define vb148ae0 RG_VU0_BIND_VF(2, rgvb_vb148ae0_t)  (rg:vu0plain: a local of each function) */
 
 
-static inline void CopyXYZ(rg_vu0_state *rg_vu0_p_, void *d, void *s)
+static inline void CopyXYZ(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, void *d, void *s)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     u128 *pd = (u128 *)d;
     u128 *ps = (u128 *)s;
     if (pd) { pd = (u128 *)(s32)(u32)pd; }
     if (ps) { ps = (u128 *)(s32)(u32)ps; }
-    va148ae0 = *(volatile u128 *)pd;
-    vb148ae0 = *(volatile u128 *)ps;
-    va148ae0 = _vaddbc(va148ae0, 0xE, vb148ae0, vz148ae0, 8);
-    *pd = va148ae0;
+    *rgp_vf1 = *(volatile u128 *)pd;
+    *rgp_vf2 = *(volatile u128 *)ps;
+    *rgp_vf1 = rgv_addbc(*rgp_vf1, RGV_XYZ, *rgp_vf2, RGV_VF0, RGV_FX);
+    *pd = *rgp_vf1;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 typedef union V4_148ae0 {
@@ -102,7 +98,7 @@ static inline void SetPos(Xf148ae0 *x, V4_148ae0 *p)
 }
 
 static inline void SetRot(Xf148ae0 *x, V4_148ae0 *r)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     V4_148ae0 *cur = x->rot;
 
     if (cur == NULL) {
@@ -118,13 +114,13 @@ static inline void SetRot(Xf148ae0 *x, V4_148ae0 *r)
         x->rot->v.w = 1;
         {
             V4_148ae0 *d = x->rot;
-            CopyXYZ(&rg_vu0, d, r);
+            CopyXYZ(&vf1, &vf2, d, r);
         }
         x->dirty = 1;
     } else if (cur->v.x != r->v.x || cur->v.y != r->v.y || cur->v.z != r->v.z) {
         {
             V4_148ae0 *d = x->rot;
-            CopyXYZ(&rg_vu0, d, r);
+            CopyXYZ(&vf1, &vf2, d, r);
         }
         if (x) { x = (Xf148ae0 *)(s32)(u32)x; }
         x->dirty = 1;
@@ -152,7 +148,7 @@ static inline void SetScale(Xf148ae0 *x, V4_148ae0 *s)
 }
 
 void FrameCopyXform_148ae0(Xf148ae0 *src, Xf148ae0 *dst)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     V4_148ae0 p __attribute__((aligned(16)));
     V4_148ae0 r __attribute__((aligned(16)));
     V4_148ae0 s __attribute__((aligned(16)));
@@ -170,7 +166,7 @@ void FrameCopyXform_148ae0(Xf148ae0 *src, Xf148ae0 *dst)
     }
     srcRot = src->rot;
     if (srcRot != NULL) {
-        CopyXYZ(&rg_vu0, &r, srcRot);
+        CopyXYZ(&vf1, &vf2, &r, srcRot);
     } else {
         r.q = 0;
     }

@@ -10,7 +10,8 @@ target_link_libraries(rg_runtime PUBLIC
   rg_native_fs rg_native_fs_oracle rg_native_audio
   rg_ps2_cdvd rg_sce_cdvd
   rg_ps2_iop rg_ps2_iop_hle rg_ps2_sif rg_sce_sif
-  rg_ps2_padmc rg_sce_padmc
+  rg_ps2_padmc   # (emufinal fold) no rg_sce_padmc: the game pad / save services below
+  rg_native_input rg_native_saves rg_native_iop   # (L5dev) the game pad / save services, fileio roots
   rg_ps2_spu rg_ps2_sound
   rg_ps2_spin
   rg_icon rg_discord
@@ -19,7 +20,7 @@ target_link_libraries(rg_runtime PUBLIC
 # guest-side smoke workload shared by the demo and tests/runtime
 add_library(rg_runtime_demo_guest STATIC demo/demo_guest.h demo/demo_guest.c)
 target_include_directories(rg_runtime_demo_guest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/demo)
-target_link_libraries(rg_runtime_demo_guest PUBLIC rg_runtime)
+target_link_libraries(rg_runtime_demo_guest PUBLIC rg_runtime rg_sce_padmc)   # libpad: the tests/padmc fixture
 
 add_executable(rg-runtime-demo demo/runtime_demo.c)
 target_link_libraries(rg-runtime-demo PRIVATE rg_runtime_demo_guest rg_runtime rg_flags)

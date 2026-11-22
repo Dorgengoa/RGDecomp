@@ -7,7 +7,7 @@
    one local, or a scalar-per-axis divide differs from a Vec4-field
    divide). */
 #include "types.h"
-#include "libvu0.h"
+#include "port/vmath.h" /* was libvu0.h */
 #include "vec.h"
 
 /*rgp*/
@@ -18,7 +18,7 @@
 /*rgp*/
 
 s32 DynColliderEllipsoidPushSegmentMaybe_166ba0(void *arg0v, Vec4 *arg1, Vec4 *arg2)
-{ RG_VU0_FRAME;
+{ 
     u8 *arg0 = (u8 *)arg0v;
     Vec4 vb __attribute__((aligned(16)));
     Vec4 va __attribute__((aligned(16)));
@@ -41,7 +41,7 @@ s32 DynColliderEllipsoidPushSegmentMaybe_166ba0(void *arg0v, Vec4 *arg1, Vec4 *a
     va.y /= *(f32 *)(arg0 + 0x134);
     va.z /= *(f32 *)(arg0 + 0x138);
 
-    Vu0UnitVector(&closeA);
+    do { rgv_st((void *)(&closeA), RGV_VF0); } while (0);
     t = PointSegmentClosest_13dcc0(&closeA, &vb, &va, &closeB);
     if (1.0f > t) {
 

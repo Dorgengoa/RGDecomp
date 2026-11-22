@@ -441,33 +441,14 @@ static void m_native_sdk(void *a)
 {
     (void)a;
     uint64_t hle0 = rg_iop_hle_total();
-    CHECK(sceSifRebootIop_11fcd0("rom0:UDNL cdrom0:\\MODULES\\IOPRP300.IMG;1") == 1);
-    CHECK(sceSifSyncIop_11fc80() == 1);
+    /* (emufinal av) the native boot answers (RebootIop / SyncIop / InitIopHeap / LoadModule) and the
+     * native fileio (sceOpen..sceLseek) are gone: no game call site is left (docs/NATIVE-IOP.md 6) */
     sceSifInitRpc_119b60(0);
-    CHECK(sceSifInitIopHeap() == 0);
-    CHECK(sceFsReset() == 0);
-    for (int i = 0; i < 15; i++)
-        CHECK(sceSifLoadModule_11f7a0("cdrom0:\\MODULES\\X.IRX;1", 0, NULL) == i + 1);
-    CHECK(sceSifIsAliveIop() == 1);
     CHECK(((unsigned)sceSifGetReg(SIF_REG_SMFLAG) & 0x70000u) == 0x70000u); /* booted */
     sceSifSetReg(SIF_REG_SMFLAG, 0x10000);                                   /* EE writes clear */
     CHECK(((unsigned)sceSifGetReg(SIF_REG_SMFLAG) & 0x70000u) == 0x60000u);
     sceSifSetSreg(3, 0xABCD);
     CHECK(sceSifGetSreg(3) == 0xABCD);
-    /* fileio: host files directly */
-    int fd = sceOpen_11b928("host0:SIF_NATIVE_FIO.BIN", SCE_WRONLY | SCE_CREAT | SCE_TRUNC);
-    CHECK(fd >= 1);
-    CHECK(sceWrite_11c1e0(fd, "NATIVE-FILEIO!", 14) == 14);
-    CHECK(sceClose_11bbb8(fd) == 0);
-    fd = sceOpen_11b928("cdrom0:\\SIF_NATIVE_FIO.BIN;1", SCE_RDONLY);
-    CHECK(fd >= 1);
-    CHECK(sceLseek_11bd30(fd, 0, SCE_SEEK_END) == 14);
-    CHECK(sceLseek_11bd30(fd, 7, SCE_SEEK_SET) == 7);
-    char rb[32] = {0};
-    CHECK(sceRead_11bf70(fd, rb, 32) == 7 && memcmp(rb, "FILEIO!", 7) == 0);
-    CHECK(sceClose_11bbb8(fd) == 0 && sceClose_11bbb8(fd) < 0);
-    CHECK(sceOpen_11b928("cdrom0:\\NOPE.BIN;1", SCE_RDONLY) < 0);
-    CHECK(sceOpen_11b928("mc0:/BASLUS/x", SCE_RDONLY) < 0);
     /* no IOP server: bind answers (the game polls +0x24), calls run their end function,
      * DMA completes at once, heap handles are aligned budget handles; all counted */
     uint64_t unc0 = rg_iop_unconverted_total();
@@ -491,7 +472,7 @@ static void m_native_sdk(void *a)
     if (hle)
         fprintf(stderr, "  %llu HLE entries in native mode\n", (unsigned long long)hle);
     CHECK(hle == 0);
-    CHECK(rg_iop_hle_count("sif_rpc_call") == 0 && rg_iop_api_count("sceSifLoadStartModule") >= 15);
+    CHECK(rg_iop_hle_count("sif_rpc_call") == 0);
 }
 
 static void t_native_sdk(void)

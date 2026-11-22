@@ -27,7 +27,7 @@ extern s32 D_004DB920[];
 extern s32 D_004DB92C[];
 
 s32 AiCmdStepTowardPointMaybe_2c8a70(u8 *arg0)
-{ RG_VU0_FRAME;
+{ 
     V4 vb __attribute__((aligned(16)));
     V4 va __attribute__((aligned(16)));
     V4 c __attribute__((aligned(16)));

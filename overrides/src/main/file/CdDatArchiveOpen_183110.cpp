@@ -19,7 +19,6 @@ typedef struct Buf { s32 w0; u8 *data; s32 size; } Buf;
 
 void OperatorDeleteArray_100820(u8 *);
 u8 *OperatorNewArray_100900(s32);
-void DelayThread_117618(s32);
 void Qsort_132d08(u8 *, s32, s32, void *);
 char *strcat(char *, const char *);
 char *strcpy(char *, const char *);

@@ -279,7 +279,7 @@ void rg_host_destroy(rg_host *h);
 const char *rg_host_last_error(void);
 
 /* Process pending events (window, keyboard, gamepad hot-plug, hotkeys:
- * Alt+Enter / F11 fullscreen, F12 screenshot, Esc quit).  Returns 0 when
+ * Alt+Enter / F11 fullscreen, F12 screenshot; Esc does not quit).  Returns 0 when
  * the user asked to quit. */
 int rg_host_pump(rg_host *h);
 void rg_host_set_title(rg_host *h, const char *title);
@@ -405,6 +405,26 @@ void rg_host_look_latch(rg_host *h, uint32_t vbl, rg_look *out);
 void rg_host_look_inject(rg_host *h, float dx, float dy);
 void rg_host_set_look_active(rg_host *h, bool active);
 bool rg_host_look_captured(const rg_host *h);
+/* Free camera (docs/INPUT.md "Free camera"; the game side is src/game/rg_freecam.c).
+ * rg_host_freecam_take: the request since the last call, only while input.free_camera is
+ * on: 0 none, 1 toggle (input.bind.ui_free_camera, input.free_camera_chord), 2 leave (Esc /
+ * pad East while the free camera is engaged).  rg_host_freecam_set_active: the game engaged
+ * (or left) the free camera: the window captures the mouse for it (focused, overlay closed),
+ * output is muted (presentation only) and a small "FREE CAMERA" line is drawn over the
+ * window (never in shots or the run hash).  rg_host_freecam_read: the live controls (mouse
+ * motion and wheel since the previous read); all zero headless, unfocused or with the
+ * overlay open.  rg_host_freecam_notice: a short line drawn over the window for 2 s. */
+typedef struct rg_freecam_in {
+    float move_x, move_y, move_z;   /* right, up, forward: -1..1 */
+    float look_x, look_y;           /* stick: -1..1, + = turn right / look up */
+    float mouse_yaw, mouse_pitch;   /* radians since the last read, + = right / up */
+    float zoom;                     /* + = narrower view: held input -1..1 plus wheel steps */
+    int fast, slow, reset;
+} rg_freecam_in;
+int rg_host_freecam_take(rg_host *h);
+void rg_host_freecam_set_active(rg_host *h, bool active);
+void rg_host_freecam_read(rg_host *h, rg_freecam_in *out);
+void rg_host_freecam_notice(rg_host *h, const char *text);
 /* The game's hint which camera read the right stick in the last few fields
  * (RG_CAMVIEW_* in rg_input.h: none, the orbit camera, first person), for the
  * camera stick convention (docs/INPUT.md "Camera stick convention"); live
@@ -448,6 +468,12 @@ bool rg_host_port_connected(const rg_host *h, int port);
 int rg_host_take_paste(rg_host *h, char *out, size_t cap);
 int rg_host_take_copy_request(rg_host *h);
 int rg_host_set_clipboard(rg_host *h, const char *text);
+/* The online battle's address pad (src/game/rg_textentry.c): while on (and the settings overlay
+ * is closed), SDL text input runs and digits, '.', ':' are queued as text, Backspace as '\b' and
+ * Enter as '\n'; those keys (1 / 3 / Backspace / Enter are pad buttons by default) do not reach
+ * the pad.  rg_host_take_game_typed hands the queue over once (count; 0 = nothing). */
+void rg_host_set_game_typing(rg_host *h, int on);
+int rg_host_take_game_typed(rg_host *h, char *out, size_t cap);
 /* Keep the window responsive during a long wait inside a field (online lock-step): pumps the OS
  * event queue without handling anything (events stay queued for rg_host_pump). */
 void rg_host_keepalive(rg_host *h);

@@ -5,6 +5,7 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: accessibility.ui_scale (src/settings/rg_layout.h) */
 extern float rg_layout_ui_scale(void);
 extern void rg_layout_about_xy_begin(float ax_px, float ay_px, float kx, float ky);
@@ -191,39 +192,39 @@ s32 HpGaugeDrawBar_31c310(Self *self, s32 id, s32 mode, f32 a, f32 unused, f32 b
     rg_ui_about = rg_layout_ui_scale() != 1.0f;
     if (rg_ui_about)
         rg_layout_about_xy_begin((f32)scr[0], (f32)scr[1], rg_layout_ui_scale(), rg_layout_ui_scale());
-    GsPktSetOriginMode_13e2f0(dl, 0);
-    GsPktSetTextured_13e400(dl, 0);
-    GsPktSetZWriteMask_13e430(dl, 0);
-    GsPktSetAlphaBlend_13e500(dl, 1);
-    GsPktSetBlendMode_13e4f0(dl, 1);
-    GsPktEnableZTest_13e460(dl, 1);
-    GsPktSetZTest_13e450(dl, 0);
-    GsPktSetGouraud_13e3b0(dl, 1);
-    GsPktSetTexFilter_13e3d0(dl, 0);
-    GsPktSetAntialias_13e390(dl, 0);
+    rg2d_origin_mode(dl, 0);
+    rg2d_textured(dl, 0);
+    rg2d_zwrite_mask(dl, 0);
+    rg2d_blend_on(dl, 1);
+    rg2d_blend_mode(dl, 1);
+    rg2d_ztest_on(RG2D_H(dl), 1);
+    rg2d_ztest(dl, 0);
+    rg2d_gouraud(dl, 1);
+    rg2d_filter(dl, 0);
+    rg2d_antialias(dl, 0);
     if (sel) {
-        GsPktOpenPrim_13f730(dl, 3);
-        GsPktWriteAD_13ec80(dl, 0x40, ((s64)(w - 1) << 16) | ((s64)(h - 1) << 48));
-        GsPktSetRGBAQ_13ee40(dl, 0x80, 0x80, 0x80, (s32)(96.0f * c * self->alpha));
-        GsPktSetXYZPixel_13f110(dl, p0[0], p0[1], scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p1[0], p0[1], scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p0[0], p1[1], scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p0[0], p1[1], scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p1[0], p0[1], scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p1[0], p1[1], scr[2]);
-        GsPktClose_13f5b0(dl);
+        rg2d_prims(dl, RG2D_TRI);
+        rg2d_scissor(RG2D_H(dl), 0, 0, w - 1, h - 1);
+        rg2d_rgbaq(dl, 0x80, 0x80, 0x80, (s32)(96.0f * c * self->alpha));
+        rg2d_xy(dl, p0[0], p0[1], scr[2]);
+        rg2d_xy(dl, p1[0], p0[1], scr[2]);
+        rg2d_xy(dl, p0[0], p1[1], scr[2]);
+        rg2d_xy(dl, p0[0], p1[1], scr[2]);
+        rg2d_xy(dl, p1[0], p0[1], scr[2]);
+        rg2d_xy(dl, p1[0], p1[1], scr[2]);
+        rg2d_flush(dl);
     }
     if (sel) {
-        GsPktOpenPrim_13f730(dl, 3);
-        GsPktWriteAD_13ec80(dl, 0x40, ((s64)(w - 1) << 16) | ((s64)(h - 1) << 48));
-        GsPktSetRGBAQ_13ee40(dl, 0, 0, 0, (s32)(96.0f * c * self->alpha));
-        GsPktSetXYZPixel_13f110(dl, p0[0] + 2, p0[1] + 2, scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p1[0] - 2, p0[1] + 2, scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p0[0] + 2, p1[1] - 2, scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p0[0] + 2, p1[1] - 2, scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p1[0] - 2, p0[1] + 2, scr[2]);
-        GsPktSetXYZPixel_13f110(dl, p1[0] - 2, p1[1] - 2, scr[2]);
-        GsPktClose_13f5b0(dl);
+        rg2d_prims(dl, RG2D_TRI);
+        rg2d_scissor(RG2D_H(dl), 0, 0, w - 1, h - 1);
+        rg2d_rgbaq(dl, 0, 0, 0, (s32)(96.0f * c * self->alpha));
+        rg2d_xy(dl, p0[0] + 2, p0[1] + 2, scr[2]);
+        rg2d_xy(dl, p1[0] - 2, p0[1] + 2, scr[2]);
+        rg2d_xy(dl, p0[0] + 2, p1[1] - 2, scr[2]);
+        rg2d_xy(dl, p0[0] + 2, p1[1] - 2, scr[2]);
+        rg2d_xy(dl, p1[0] - 2, p0[1] + 2, scr[2]);
+        rg2d_xy(dl, p1[0] - 2, p1[1] - 2, scr[2]);
+        rg2d_flush(dl);
     }
     p1[0] -= 3;
     p0[0] += 3;
@@ -238,22 +239,22 @@ s32 HpGaugeDrawBar_31c310(Self *self, s32 id, s32 mode, f32 a, f32 unused, f32 b
     r = *(U3 *)&D_0047F280;
     g = *(U3 *)&D_0047F290;
     bl = *(U3 *)&D_0047F2A0;
-    GsPktOpenPrim_13f730(dl, 3);
-    GsPktWriteAD_13ec80(dl, 0x40, ((s64)(w - 1) << 16) | ((s64)(h - 1) << 48));
+    rg2d_prims(dl, RG2D_TRI);
+    rg2d_scissor(RG2D_H(dl), 0, 0, w - 1, h - 1);
     k = 128.0f * c;
-    GsPktSetRGBAQ_13ee40(dl, r.i[0], g.i[0], bl.i[0], (s32)(k * self->alpha));
-    GsPktSetXYZPixel_13f110(dl, p0[0], p0[1] + 3, scr[2]);
-    GsPktSetRGBAQ_13ee40(dl, r.i[1], g.i[1], bl.i[1], (s32)(k * self->alpha));
-    GsPktSetXYZPixel_13f110(dl, n, p0[1] + 3, scr[2]);
-    GsPktSetRGBAQ_13ee40(dl, r.i[0], g.i[0], bl.i[0], (s32)(k * self->alpha));
-    GsPktSetXYZPixel_13f110(dl, p0[0], p1[1] - 3, scr[2]);
-    GsPktSetRGBAQ_13ee40(dl, r.i[0], g.i[0], bl.i[0], (s32)(k * self->alpha));
-    GsPktSetXYZPixel_13f110(dl, p0[0], p1[1] - 3, scr[2]);
-    GsPktSetRGBAQ_13ee40(dl, r.i[1], g.i[1], bl.i[1], (s32)(k * self->alpha));
-    GsPktSetXYZPixel_13f110(dl, n, p1[1] - 3, scr[2]);
-    GsPktSetRGBAQ_13ee40(dl, r.i[1], g.i[1], bl.i[1], (s32)(k * self->alpha));
-    GsPktSetXYZPixel_13f110(dl, n, p0[1] + 3, scr[2]);
-    GsPktClose_13f5b0(dl);
+    rg2d_rgbaq(dl, r.i[0], g.i[0], bl.i[0], (s32)(k * self->alpha));
+    rg2d_xy(dl, p0[0], p0[1] + 3, scr[2]);
+    rg2d_rgbaq(dl, r.i[1], g.i[1], bl.i[1], (s32)(k * self->alpha));
+    rg2d_xy(dl, n, p0[1] + 3, scr[2]);
+    rg2d_rgbaq(dl, r.i[0], g.i[0], bl.i[0], (s32)(k * self->alpha));
+    rg2d_xy(dl, p0[0], p1[1] - 3, scr[2]);
+    rg2d_rgbaq(dl, r.i[0], g.i[0], bl.i[0], (s32)(k * self->alpha));
+    rg2d_xy(dl, p0[0], p1[1] - 3, scr[2]);
+    rg2d_rgbaq(dl, r.i[1], g.i[1], bl.i[1], (s32)(k * self->alpha));
+    rg2d_xy(dl, n, p1[1] - 3, scr[2]);
+    rg2d_rgbaq(dl, r.i[1], g.i[1], bl.i[1], (s32)(k * self->alpha));
+    rg2d_xy(dl, n, p0[1] + 3, scr[2]);
+    rg2d_flush(dl);
     }
         }
     }

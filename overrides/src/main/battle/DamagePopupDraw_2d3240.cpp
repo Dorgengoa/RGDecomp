@@ -5,6 +5,7 @@
 extern "C" void rg_layout_about_begin(float ax, int screen_px);
 extern "C" void rg_layout_about_end(void);
 #include "vec.h"
+#include "port/rg2d.h"
 
 class Cam {
 public:
@@ -53,12 +54,6 @@ typedef struct Sys {
 extern "C" {
 void Sprintf_1343b8(char *, char *, s32);
 f32 VecDistSq_13d360(Vec4 *, Pop *);
-void GsPktSetTexture_13ec00(s32, s32);
-void GsPktSetUV_13ed60(s32, s32, s32);
-void GsPktSetRGBAQVec_13edd0(s32, f32 *);
-void GsPktSetXYZ_13ef10(s32, s32, s32, s32);
-void GsPktClose_13f5b0(s32);
-void GsPktOpenPrim_13f730(s32, s32);
 s32 DrawEnvGetTop_1450c0(s32);
 s32 DrawEnvGetLeft_1450f0(s32);
 s32 DrawEnvGetHeight_1451d0(s32);
@@ -179,14 +174,14 @@ extern "C" void DamagePopupDraw_2d3240(Pop *p, s32 pk, s32 tex, u8 flags, f32 di
             dy = 0;
             INVIEW(pos[0], pos[1], pos[0] + dx, pos[1] + dy, return);
             rg_layout_about_begin((float)pos[0], 0);
-            GsPktOpenPrim_13f730(pk, 6);
-            GsPktSetTexture_13ec00(pk, tex);
-            GsPktSetRGBAQVec_13edd0(pk, p->col);
-            GsPktSetUV_13ed60(pk, tbl.e[i].u, tbl.e[i].v);
-            GsPktSetXYZ_13ef10(pk, pos[0], pos[1], 0);
-            GsPktSetUV_13ed60(pk, tbl.e[i].u + tbl.e[i].w, tbl.e[i].v + tbl.e[i].h);
-            GsPktSetXYZ_13ef10(pk, pos[0] + (tbl.e[i].w << 4), pos[1] + (tbl.e[i].h << 4), 0);
-            GsPktClose_13f5b0(pk);
+            rg2d_prims(RG2D_H(pk), RG2D_SPRITE);
+            rg2d_texture_node(RG2D_H(pk), RG2D_H(tex));
+            rg2d_rgbaq_v(RG2D_H(pk), (const float *)(p->col));
+            rg2d_uv(RG2D_H(pk), tbl.e[i].u, tbl.e[i].v);
+            rg2d_xy16(RG2D_H(pk), pos[0], pos[1], 0);
+            rg2d_uv(RG2D_H(pk), tbl.e[i].u + tbl.e[i].w, tbl.e[i].v + tbl.e[i].h);
+            rg2d_xy16(RG2D_H(pk), pos[0] + (tbl.e[i].w << 4), pos[1] + (tbl.e[i].h << 4), 0);
+            rg2d_flush(RG2D_H(pk));
             rg_layout_about_end();
             return;
         }
@@ -224,26 +219,26 @@ extern "C" void DamagePopupDraw_2d3240(Pop *p, s32 pk, s32 tex, u8 flags, f32 di
         pos[0] += k * cw << 4;
         INVIEW(pos[0], pos[1], pos[0] + (cw << 4), pos[1] + (ch << 4), continue);
         rg_layout_about_begin((float)rg_ax, 0);
-        GsPktOpenPrim_13f730(pk, 6);
-        GsPktSetTexture_13ec00(pk, tex);
-        GsPktSetRGBAQVec_13edd0(pk, p->col);
-        GsPktSetUV_13ed60(pk, uu, vv);
-        GsPktSetXYZ_13ef10(pk, pos[0], pos[1], 0);
+        rg2d_prims(RG2D_H(pk), RG2D_SPRITE);
+        rg2d_texture_node(RG2D_H(pk), RG2D_H(tex));
+        rg2d_rgbaq_v(RG2D_H(pk), (const float *)(p->col));
+        rg2d_uv(RG2D_H(pk), uu, vv);
+        rg2d_xy16(RG2D_H(pk), pos[0], pos[1], 0);
         if (small) {
             if (big) {
-                GsPktSetUV_13ed60(pk, uu + 0x13, vv + 0x19);
+                rg2d_uv(RG2D_H(pk), uu + 0x13, vv + 0x19);
             } else {
-                GsPktSetUV_13ed60(pk, uu + 0x14, vv + 0x1A);
+                rg2d_uv(RG2D_H(pk), uu + 0x14, vv + 0x1A);
             }
         } else {
             if (big) {
-                GsPktSetUV_13ed60(pk, uu + 0xB, vv + 0x10);
+                rg2d_uv(RG2D_H(pk), uu + 0xB, vv + 0x10);
             } else {
-                GsPktSetUV_13ed60(pk, uu + 0xC, vv + 0x11);
+                rg2d_uv(RG2D_H(pk), uu + 0xC, vv + 0x11);
             }
         }
-        GsPktSetXYZ_13ef10(pk, pos[0] + (cw << 4), pos[1] + (ch << 4), 0);
-        GsPktClose_13f5b0(pk);
+        rg2d_xy16(RG2D_H(pk), pos[0] + (cw << 4), pos[1] + (ch << 4), 0);
+        rg2d_flush(RG2D_H(pk));
         rg_layout_about_end();
     }
 }

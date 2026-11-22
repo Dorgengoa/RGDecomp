@@ -45,6 +45,10 @@ reviewed into REVIEWED with a reason.  --inject (the control test) adds one synt
 site of each kind, so --check --inject must fail.
 
 Pure text processing; no build needed (--build only adds the generated overlay sources).
+
+Cache (lane cut3d5, tools/native/census_cache.py): with --build the per-file results are kept in
+<build>/census-cache/addr_census.json and a file is read again only when its mtime or size changed
+(or one of the scanner scripts did); --no-cache scans everything (the control: same output).
 """
 from __future__ import annotations
 
@@ -57,6 +61,7 @@ from pathlib import Path
 PORT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hw_census  # noqa: E402
+from census_cache import FileCache  # noqa: E402
 
 ARENA = re.compile(r"\b(RG_OVL_ARENA_PTR|RG_MAIN_BSS_PTR|rg_ovl_host_ptr|rg_ovl_ps2_addr|"
                    r"rg_ovl_resolve_fn|rg_ovl_resident_ptr)\s*\(|"
@@ -103,26 +108,37 @@ def leave_rules():
         return {}
 
 
-def data_liveness(files) -> dict[str, bool]:
+def data_liveness(files, cache=None) -> dict[str, bool]:
     """data2c file -> does compiled code reach one of its tables?  Roots: every D_xxxxxxxx
     spelled in a compiled code file (not a data2c table, not an extern-only line); then a
     reached table reaches what its words reference."""
     defs: dict[str, set] = {}
     refs: dict[str, set] = {}
     alive: set = set()
-    for src, f in files:
+    def one(f):
+        # (cut3d5) the per-file part, cached: [defs, refs] of a data2c table file, [alive symbols] of code
         try:
             s = hw_census.strip_comments(f.read_text(encoding="utf-8", errors="replace"))
         except OSError:
+            return None
+        if f.stem.startswith("data2c_"):
+            d = set(DDEF.findall(s))
+            return [sorted(d), sorted(set(DSYM.findall(s)) - d)]
+        al = set()
+        for ln in s.splitlines():
+            if "D_" in ln and not ln.lstrip().startswith("extern"):
+                al.update(DSYM.findall(ln))
+        return [sorted(al)]
+    for src, f in files:
+        r = cache.get(f, "live", lambda: one(f)) if cache else one(f)
+        if r is None:
             continue
         key = f.as_posix()
         if f.stem.startswith("data2c_"):
-            defs[key] = set(DDEF.findall(s))
-            refs[key] = set(DSYM.findall(s)) - defs[key]
+            defs[key] = set(r[0])
+            refs[key] = set(r[1])
         else:
-            for ln in s.splitlines():
-                if "D_" in ln and not ln.lstrip().startswith("extern"):
-                    alive.update(DSYM.findall(ln))
+            alive.update(r[0])
     changed = True
     live: dict[str, bool] = {k: False for k in defs}
     while changed:
@@ -142,7 +158,7 @@ HW_CLASS = {"hw": "arith", "data-hw": "arith", "lit-hw": "arith", "spr": "arith"
 
 def extra_files(build: Path | None):
     out = []
-    for d in ("src/native/ovl", "src/native/vu0"):
+    for d in ("src/native/ovl", "src/native/vu0", "src/native/math"):
         for f in sorted((PORT / d).glob("*.[ch]")):
             if not f.name.endswith("_tests.c"):
                 out.append(("native", f))
@@ -218,20 +234,28 @@ def main(argv=None) -> int:
                     help="exit 1 if any arith or marker site is left (ctest native_only.addr_census)")
     ap.add_argument("--inject", action="store_true",
                     help="add one synthetic site per gated kind (the gate's control test)")
+    ap.add_argument("--no-cache", action="store_true", help="scan every file (no <build>/census-cache)")
     a = ap.parse_args(argv)
     rows = []
     files = hw_census.compile_set() + extra_files(a.build)
+    here = Path(__file__).resolve().parent
+    cache = FileCache(a.build.resolve() / "census-cache" / "addr_census.json" if a.build and not a.no_cache else None,
+                      [here / "addr_census.py", here / "hw_census.py", here / "census_cache.py"] +
+                      [p for p in [PORT / "tools" / "stages" / "hwaccess.py"] if p.is_file()])
+    if cache.file:
+        for d in ("game", "overrides", "missing", "src"):
+            cache.index(PORT / d)
     if a.inject:
         tmp = PORT / "out" / "addr_census"
         tmp.mkdir(parents=True, exist_ok=True)
         (tmp / "inject_site.c").write_text(INJECT, encoding="utf-8")
         files.append(("inject", tmp / "inject_site.c"))
-    live = data_liveness(files)
+    live = data_liveness(files, cache)
     reviewed = dict(leave_rules())
     reviewed.update(REVIEWED)
     used_rev: set = set()
     for src, f in files:
-        for r in hw_census.scan(src, f):
+        for r in cache.get(f, "hw:" + src, lambda: [list(x) for x in hw_census.scan(src, f)]):
             _src, kind, rel, ln, fn, addr, reg, own, lane, t = r
             cl = HW_CLASS.get(kind, "arith")
             if kind in ("data-hw", "lit-spr") and live.get(f.as_posix()) is False:
@@ -251,7 +275,9 @@ def main(argv=None) -> int:
                 elif kind == "lit-kseg":
                     cl = "marker"
             rows.append((kind, cl, src, rel, ln, addr, t))
-        rows += scan_extra(src, f)
+        rows += [tuple(x) for x in cache.get(f, "extra:" + src, lambda: [list(x) for x in scan_extra(src, f)])]
+    cache.save()
+    print(cache.summary(), file=sys.stderr)
     dr = PORT / "game" / "DATARELOC.tsv"
     if dr.is_file():
         for ln in dr.read_text(encoding="utf-8").splitlines()[1:]:

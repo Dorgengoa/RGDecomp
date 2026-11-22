@@ -1,22 +1,21 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 /* Online Insectron 2-Player Battle: the player's way in, inside the game's own INSMENU screens
- * (lane insnet 2026-11-12; USER: online interfaces use the game's existing assets and
- * characters; docs/INSECTRON-VERSUS.md "Online 2-Player Battle").
+ * (lanes insnet 2026-11-12, insnet2 2026-11-16; USER: online interfaces use the game's existing
+ * assets and characters; docs/INSECTRON-VERSUS.md section 8).
  *
- * 2-Player Battle -> Controller setting: Left / Right on a player's row also offers
- * "Online rival" (the game's own row, text and controller icon).  Player 2 online = this game
- * HOSTS (the rival joins as Player 2); Player 1 online = this game JOINS (the rival hosts as
- * Player 1).  Each player loads their own data with the game's load screens.  "Begin battle"
- * then runs the flow below through the stadium's own confirm dialog (yes / no, the menu's
- * frame and font) and, for the joiner, the game's own text entry for the address:
+ * The mode list's Online Battle row runs the flow below through the stadium's own confirm dialog
+ * (yes / no, the menu's frame and font) and, for the joiner, the address pad (rg_textentry.c):
  *
- *   host:  "Waiting for your rival..." (address shown) -> rival arrives -> "Start?" -> go
- *   join:  address entry -> "Calling your rival..." -> "Start?" -> go
- *   go:    both answered yes -> this process relaunches itself as the session (rg_insnet.c),
- *          handing the connection over (inherited socket), with the save it loaded
+ *   host:  "Waiting at a.b.c.d:7490..." -> rival arrives -> HELLO both ways
+ *   join:  address pad -> "Calling..." -> HELLO both ways
+ *   both:  the 2-Player menu: each player loads their OWN data ("Load Player 1's Data") ->
+ *          "Your rival is here! Start the battle?" -> both Yes (READY) -> rg_insnet_ui_go: the
+ *          loaded insects become this PC's side (host Player 1, joiner Player 2), the battle
+ *          starts in this process and the session (rg_insnet.c) takes the connection
  *
- * The overrides (overrides/src/overlays/insmenu/...) call the functions below; nothing here
- * opens a socket until "Begin battle" with an online rival. */
+ * HELLO must agree on the protocol (rg_net.h), the battle-rules id (rg_insnet.c) and the game data
+ * fingerprint; the two exes may be different builds.  The overrides (overrides/src/overlays/
+ * insmenu/...) call the functions below; nothing here opens a socket until Online Battle. */
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -73,6 +72,7 @@ static struct {
     char text[600];             /* the dialog text being shown */
     char fail[200];
     char peer[16];
+    char notice[120];           /* D_LOST: why the last session ended */
     int sent_go, got_go;
     int calls;                  /* connection attempts that failed (the joiner keeps calling) */
     uint64_t t0;
@@ -81,14 +81,6 @@ static struct {
     unsigned loaded_seq_at_begin;
 } U;
 
-static int g_argc;
-static char **g_argv;
-
-void rg_insnet_ui_set_argv(int argc, char **argv)
-{
-    g_argc = argc;
-    g_argv = argv;
-}
 
 /* ------------------------------------------------------------- the strings */
 static const char *saves_dir(void)
@@ -130,13 +122,15 @@ const char *rg_insnet_ui_text(int id)
     switch (id) {
     case D_ROW_TEXT:
         return "Online rival";
-    case D_ENTRY_TITLE:
-        return "Rival's address";
+    case D_ENTRY_TITLE:   /* the address pad's title (src/game/rg_textentry.c) */
+        snprintf(U.text, sizeof U.text, "Rival's address (port %d if none typed)", rg_insnet_menu_port());
+        return U.text;
     /* the stadium's confirm dialog has room for one line (about 44 characters) above Yes / No */
     case D_HOST_WAIT: {
         char ad[4][48];
         int n = rg_net_local_addresses(ad, 4);
-        snprintf(U.text, sizeof U.text, "Waiting at %s:%d. Stop waiting?", n ? ad[0] : "this PC", U.port);
+        snprintf(U.text, sizeof U.text, "Waiting at %s:%d. Stop waiting?",
+                 rg_insnet_local() ? "127.0.0.1" : n ? ad[0] : "this PC", U.port);
         return U.text;
     }
     case D_JOIN_CALL:
@@ -152,7 +146,7 @@ const char *rg_insnet_ui_text(int id)
     case D_NEED_DATA:
         return "Please load your own data first.";
     case D_LOST:
-        return "The connection to your rival was lost.";
+        return U.notice;
     case D_ROLE:
         return "Will you host the battle? (No: join one)";
     }
@@ -193,13 +187,14 @@ static void stop(void)
     U.want_entry = 0;
 }
 
-int rg_insnet_ui_active(void) { return U.state != S_IDLE || U.dialog_open; }
+int rg_insnet_ui_active(void) { return U.state != S_IDLE || U.dialog_open || rg_insnet_notice_pending(); }
 
 static void start_host(void)
 {
     char err[200];
     U.port = rg_insnet_menu_port();
-    U.listener = rg_net_sock_listen(U.port, err, sizeof err);
+    U.listener = rg_insnet_local() ? rg_net_sock_listen_local(U.port, err, sizeof err)
+                                   : rg_net_sock_listen(U.port, err, sizeof err);
     if (!U.listener) {
         char b[200];
         snprintf(b, sizeof b, "Port %d is busy.", U.port);
@@ -221,6 +216,30 @@ int rg_insnet_ui_begin(void)
     U.go2p_pending = 0;
     U.state = S_ROLE;
     U.want_dialog = D_ROLE;
+    {
+        /* --net-host / --net-join: the role (and the joiner's address) from the command line */
+        const char *addr = NULL;
+        int r = rg_insnet_cli_role(&addr);
+        if (r >= 0) {
+            U.want_dialog = 0;
+            U.role = r;
+            if (r == 0) start_host();
+            else {
+                char host[64];
+                int port;
+                char err[200];
+                snprintf(U.addr, sizeof U.addr, "%s", addr);
+                if (rg_net_parse_address(U.addr, host, sizeof host, &port) ||
+                    !(U.conn = rg_net_connect_begin(host, port, err, sizeof err)))
+                    fail("Couldn't find that address.");
+                else {
+                    U.state = S_JOIN_CALL;
+                    U.calls = 0;
+                    U.want_dialog = D_JOIN_CALL;
+                }
+            }
+        }
+    }
     return 1;
 }
 
@@ -231,26 +250,24 @@ const char *rg_insnet_ui_entry_initial(void)
 {
     static char a[64];
     last_address(a, sizeof a, 0);
-    if (!a[0]) snprintf(a, sizeof a, "192" ".168.1.2:%d", rg_insnet_menu_port());
-    return a;
+    return a;   /* "" the first time: the pad's title shows an example */
 }
 
 int rg_insnet_ui_entry_pending(void) { return U.entry_pending; }
 int rg_insnet_ui_dialog_id(void) { return U.dialog_open; }
 
-void rg_insnet_ui_entry_done(const char *text, int ok)
+/* the address as entered -> "host:port" (the menus' port when none is given; IPv6 in brackets).
+ * 0 = good; -1 with *why (a line for the pad's title).  The address pad (src/game/rg_textentry.c)
+ * checks with it on Confirm, rg_insnet_ui_entry_done again before calling. */
+int rg_insnet_ui_entry_check(const char *text, char *norm, size_t cap, const char **why)
 {
-    U.want_entry = 0;
-    U.entry_pending = 0;
-    if (!ok) {
-        stop();
-        return;
-    }
-    /* the entry keeps '*' / ' ' for empty cells.  On the letter grid there is no '.' or ':', so
-     * digit groups split by empty cells (R1 skips a cell) read as an IPv4 address: 4 groups =
-     * a.b.c.d, a 5th = the port ("203 0 113 5 7490").  Typed or pasted text keeps its own dots. */
+    /* the entry keeps '*' / ' ' for empty cells.  Digit groups split by empty cells (R1 skips a
+     * cell) read as an IPv4 address: 4 groups = a.b.c.d, a 5th = the port ("192 168 1 5 7490").
+     * Typed or pasted text keeps its own dots. */
     char a[64], groups[6][8];
     int n = 0, ng = 0, gl = 0, digits_only = 1;
+    static const char *bad = "That doesn't look like an address.";
+    if (why) *why = bad;
     for (const char *c = text; *c && n < 63; c++) {
         int sep = *c == '*' || *c == ' ' || *c == '\n' || *c == '.' || *c == ':';
         if (*c != '*' && *c != ' ' && *c != '\n') a[n++] = *c;
@@ -269,9 +286,64 @@ void rg_insnet_ui_entry_done(const char *text, int ok)
     }
     if (gl) ng++;
     a[n] = 0;
-    if (digits_only && (ng == 4 || ng == 5)) {
+    if (!n) {
+        if (why) *why = "Type your rival's address first.";
+        return -1;
+    }
+    int spaced = 0;
+    for (const char *c = text; *c; c++)
+        if ((*c == '*' || *c == ' ') && strpbrk(c, "0123456789")) spaced = 1;   /* a gap between groups */
+    if (digits_only && spaced && !strpbrk(a, ".:") && (ng == 4 || ng == 5)) {
         if (ng == 4) snprintf(a, sizeof a, "%s.%s.%s.%s", groups[0], groups[1], groups[2], groups[3]);
         else snprintf(a, sizeof a, "%s.%s.%s.%s:%s", groups[0], groups[1], groups[2], groups[3], groups[4]);
+    }
+    char host[64];
+    int port;
+    if (rg_net_parse_address(a, host, sizeof host, &port)) return -1;
+    /* no port typed: the menus' port (--net-port / $RG_NET_PORT, else 7490) */
+    const char *colon = strchr(a, ':');
+    int has_port = a[0] == '[' ? strstr(a, "]:") != NULL : (colon && !strchr(colon + 1, ':'));
+    if (!has_port) port = rg_insnet_menu_port();
+    /* digits and dots only: an IPv4 address, four numbers 0..255 */
+    if (strspn(host, "0123456789.") == strlen(host)) {
+        int parts = 0, v = -1, len = 0;
+        for (const char *c = host;; c++) {
+            if (*c >= '0' && *c <= '9') {
+                v = (v < 0 ? 0 : v) * 10 + (*c - '0');
+                if (++len > 3) return -1;
+            } else {
+                if (v < 0 || v > 255) {
+                    if (why) *why = v > 255 ? "Each number goes up to 255." : bad;
+                    return -1;
+                }
+                parts++;
+                v = -1;
+                len = 0;
+                if (!*c) break;
+            }
+        }
+        if (parts != 4) {
+            if (why) *why = "An address has four numbers: 192" ".168.1.5";
+            return -1;
+        }
+    }
+    if (strchr(host, ':')) snprintf(norm, cap, "[%s]:%d", host, port);
+    else snprintf(norm, cap, "%s:%d", host, port);
+    return 0;
+}
+
+void rg_insnet_ui_entry_done(const char *text, int ok)
+{
+    U.want_entry = 0;
+    U.entry_pending = 0;
+    if (!ok) {
+        stop();
+        return;
+    }
+    char a[80];
+    if (rg_insnet_ui_entry_check(text, a, sizeof a, NULL)) {
+        fail("That address doesn't look right.");
+        return;
     }
     char host[64];
     int port;
@@ -299,7 +371,7 @@ static void send_hello(void)
     memcpy(h.magic, "RGINSNET", 8);
     h.protocol = RG_NET_PROTOCOL;
     h.role = (uint32_t)U.role;
-    h.build = rg_insnet_build_id();
+    h.rules = rg_insnet_rules_id();
     h.data = rg_insnet_data_id();
     snprintf(h.name, sizeof h.name, "%s", U.role == 0 ? "Player 1" : "Player 2");
     uint8_t b[RG_NET_HELLO_BYTES];
@@ -381,8 +453,12 @@ static int tick_inner(void)
                     fail("That isn't a Rogue Galaxy game.");
                     return 1;
                 }
-                if (ph.protocol != RG_NET_PROTOCOL || ph.build != rg_insnet_build_id() || ph.data != rg_insnet_data_id()) {
+                if (ph.protocol != RG_NET_PROTOCOL || ph.rules != rg_insnet_rules_id()) {
                     fail("Your rival's game is another version.");
+                    return 1;
+                }
+                if (ph.data != rg_insnet_data_id()) {
+                    fail("Your rival's game data differs.");
                     return 1;
                 }
                 if (ph.role == (uint32_t)U.role) {
@@ -395,6 +471,7 @@ static int tick_inner(void)
                 U.state = S_LOAD;
                 U.loaded_seq_at_begin = mccard_last_loaded(NULL, NULL, 0);
                 U.go2p_pending = 1;
+                rg_insnet_event("online");
             } else if (m.type == RG_MSG_READY) {
                 U.got_go = 1;
             } else if (m.type == RG_MSG_BYE) {
@@ -415,6 +492,7 @@ static int tick_inner(void)
                 U.loaded_port = port;
                 U.state = S_FOUND;
                 U.want_dialog = D_FOUND;
+                rg_insnet_event("found");
             }
         }
         if (U.state == S_HELLO && rg_net_now_ms() - U.t0 > 10000) {
@@ -509,7 +587,7 @@ void rg_insnet_ui_answer(int id, int yes)
 }
 
 /* the next thing the 2-Player menu should open: a dialog id (> 0), -1 = the address entry,
- * -2 = relaunch now (the menu does nothing more), 0 = nothing */
+ * -2 = both said yes: rg_insnet_ui_go (the battle starts), 0 = nothing */
 int rg_insnet_ui_want(void)
 {
     if (U.state == S_GO) return -2;
@@ -519,9 +597,13 @@ int rg_insnet_ui_want(void)
         return -3;
     }
     if (U.dialog_open || U.entry_pending) return 0;
-    if (U.state == S_IDLE && rg_insnet_lost_notice()) {
-        U.dialog_open = D_LOST;
-        return D_LOST;
+    if (U.state == S_IDLE) {
+        const char *nt = rg_insnet_end_notice();
+        if (nt) {
+            snprintf(U.notice, sizeof U.notice, "%s", nt);
+            U.dialog_open = D_LOST;
+            return D_LOST;
+        }
     }
     if (U.want_entry) {
         U.want_entry = 0;
@@ -538,116 +620,51 @@ int rg_insnet_ui_want(void)
     return 0;
 }
 
-/* ------------------------------------------------------------------ relaunch */
-/* start this exe again as the session (the connection inherited), then end this process */
-void rg_insnet_ui_relaunch(void)
-{
-    char folder[1200];
-    snprintf(folder, sizeof folder, "%s/card%d%s", saves_dir(), U.loaded_port + 1, U.loaded_path);
-    char *slash = strrchr(folder, '/');   /* the data file -> its save folder */
-    if (slash && slash > folder + strlen(saves_dir()) + 6) *slash = 0;
-    uint64_t h = rg_net_sock_handle_for_child(U.sock);
-    char hs[32];
-    snprintf(hs, sizeof hs, "%llu", (unsigned long long)h);
-    /* bytes this process already read past the rival's "go" belong to the session: hand them
-     * over in a file (the session puts them back in front of its receive buffer) */
-    char ho[1200];
-    size_t left = 0;
-    const uint8_t *rx = rg_net_sock_rx(U.sock, &left);
-    snprintf(ho, sizeof ho, "%s/netplay", saves_dir());
-#ifdef _WIN32
-    CreateDirectoryA(ho, NULL);
-#else
-    mkdir(ho, 0755);
-#endif
-    snprintf(ho, sizeof ho, "%s/netplay/handover.bin", saves_dir());
-    FILE *f = fopen(ho, "wb");
-    if (f) {
-        if (left) fwrite(rx, 1, left, f);
-        fclose(f);
-    }
-    const char *extra[] = {"--net-handle", hs, "--net-role", U.role == 0 ? "host" : "join", "--net-save", folder,
-                           "--net-handover-file", ho, "--net-relaunch"};
-    rg_insnet_spawn_self(g_argc, g_argv, extra, 9);
-}
+/* ------------------------------------------------------------------- the go */
+/* game symbols for the go (prototypes as game/include/port/game_protos.h) */
+void *GetGameData_1fede0(void);
+void *RecordGetPayloadIfKind1E_430b70(void *);
+int RecordSetStateClamped_430db0(void *, int, int);
+void insmenu_InsectVsTwoPlayerPanelFadeOut_4f1bc0(void);
+extern unsigned char D_00484304;
+extern int32_t insmenu_D_004F9980[];   /* the 2-Player menu's row codes (row 3: Battle Start!!) */
 
-/* start this exe with argv minus any --net-* plus extra; the caller's process then ends */
-void rg_insnet_spawn_self(int argc, char **argv, const char *const *extra, int nextra)
+/* both players said "Start the battle?" Yes (the 2-Player menu step, rg_insnet_ui_want() == -2):
+ * this PC's loaded insects become its own side, the session takes the connection and the battle
+ * starts as "Battle Start!!" + "Are you ready to start the battle?" Yes would start it */
+void rg_insnet_ui_go(void)
 {
-    char *args[256];
-    int n = 0;
-    args[n++] = argv && argc ? argv[0] : (char *)"rg-game";
-    for (int i = 1; argv && i < argc && n < 200; i++) {
-        if (!strncmp(argv[i], "--net-", 6)) {
-            if (strcmp(argv[i], "--net-exit-at-end") && strcmp(argv[i], "--net-solo") && strcmp(argv[i], "--net-relaunch") &&
-                i + 1 < argc)
-                i++;
-            continue;
+    uint8_t *g = (uint8_t *)GetGameData_1fede0();
+    uint32_t rec = g ? *(uint32_t *)(g + 0x24) : 0;
+    uint8_t *pl = rec ? (uint8_t *)RecordGetPayloadIfKind1E_430b70((void *)(uintptr_t)rec) : NULL;
+    if (pl) {
+        /* the player loaded their data as Player 1 (pool 0); the joiner is Player 2 (pool 1).
+         * The other pool is a copy until the rival's team arrives in the battle (rg_insnet.c). */
+        if (U.role == 1) {
+            memcpy(pl + 0x10 + 0x258, pl + 0x10, 0x258);
+            pl[0x0E] = pl[0x0D];
+            memcpy(pl + 0x09, pl + 0x05, 4);
+        } else {
+            memcpy(pl + 0x10 + 0x258, pl + 0x10, 0x258);
+            pl[0x0E] = pl[0x0D];
         }
-        if (!strcmp(argv[i], "--shot") && i + 1 < argc &&
-            strtoull(argv[i + 1], NULL, 0) > rg_runtime_get_stats()->fields) {
-            args[n++] = argv[i++];   /* a shot still to come: the session takes it (tests) */
-            args[n++] = argv[i];
-            continue;
-        }
-        if ((!strcmp(argv[i], "--shot") || !strcmp(argv[i], "--screenshot") || !strcmp(argv[i], "--input")) &&
-            i + 1 < argc) {
-            i++;   /* the first process's shots / script, not the session's */
-            continue;
-        }
-        args[n++] = argv[i];
+        pl[0x04] |= 7;                  /* controllers set, both players loaded */
+        pl[0x4C6] = pl[0x4C7] = 0;      /* each player on their own first controller */
     }
-    for (int i = 0; i < nextra && n < 254; i++) args[n++] = (char *)extra[i];
-    args[n] = NULL;
-    fflush(stdout);
-    fflush(stderr);
-#ifdef _WIN32
-    char exe[1024];
-    if (!GetModuleFileNameA(NULL, exe, sizeof exe)) return;
-    char cmd[8192];
-    size_t L = 0;
-    for (int i = 0; i < n && L < sizeof cmd - 4; i++) {
-        const char *a = i == 0 ? exe : args[i];
-        L += (size_t)snprintf(cmd + L, sizeof cmd - L, "%s\"%s\"", i ? " " : "", a);
-    }
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof si);
-    si.cb = sizeof si;
-    if (CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        fprintf(stderr, "rg-game: online battle: the session starts (pid %lu)\n", (unsigned long)pi.dwProcessId);
-        _Exit(0);
-    }
-    fprintf(stderr, "rg-game: online battle: cannot start the session (%lu)\n", (unsigned long)GetLastError());
-#else
-    char exe[1024];
-    ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (len <= 0) return;
-    exe[len] = 0;
-    execv(exe, args);
-    perror("rg-game: online battle: execv");
-#endif
-}
-
-/* the address entry's title (+0xE8) and cell template (+0x197) after TextEntrySetMode(1): the
- * game's generic-mode layout, see docs/INSECTRON-VERSUS.md "Address entry" */
-void rg_insnet_ui_entry_setup(void *entry)
-{
-    uint8_t *e = (uint8_t *)entry;
-    /* +0x197: the cell template (0xAF bytes, '1' = a cell to fill, '.' = none): one row of 21 */
-    memset(e + 0x197, '.', 0xAE);
-    memset(e + 0x197, '1', 21);
-    e[0x197 + 0xAE] = 0;
-    if (getenv("RG_INSNET_ENTRY_DUMP")) {
-        for (int part = 0; part < 3; part++) {
-            int off = part == 0 ? 0xE8 : part == 1 ? 0x197 : 0x30;
-            fprintf(stderr, "ENTRYDUMP +0x%X:", off);
-            for (int i = 0; i < 0xAF; i++) fprintf(stderr, " %02X", e[off + i]);
-            fprintf(stderr, "\n");
-        }
-    }
+    fprintf(stderr, "rg-game: online battle: both ready, the battle starts (Player %d)\n", U.role + 1);
+    rg_insnet_session_begin(U.sock, U.role);
+    U.sock = NULL;
+    U.state = S_IDLE;
+    U.ctx = 0;
+    U.want_dialog = 0;
+    /* the 2-Player menu's Battle Start!! row (insmenu_InsectVsTwoPlayerMenuStep_4eda00, mode 1),
+     * then the retail "Are you ready to start the battle?" answered Yes for the player: both said
+     * Yes already (its Yes, insmenu_InsectVsMenuStateConfirm_4eb230, starts the battle) */
+    if (rec) RecordSetStateClamped_430db0((void *)(uintptr_t)rec, insmenu_D_004F9980[3], 0);
+    if (pl) *(int32_t *)pl = insmenu_D_004F9980[3];
+    insmenu_InsectVsTwoPlayerPanelFadeOut_4f1bc0();
+    D_00484304 = 1;
+    rg_insnet_press_cross(60);
 }
 
 /* debug ($RG_INSNET_UIDUMP=1): the INSMENU widget list (ids, positions, sprite and text slots)
@@ -734,9 +751,13 @@ static void set_rows(uint8_t *e, float from, float to)
     }
 }
 
+static uint8_t g_labels[10 * 0x10];   /* the mode list's side labels, grown by one row */
+static int g_labels_ready;
+
 void rg_insnet_ui_top_layout(void *widgets)
 {
-    static uint8_t names[8 * 0x10], labels[10 * 0x10], icons[24 * 0x20];
+    static uint8_t names[8 * 0x10], icons[24 * 0x20];
+    uint8_t *labels = g_labels;
     static const char online_name[] = "Online Battle";
     if (!widgets) return;
     uint8_t *frame = find_elem(widgets, 0x03, 0x01), *box = find_elem(widgets, 0x39, 0x03);
@@ -777,6 +798,7 @@ void rg_insnet_ui_top_layout(void *widgets)
         memset(labels + 8 * 0x10, 0, 0x10);
         *(int16_t *)(labels + 8 * 0x10) = -1;
         *(uint32_t *)(lb + 0x28) = ga(labels);
+        g_labels_ready = 1;
     } else {
         /* the layout rewrote slots 0..5: keep row 4's labels the game's current "1P" / "2P" */
         *(uint32_t *)(labels + 6 * 0x10 + 4) = *(uint32_t *)(labels + 0 * 0x10 + 4);
@@ -800,6 +822,25 @@ void rg_insnet_ui_top_layout(void *widgets)
         *(int16_t *)(icons + k * 0x20) = -1;
         *(uint32_t *)(ic + 0x20) = ga(icons);
     }
+}
+
+/* the Online row's "1P" / "2P" (label slots 6 / 7 of widget 0x38) are drawn after the stadium's
+ * confirm dialog, so they showed through it: the mode list step hides them while a dialog is up */
+void rg_insnet_ui_top_labels(int show)
+{
+    static const char empty[] = "";
+    static uint32_t saved[2];
+    static int hidden;
+    if (!g_labels_ready || show == !hidden) return;
+    for (int i = 0; i < 2; i++) {
+        uint32_t *t = (uint32_t *)(g_labels + (6 + i) * 0x10 + 4);   /* the slot's string */
+        if (!show) {
+            saved[i] = *t;
+            *t = ga(empty);
+        } else
+            *t = saved[i];
+    }
+    hidden = !show;
 }
 
 /* the player backed out of the 2-Player menu during the online flow: hang up */

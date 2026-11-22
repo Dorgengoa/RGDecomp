@@ -60,7 +60,13 @@ PORT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PORT / "tools" / "fixtures"))
 import fxlib  # noqa: E402
 
-REFERENCE_31700 = "b0632cdfa80153de"   # power-on to 31,700, Original (BRINGUP-HISTORY 2026-10-26)
+REFERENCE_31700 = "d997e18643819fdf"   # power-on to 31,700, Original (emurt golden r0 2026-11-20: runtime-layer
+                                       # removal re-baseline, now in ns; RG_NATIVE_DEVTIME is gone (=default);
+                                       # emufinal golden r4 e3443c5f01342d2e (kern ktrace
+                                       # re-baseline; 2ad0714d0ff88955 with RG_NATIVE_DEVTIME=0; golden r3
+                                       # 147b9847e401a9e8 / 2e39f54e818ac902; golden r2
+                                       # e5e7b0dec53ff82a / 2c96634adc2b4c56; earlier emufinal
+                                       # cca95303afde28f8 / e2eaf8df3d573787; before emufinal a194df2e4953d6a6 / b0632cdfa80153de)
 FULL_ROUTE = 31700
 SWEEP_PREFIX = 13000                    # title, NEW GAME, opening FMV, first field, first lens flare (12,151)
 QUICK_PREFIX = 2000

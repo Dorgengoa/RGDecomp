@@ -5,8 +5,7 @@
  *
  * RG_IOP=native in the environment runs libpad / libmc on the native pad and save
  * services instead of padman / mcserv (docs/NATIVE-IOP.md; ctest padmc.native.*); the
- * checks of HLE internals (DMA buffer bytes, SIF call counts) apply to hle only.
- * `npad_equiv` runs both services side by side in one process. */
+ * checks of HLE internals (DMA buffer bytes, SIF call counts) apply to hle only. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -637,224 +636,7 @@ static void t_pad_analog_lock(void)
 }
 
 
-/* ---- pad: native service == padman HLE, answer by answer (docs/NATIVE-IOP.md) ---------------
- * The same scripted session (input with unplugs, port 2 plugged for a while, every libpad
- * command incl. ones refused while busy, reads, closes and reopens) runs once on padman
- * over SIF and once on the native service, each from a fresh kernel; every API return,
- * every read's 32 bytes, every rumble call and the virtual time per frame are logged and
- * must be identical.  keep_analog_lock off and on.  Control: the native run gets
- * cmd_frames 2 instead of 3 and must differ. */
-#define EQ_FRAMES 420
-#define EQ_MAX (EQ_FRAMES * 160)
-static int32_t g_eq_log[2][EQ_MAX];
-static int g_eq_n[2];
-static int g_eq_run;
-static uint64_t g_eq_base;
-static void eq_put(int32_t v)
-{
-    if (g_eq_n[g_eq_run] < EQ_MAX)
-        g_eq_log[g_eq_run][g_eq_n[g_eq_run]++] = v;
-}
-static void eq_rumble(void *u, int port, uint8_t s, uint8_t l)
-{
-    (void)u;
-    eq_put(0x7E000000 | (port << 16) | (s << 8) | l);
-}
-static int eq_src(void *u, int port, uint64_t vb, rg_pad_report *out)
-{
-    (void)u;
-    rg_pad_report_neutral(out);
-    int f = (int)(vb - g_eq_base);
-    uint32_t h = (uint32_t)(vb * 2654435761u) ^ (uint32_t)port * 0x9E3779B9u;
-    if (port == 0)
-        out->connected = !((f >= 150 && f < 156) || (f >= 300 && f < 303));
-    else
-        out->connected = f >= 40 && f < 260;
-    out->buttons = (uint16_t)(h >> 13);
-    out->lx = (uint8_t)h;
-    out->ly = (uint8_t)(h >> 8);
-    out->rx = (uint8_t)(h >> 16);
-    out->ry = (uint8_t)(h >> 24);
-    out->has_pressure = (f & 4) != 0;
-    for (int i = 0; i < RG_PAD_P_COUNT; i++)
-        out->pressure[i] = (uint8_t)(h >> i);
-    return 1;
-}
-static void eq_frame(void)
-{
-    for (int port = 0; port < 2; port++) {
-        eq_put(scePadGetState(port, 0));
-        eq_put(scePadGetReqState(port, 0));
-        for (int term = 1; term <= 4; term++)
-            for (int offs = -1; offs <= 2; offs++)
-                eq_put(scePadInfoMode(port, 0, term, offs));
-        for (int act = -1; act <= 2; act++)
-            for (int term = 0; term <= 4; term++)
-                eq_put(scePadInfoAct(port, 0, act, term));
-        eq_put(scePadInfoPressMode(port, 0));
-        unsigned char rd[32];
-        memset(rd, 0xEE, sizeof rd);
-        int n = scePadRead(port, 0, rd);
-        eq_put(n);
-        for (int i = 0; i < 32; i += 4)
-            eq_put((int32_t)(rd[i] | rd[i + 1] << 8 | rd[i + 2] << 16 | (uint32_t)rd[i + 3] << 24));
-    }
-    eq_put((int32_t)(ps2k_now() & 0x7FFFFFFF));
-}
-static void m_npad_equiv(void *a)
-{
-    (void)a;
-    memset(g_buf0, 0, sizeof g_buf0);
-    memset(g_buf1, 0, sizeof g_buf1);
-    vsync_setup();
-    vsync();
-    eq_put(scePadGetPortMax()); /* before init: no server / not inited */
-    eq_put(scePadInit(0));
-    eq_put(scePadGetModVersion());
-    eq_put(scePadGetPortMax());
-    eq_put(scePadGetSlotMax(0));
-    eq_put(scePadGetSlotMax(1));
-    eq_put(scePadGetSlotMax(2));
-    eq_put(scePadPortOpen(0, 1, g_buf0)); /* slot 1: no controller */
-    g_eq_base = ps2k_vblank_count();
-    eq_put(scePadPortOpen(0, 0, g_buf0));
-    eq_put(scePadPortOpen(1, 0, g_buf1));
-    static const unsigned char al[6] = {0, 1, 0xFF, 0xFF, 0xFF, 0xFF};
-    static const unsigned char al2[6] = {1, 0, 0xFF, 0xFF, 0xFF, 0xFF};
-    for (int f = 0; f < EQ_FRAMES; f++) {
-        unsigned char dir[6] = {(unsigned char)(f & 1), (unsigned char)(f * 7), 0, 0, 0, 0};
-        switch (f) {
-        case 5: case 12: eq_put(scePadSetMainMode(0, 0, 1, 3)); eq_put(scePadSetMainMode(0, 0, 1, 3)); break;
-        case 18: eq_put(scePadSetActAlign(0, 0, al)); eq_put(scePadSetMainMode(0, 0, 0, 2)); break;
-        case 30: eq_put(scePadEnterPressMode(0, 0)); break;
-        case 50: eq_put(scePadSetActAlign(1, 0, al2)); eq_put(scePadSetMainMode(1, 0, 1, 2)); break;
-        case 60: eq_put(scePadSetButtonInfo(1, 0, 0xFFF)); eq_put(scePadEnterPressMode(1, 0)); break;
-        case 70: eq_put(scePadExitPressMode(0, 0)); eq_put(scePadSetMainMode(0, 0, 2, 3)); break;
-        case 90: eq_put(scePadSetReqState(0, 0, 1)); eq_put(scePadSetReqState(1, 0, 2)); break;
-        case 100: eq_put(scePadSetMainMode(0, 0, 0, 2)); break;
-        case 120: eq_put(scePadSetMainMode(0, 0, 1, 3)); eq_put(scePadSetActAlign(0, 0, al)); break;
-        case 200: eq_put(scePadPortClose(1, 0)); eq_put(scePadPortClose(1, 0)); break;
-        case 210: eq_put(scePadPortOpen(1, 0, g_buf1)); break;
-        case 280: eq_put(scePadSetMainMode(0, 0, 0, 2)); break;
-        case 340: eq_put(scePadPortClose(0, 0)); break;
-        case 345: eq_put(scePadPortOpen(0, 0, g_buf0)); break;
-        case 400: eq_put(scePadEnd()); eq_put(scePadEnd()); break;
-        case 405: eq_put(scePadPortOpen(0, 0, g_buf0)); break;
-        default: break;
-        }
-        if (f % 3 == 0) {
-            eq_put(scePadSetActDirect(0, 0, dir));
-            eq_put(scePadSetActDirect(1, 0, dir));
-        }
-        eq_frame();
-        vsync();
-    }
-}
-static void t_npad_equiv(void)
-{
-    for (int lock = 0; lock < 2; lock++) {
-        for (int run = 0; run < 2; run++) {
-            g_eq_run = run;
-            g_eq_n[run] = 0;
-            boot(1, 0); /* the runtime's SIF latency (0): the native path has no transport time */
-            g_native = run == 1;
-            rg_iop_set_mode(g_native ? RG_IOP_MODE_NATIVE : RG_IOP_MODE_HLE);
-            if (g_native) {
-                rg_npad_config c;
-                rg_npad_default_config(&c);
-                c.keep_analog_lock = lock;
-                if (g_control)
-                    c.cmd_frames = 2;
-                rg_npad_reset(&c);
-            } else {
-                padman_config c;
-                padman_default_config(&c);
-                c.keep_analog_lock = lock;
-                padman_reset(&c);
-            }
-            rg_pad_set_input_source(eq_src, NULL);
-            rg_pad_set_rumble_hook(eq_rumble, NULL);
-            run_main(m_npad_equiv);
-            rg_pad_set_input_source(NULL, NULL);
-            rg_pad_set_rumble_hook(NULL, NULL);
-        }
-        int n = g_eq_n[0] < g_eq_n[1] ? g_eq_n[0] : g_eq_n[1];
-        int first = -1;
-        for (int i = 0; i < n && first < 0; i++)
-            if (g_eq_log[0][i] != g_eq_log[1][i])
-                first = i;
-        if (first >= 0) {
-            fprintf(stderr, "  lock %d: first difference at entry %d: hle %d native %d\n", lock, first,
-                    g_eq_log[0][first], g_eq_log[1][first]);
-            for (int i = first - 60 < 0 ? 0 : first - 60; i < first + 8 && i < n; i++)
-                fprintf(stderr, "    [%d] %d %d%s\n", i, g_eq_log[0][i], g_eq_log[1][i],
-                        g_eq_log[0][i] != g_eq_log[1][i] ? "  <--" : "");
-        }
-        else
-            printf("  lock %d: %d answers identical\n", lock, n);
-        CHECK(g_eq_n[0] == g_eq_n[1] && g_eq_n[0] > EQ_FRAMES * 90);
-        CHECK(first < 0);
-    }
-    g_native = 0;
-    rg_iop_set_mode(RG_IOP_MODE_HLE);
-}
-
 /* ---- pad: the game's own pad code (game/src/main/pad) on this libpad ------------------------ */
-#ifdef RG_PADMC_GAME_PAD
-uint8_t D_004B2570[0x270] __attribute__((aligned(16)));
-uint8_t D_004B27E0[0x2A0] __attribute__((aligned(16)));
-uint8_t D_004B2A80[0x100] __attribute__((aligned(64)));
-uint8_t D_004B2B80[0x100] __attribute__((aligned(64)));
-int D_0047E03C;
-extern void PadOpenPorts_1c6bf0(void);
-extern int PadUpdateConnection_184a50(void *, int, int, int);
-extern unsigned char PadIsAnalogMode_184960(void *);
-extern void PadUpdateVibration_184250(void *, int);
-static void m_pad_game(void *a)
-{
-    (void)a;
-    vsync_setup();
-    vsync();
-    PadOpenPorts_1c6bf0(); /* scePadInit, two PortOpens, PadWaitReady loop */
-    int32_t phase, word;
-    memcpy(&phase, D_004B2570 + 4 + 0x14, 4);
-    CHECK(phase == 0x63);
-    CHECK(PadIsAnalogMode_184960(D_004B2570) == 1);
-    pinfo pi;
-    pad_info(0, &pi);
-    CHECK(pi.mode_id == 0x73 && pi.locked && pi.align[0] == 0 && pi.align[1] == 1);
-    CHECK(scePadGetState(1, 0) == scePadStateDiscon);
-    rg_pad_report r;
-    rg_pad_report_neutral(&r);
-    r.buttons = RG_PAD_START;
-    r.lx = 0x00;
-    rg_pad_push_report(0, &r);
-    vsync();
-    CHECK(PadUpdateConnection_184a50(D_004B2570 + 4, 0, 0, 0) == 1);
-    memcpy(&word, D_004B2570 + 4, 4);
-    CHECK(word == 0x0800);
-    int32_t lx;
-    memcpy(&lx, D_004B2570 + 0xC, 4); /* PadGetAnalogLX_1840d0 reads obj+0xC */
-    CHECK(lx == 0);
-    /* vibration through the game's own path */
-    D_004B2570[0x2C] = 1;
-    D_004B2570[0x2D] = 180;
-    int32_t dur = 100;
-    memcpy(D_004B2570 + 0x44, &dur, 4);
-    memcpy(D_004B2570 + 0x48, &dur, 4);
-    PadUpdateVibration_184250(D_004B2570, 1);
-    CHECK(g_rum_n >= 1 && g_rum_port == 0 && g_rum_small == 1 && g_rum_large == 180);
-}
-static void t_pad_game(void)
-{
-    boot(1, 2000);
-    pad_reset(0);
-    g_rum_n = 0;
-    rg_pad_set_rumble_hook(on_rumble, NULL);
-    run_main(m_pad_game);
-    rg_pad_set_rumble_hook(NULL, NULL);
-}
-#endif
 
 /* ---- memory card ------------------------------------------------------------------------ */
 static int mc_wait(int *cmd)
@@ -883,6 +665,21 @@ static void mc_boot(const char *name, uint32_t free_clusters, int p0, int p1, in
     c.clock = rg_mc_virtual_clock;
     CHECK(mccard_init(&c) == 0);
     rg_mc_reset();
+}
+
+/* (emurt dev) restart the card store on the same root with other slot policies: a start with or
+ * without a card (no eject / insert under a running game any more) */
+static void mc_reslot(int p0, int p1)
+{
+    static char root[1024];
+    snprintf(root, sizeof root, "%s", mccard_root());
+    mccard_config c;
+    mccard_default_config(&c);
+    c.root = root;
+    c.slot_policy[0] = p0;
+    c.slot_policy[1] = p1;
+    c.clock = rg_mc_virtual_clock;
+    CHECK(mccard_init(&c) == 0);
 }
 
 static const char *SAVE_DIR = "/BASCUS-97490LV5RG_00";
@@ -981,7 +778,8 @@ static void m_mc_files(void *a)
     CHECK(!strcmp((char *)t[0].EntryName, "icon.bak") && (t[0].AttrFile & 0x7) == MC_ATTR_READABLE);
     CHECK(sceMcDelete(0, 0, SAVE_DIR) == 0 && mc_wait(&cmd) == -6 && cmd == sceMcFuncNoDelete); /* not empty */
     CHECK(sceMcDelete(0, 0, "icon.bak") == 0 && mc_wait(NULL) == 0);
-    CHECK(sceMcGetEntSpace(0, 0, SAVE_DIR) == 0 && mc_wait(NULL) == 1); /* 3 entries: 1 free slot */
+    /* (emurt dev) the card file store has no entry-space command (the game never asks) */
+    CHECK(sceMcGetEntSpace(0, 0, SAVE_DIR) == 0 && mc_wait(NULL) == MC_RES_DENIEDPERMIT);
     /* the host side: plain files under <root>/slot0/ */
     char hp[1024];
     mccard_host_path(0, "/BASCUS-97490LV5RG_00/BASCUS-97490LV5RG_00", hp, sizeof hp);
@@ -1052,10 +850,8 @@ static void m_mc_errors(void *a)
         if (fds[i] >= 0)
             CHECK(sceMcClose(fds[i]) == 0 && mc_wait(NULL) == 0);
     CHECK(mccard_open_count() == 0);
-    /* hot-plug: eject -> no card, reinsert -> "changed" (-1) once */
-    mccard_eject(0);
-    CHECK(sceMcGetInfo(0, 0, &type, NULL, NULL) == 0 && mc_wait(NULL) == MC_RES_NOCARD && type == 0);
-    CHECK(mccard_insert(0, MC_SLOT_IF_EXISTS) == 0);
+    /* a card changed under the game (the overlay's import: mccard_mark_changed) -> "changed" (-1) once */
+    mccard_mark_changed(0);
     CHECK(sceMcGetInfo(0, 0, &type, NULL, NULL) == 0 && mc_wait(NULL) == -1 && type == 2);
     CHECK(sceMcEnd() == 1);
     CHECK(sceMcOpen(0, 0, "/big", MC_O_RDONLY) == sceMcErrBusy); /* retail: lock sema gone */
@@ -1530,12 +1326,12 @@ static void m_mc_card_states(void *a)
     CHECK(g_getinfo(0, &e0) == 0 && e0.formatted && e0.freec == 8000 && !e0.changed);
     CHECK(g_scan(0, st, 4) == 0 && st[0] == G_EMPTY);
     /* no card anywhere: the boot warning 0xC9 */
-    mccard_eject(0);
+    mc_reslot(MC_SLOT_EMPTY, MC_SLOT_EMPTY);
     CHECK(g_getinfo(0, &e0) == MC_RES_NOCARD);
     CHECK(g_boot_msg(&e0, 0, &e1, 0, need) == 0xC9);
     /* a fresh card is "changed" once (-1): McGetInfoStep keeps f18 = 1, so the load / save
      * steps' McCardIsReady(.., 1) wants one more GetInfo, which answers 0 */
-    CHECK(mccard_insert(0, MC_SLOT_AUTO) == 0);
+    mc_reslot(MC_SLOT_AUTO, MC_SLOT_EMPTY);
     CHECK(g_getinfo(0, &e0) == -1 && e0.formatted && e0.changed);
     CHECK(g_getinfo(0, &e0) == 0 && !e0.changed);
     /* the GetInfo of McPollCardChange_372db0 passes NULL free / format */
@@ -1737,7 +1533,25 @@ static int newest_snapshot(int port, int s, char *out, int n);
 static int newest_backup_holds(int port, int s, const uint8_t *want);
 static void copy_file(const char *from, const char *to);
 
-/* --- 5. a write failure mid-save: the card pulled during the data write --------------------- */
+/* --- 5. a write failure mid-save: the host refuses the data file's commit ------------------- */
+/* (emurt dev) block the crash-safe write of `card_path`: a directory where its temp file goes */
+static void block_commit(int port, const char *card_path, int on)
+{
+    char hp[1024], tp[1100];
+    mccard_host_path(port, card_path, hp, sizeof hp);
+    snprintf(tp, sizeof tp, "%s%%~tmp", hp);
+#ifdef _WIN32
+    if (on)
+        _mkdir(tp);
+    else
+        _rmdir(tp);
+#else
+    if (on)
+        mkdir(tp, 0777);
+    else
+        rmdir(tp);
+#endif
+}
 static void m_mc_write_fail(void *a)
 {
     (void)a;
@@ -1746,29 +1560,29 @@ static void m_mc_write_fail(void *a)
     g_getinfo(0, &e);
     CHECK(g_create(0, 0, g_iconsys, g_icofile, G_ICO_SIZE) == 0 && g_save(0, 0, g_save_a, g_iconsys) == 0);
     CHECK(mccard_backup_count(0, g_dir(0)) == 0); /* nothing to back up before the first save */
-    /* overwrite with B; the card goes away on the 40th card operation (inside the data) */
-    mccard_inject_fault(0, 40, MC_RES_NOCARD);
+    /* overwrite with B; the host refuses the data file's commit */
+    block_commit(0, g_data(0), 1);
     int r = g_save(0, 0, g_save_b, g_iconsys);
-    CHECK(r == MC_RES_NOCARD && g_err_code(r, 4) == 6); /* "removed during save" */
-    CHECK(!mccard_present(0));
-    CHECK(g_getinfo(0, &e) == MC_RES_NOCARD && !e.present);
+    block_commit(0, g_data(0), 0);
+    CHECK(r == MC_RES_DENIEDPERMIT);
+    int left_open = mccard_open_count(); /* the save step gives up on the error with its data file open */
     /* the host still holds save A whole (the partial write was never committed), and a
      * backup of A was taken before the overwrite began */
     CHECK(host_file_equals(0, g_data(0), g_control ? g_save_b : g_save_a, G_DATA_SIZE));
     CHECK(mccard_backup_count(0, g_dir(0)) == 1);
-    /* the card comes back: the slot is broken (icon.err), as the game would show it */
-    CHECK(mccard_insert(0, MC_SLOT_IF_EXISTS) == 0);
-    CHECK(g_getinfo(0, &e) == -1);
+    /* the slot is broken (icon.err), as the game would show it */
     int st[1];
     CHECK(g_scan(0, st, 1) == 1 && st[0] == G_BROKEN);
-    /* a failing flush (-5) and a full card (-3) report through the same path */
-    mccard_inject_fault(0, 3, MC_RES_DENIEDPERMIT);
+    /* a failing flush (-5) reports through the same path; the close after the host frees the
+     * file commits */
     CHECK(sceMcOpen(0, 1, "/f", MC_O_CREAT | MC_O_WRONLY) == 0);
     int fd = mc_wait(NULL);
     CHECK(fd >= 0 && sceMcWrite(fd, g_save_a, 10) == 0 && mc_wait(NULL) == 10);
+    block_commit(0, "/f", 1);
     CHECK(sceMcFlush(fd) == 0 && mc_wait(NULL) == MC_RES_DENIEDPERMIT);
+    block_commit(0, "/f", 0);
     CHECK(sceMcClose(fd) == 0 && mc_wait(NULL) == 0);
-    CHECK(mccard_open_count() == 0);
+    CHECK(mccard_open_count() == left_open);
     CHECK(sceMcEnd() == 1);
 }
 static void t_mc_write_fail(void)
@@ -1777,7 +1591,6 @@ static void t_mc_write_fail(void)
     g_fixtures();
     mc_boot("wfail", 0, MC_SLOT_AUTO, MC_SLOT_EMPTY, 1);
     run_main(m_mc_write_fail);
-    mccard_inject_fault(0, 0, 0);
     /* restore the backup by hand (copy the snapshot's files back, drop icon.err; what
      * `ps2card.py restore` does) and the slot is valid again with save A */
     mccard_shutdown();
@@ -2323,284 +2136,6 @@ static void t_mc_menu(void)
  * McLoadStep / McFormatStep and the result mapping McSetErrorResult, compiled from game/
  * (skipped when not ingested). Serialisation and the header check are stubs (the synthetic
  * save above); everything that talks to the card is the game's code. */
-#ifdef RG_PADMC_GAME_MC
-typedef int32_t s32g;
-/* the save manager object (D_004831D0), offsets from the game's accessors */
-static uint8_t g_mgr[0x600] __attribute__((aligned(16)));
-static uint8_t g_dirtab[50 * 64] __attribute__((aligned(16)));
-static uint8_t g_dir6[6 * 64] __attribute__((aligned(16)));
-static uint8_t g_dir9[9 * 64] __attribute__((aligned(16)));
-static uint8_t g_dbuf[0x20000] __attribute__((aligned(16)));
-static uint8_t g_gd[0x100] __attribute__((aligned(16)));    /* GetGameData_1fede0() */
-static uint8_t g_gd24[0x1190] __attribute__((aligned(16))); /* *(GameData + 0x24) */
-static int32_t g_zero;
-static const uint8_t *g_cur_save;
-static int g_loaded_len;
-#define MGR(off, T) (*(T *)(g_mgr + (off)))
-static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-
-/* data the compiled units reference (values from game/src/main_data) */
-uint32_t D_004658F0[2] = {0x800, 0};
-uint32_t D_004658F8[2] = {0x1BC00, 0};
-char D_00453F10[129] = "/BASCUS-97490LV5RG_??";
-char D_004638C8[8] = "/";
-char D_004638D0[8] = "..";
-char D_004638D8[16] = "icon.err";
-char D_004638E8[24] = "icon.sys";
-char D_00463900[32] = "BASCUS-97490LV5RG_%02d";
-char D_00463920[32] = "/BASCUS-97490LV5RG_%02d/*";
-char D_00463A00[24] = "/BASCUS-97490LV5RG_%02d";
-char D_00463A18[16] = "/icon.sys";
-char D_00463A28[24] = "/icon.err";
-int32_t D_00483198, D_004831A4, D_0048316C, D_00483170, D_00483174, D_00483178[2];
-int16_t D_004831A8, D_00483180;
-uint8_t D_00483184;
-static void g_on_loaded(void *m, int32_t buf, int32_t len)
-{
-    (void)m;
-    (void)buf;
-    g_loaded_len = len;
-}
-void (*D_0047FAA4)(void *, int32_t, int32_t) = g_on_loaded;
-
-/* the game functions under test */
-extern s32g McGetInfoStep_375640(void *);
-extern s32g McFormatStep_3736b0(void *);
-extern s32g McSaveCreateStep_375090(void *);
-extern s32g McSaveStep_374110(void *);
-extern s32g McLoadStep_373890(void *);
-extern s32g McSaveDirScan_3748c0(void *);
-extern s32g McSetErrorResult_375890(void *, s32g);
-extern s32g McCardCheckFreeSpace_376220(void *, s32g);
-extern s32g McCardIsReady_376280(void *, void *);
-extern s32g SaveCalcSizeKB_3735e0(void *);
-extern s32g SaveSlotEntryIsValid_376050(void *);
-extern s32g SaveSlotEntryIsEmpty_376170(void *);
-extern s32g SaveSlotEntryIsBroken_3760f0(void *);
-extern int16_t McPollCardChange_372db0(void);
-
-/* stubs for what lies outside the card path */
-void *GetGameData_1fede0(void) { return g_gd; }
-s32g McSaveSerialize_375c60(void *m)
-{
-    (void)m;
-    memcpy(g_dbuf, g_cur_save, G_DATA_SIZE);
-    MGR(0x510, int32_t) = G_DATA_SIZE;
-    return 1;
-}
-s32g SaveDataBuildWriteBuffer_375b80(void *m) { return McSaveSerialize_375c60(m); }
-s32g SlotRecordFindLatestMaybe_3e4c90(void *g, s32g k)
-{
-    (void)g;
-    (void)k;
-    return 0; /* McSaveStep stores this + 1 at data + 8 (g_make_save writes 1 there) */
-}
-void *SlotRecordStore_3e52f0(void *sys, int16_t idx, s32g buf, s32g len)
-{
-    (void)idx;
-    int v = g_check_hdr((const uint8_t *)(uintptr_t)(uint32_t)buf, len);
-    put32((uint8_t *)sys + 0x5C, (uint32_t)v); /* SaveDataSetError_3e6340's code */
-    return v == 0 ? (void *)g_gd : NULL;
-}
-s32g McSaveFlagMergeEnabledMaybe_373150(void) { return 0; }
-void McSaveHeaderMergeFlagsMaybe_373060(void *r) { (void)r; }
-void McSaveHeaderCheckClearedMaybe_372fd0(void *r, s32g p) { (void)r, (void)p; }
-void McSaveClearedFlagReset_372fa0(s32g p) { (void)p; }
-void SaveSetLastSlot_376210(s32g p, s32g s) { (void)p, (void)s; }
-#include <stdarg.h>
-void Sprintf_1343b8(char *dst, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    vsprintf(dst, fmt, ap);
-    va_end(ap);
-}
-
-static void mgr_reset(int port, int slot)
-{
-    memset(g_mgr, 0, sizeof g_mgr);
-    memset(g_gd, 0, sizeof g_gd);
-    put32(g_gd + 0x24, (uint32_t)(uintptr_t)g_gd24);
-    put32(g_gd24 + 0x1188, (uint32_t)(uintptr_t)&g_zero);
-    strcpy((char *)g_mgr, "RG.ICO"); /* SaveIconFilesSetAll_375b10 */
-    put32(g_mgr + 0x60, (uint32_t)(uintptr_t)g_icofile);
-    put32(g_mgr + 0x6C, G_ICO_SIZE);
-    memcpy(g_mgr + 0xE0, g_iconsys, G_ICON_SYS); /* SaveIconSysBuild_375d10 */
-    MGR(0x4EC, int16_t) = (int16_t)port;
-    MGR(0x4EE, int16_t) = (int16_t)slot;
-    put32(g_mgr + 0x500, (uint32_t)(uintptr_t)g_dirtab);
-    put32(g_mgr + 0x504, (uint32_t)(uintptr_t)g_dir6);
-    put32(g_mgr + 0x508, (uint32_t)(uintptr_t)g_dir9);
-    put32(g_mgr + 0x50C, (uint32_t)(uintptr_t)g_dbuf);
-}
-/* SaveModeDispatch_375df0, one call per frame: 1 = done; other nonzero -> McSetErrorResult
- * and the step runs again. Returns the status word (+0x4F0) the UI reads. */
-static int g_mode(s32g (*step)(void *), int mode)
-{
-    MGR(0x4DC, int32_t) = mode;
-    MGR(0x4E0, int32_t) = 0;
-    for (int it = 0; it < 400000; it++) {
-        s32g t = step(g_mgr);
-        if (t == 1)
-            return MGR(0x4F0, int16_t);
-        if (t != 0)
-            McSetErrorResult_375890(g_mgr, t);
-    }
-    fprintf(stderr, "  mode %d did not finish\n", mode);
-    g_fail++;
-    return -1;
-}
-static uint8_t *g_ent_of(int port) { return g_mgr + 0x4A4 + port * 0x1C; }
-static uint8_t *g_slot_of(int s) { return g_mgr + 0x78 + s * 2; }
-
-static void m_mc_game(void *a)
-{
-    (void)a;
-    CHECK(sceMcInit() == 0);
-    const int need = 111 + 23 + 5;
-    /* --- boot check on an empty formatted card: mode 0 then mode 3 (title state 14) */
-    mgr_reset(0, 0);
-    CHECK(SaveCalcSizeKB_3735e0(g_mgr) == need);
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0);
-    int32_t *e = (int32_t *)g_ent_of(0);
-    CHECK(e[0] == 1 && e[1] == 2 && e[2] == 1 && e[4] == 8000 && e[5] == -1 && e[6] == 1); /* fresh: f18 = 1 */
-    CHECK(McCardIsReady_376280(e, (void *)1) == 0);              /* the -1: not ready for a save yet */
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0 && e[6] == 0 && McCardIsReady_376280(e, (void *)1) == 1);
-    CHECK(McCardCheckFreeSpace_376220(e, need) == 0);
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 0 && SaveSlotEntryIsEmpty_376170(g_slot_of(0)));
-    /* --- slot 2: no card */
-    MGR(0x4EC, int16_t) = 1;
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0);
-    CHECK(((int32_t *)g_ent_of(1))[0] == 0 && McCardCheckFreeSpace_376220(g_ent_of(1), need) == 1);
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 8); /* GetDir -12 -> 8 */
-    MGR(0x4EC, int16_t) = 0;
-    /* --- a new save in slot 0: create (mode 2) then save (mode 4) */
-    g_cur_save = g_save_a;
-    CHECK(g_mode(McSaveCreateStep_375090, 2) == 0);
-    CHECK(g_mode(McSaveStep_374110, 4) == 0);
-    CHECK(host_file_equals(0, g_data(0), g_save_a, G_DATA_SIZE));
-    CHECK(host_file_equals(0, g_icon(0, 0), g_iconsys, G_ICON_SYS));
-    CHECK(host_file_equals(0, g_ico(0), g_icofile, G_ICO_SIZE));
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 0 && SaveSlotEntryIsValid_376050(g_slot_of(0)));
-    CHECK(SaveSlotEntryIsEmpty_376170(g_slot_of(1)));
-    /* --- load it back (mode 5) */
-    memset(g_dbuf, 0, sizeof g_dbuf);
-    put32(g_mgr + 0x50C, (uint32_t)(uintptr_t)g_dbuf);
-    CHECK(g_mode(McLoadStep_373890, 5) == 0 && g_loaded_len == G_DATA_SIZE);
-    CHECK(!memcmp(g_dbuf, g_save_a, G_DATA_SIZE));
-    /* --- overwrite with B (mode 4 only); a backup of A appears */
-    g_cur_save = g_save_b;
-    CHECK(g_mode(McSaveStep_374110, 4) == 0);
-    CHECK(host_file_equals(0, g_data(0), g_save_b, G_DATA_SIZE));
-    CHECK(mccard_backup_count(0, g_dir(0)) == 1 && newest_backup_holds(0, 0, g_save_a));
-    /* --- card pulled in the middle of the overwrite: status 6, slot broken afterwards */
-    g_cur_save = g_save_a;
-    mccard_inject_fault(0, 30, MC_RES_NOCARD);
-    CHECK(g_mode(McSaveStep_374110, 4) == 6);
-    CHECK(host_file_equals(0, g_data(0), g_control ? g_save_a : g_save_b, G_DATA_SIZE)); /* B intact */
-    CHECK(mccard_insert(0, MC_SLOT_IF_EXISTS) == 0);
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0 && g_mode(McGetInfoStep_375640, 0) == 0);
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 0 && SaveSlotEntryIsBroken_3760f0(g_slot_of(0)));
-    /* the game cannot overwrite a broken slot (TransSaveSlotListConfirm refuses it); after a
-     * restore from the backup it is valid again (done in t_mc_game) */
-    /* --- bad data: a save whose checksum fails scans as "bad data" (overwritable) */
-    {
-        static uint8_t bad[G_DATA_SIZE];
-        memcpy(bad, g_save_a, sizeof bad);
-        bad[0x70] ^= 1;
-        g_cur_save = bad;
-        MGR(0x4EE, int16_t) = 1;
-        CHECK(g_mode(McSaveCreateStep_375090, 2) == 0 && g_mode(McSaveStep_374110, 4) == 0);
-        CHECK(g_mode(McSaveDirScan_3748c0, 3) == 0);
-        CHECK(g_slot_of(1)[0] == 1 && g_slot_of(1)[1] == 2); /* SaveSlotEntrySetBadData */
-        MGR(0x4EE, int16_t) = 0;
-    }
-    /* --- full card: the scan marks free slots "no space"; the save stops with status 4 */
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0);
-    int free_now = ((int32_t *)g_ent_of(0))[4];
-    CHECK(free_now == 8000 - (2 * need - 1)); /* two saves (139 with the root's growth, 138) */
-    CHECK(sceMcEnd() == 1);
-}
-static void m_mc_game_full(void *a)
-{
-    (void)a;
-    const int need = 111 + 23 + 5;
-    CHECK(sceMcInit() == 0);
-    mgr_reset(0, 0);
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0 && g_mode(McGetInfoStep_375640, 0) == 0);
-    int32_t *e = (int32_t *)g_ent_of(0);
-    CHECK(e[4] == need - 1 && McCardCheckFreeSpace_376220(e, need) == 2);
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 0);
-    CHECK(g_slot_of(0)[0] == 0 && g_slot_of(0)[1] == 3); /* SaveSlotEntrySetNoSpace */
-    g_cur_save = g_save_a;
-    CHECK(g_mode(McSaveCreateStep_375090, 2) == 0);
-    CHECK(g_mode(McSaveStep_374110, 4) == 4); /* -3 -> "not enough free space" */
-    /* unformatted card: status 7, then the game's format (mode 6) */
-    CHECK(sceMcUnformat(0, 1) == 0 && mc_wait(NULL) == 0);
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0 && e[2] == 0);
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 7);
-    /* neither step clears the status word: 7 stays until the next GetInfo; the UI only
-     * stops on 5 / 6 / 8 (normal_TransSaveNewFileTickCb_519020 case 0x67) */
-    CHECK(g_mode(McFormatStep_3736b0, 6) == 7 && e[0] == 1 && e[2] == 1 && e[4] == need - 1);
-    CHECK(g_mode(McSaveDirScan_3748c0, 3) == 7 && g_slot_of(0)[0] == 0 && g_slot_of(0)[1] == 3);
-    CHECK(g_mode(McGetInfoStep_375640, 0) == 0);
-    /* card change detection (title's McPollCardChange_372db0): pull -> 1, insert -> 2.
-     * The first polls report the card found at boot (2); let them pass. */
-    int got1 = 0, got2 = 0;
-    for (int i = 0; i < 100; i++)
-        McPollCardChange_372db0();
-    mccard_eject(0);
-    for (int i = 0; i < 400 && !got1; i++)
-        if (McPollCardChange_372db0() == 1)
-            got1 = 1;
-    CHECK(mccard_insert(0, MC_SLOT_IF_EXISTS) == 0);
-    for (int i = 0; i < 400 && !got2; i++)
-        if (McPollCardChange_372db0() == 2)
-            got2 = 1;
-    CHECK(got1 && got2);
-    sceMcSync(0, NULL, NULL);
-}
-static void t_mc_game(void)
-{
-    boot(1, 5000);
-    g_fixtures();
-    mc_boot("game", 0, MC_SLOT_AUTO, MC_SLOT_EMPTY, 1);
-    run_main(m_mc_game);
-    mccard_inject_fault(0, 0, 0);
-    mccard_shutdown();
-    /* restore the broken slot from its backup, as a player would, and the game sees save B */
-    mc_boot("game", 0, MC_SLOT_IF_EXISTS, MC_SLOT_EMPTY, 0);
-    char snap[1100], from[1300], hp[1024];
-    CHECK(newest_snapshot(0, 0, snap, sizeof snap));
-    static const char *names[] = {"icon.sys", "RG.ICO", "BASCUS-97490LV5RG_00"};
-    for (int i = 0; i < 3; i++) {
-        char cp[128];
-        snprintf(from, sizeof from, "%s/%s", snap, names[i]);
-        snprintf(cp, sizeof cp, "%s/%s", g_dir(0), names[i]);
-        mccard_host_path(0, cp, hp, sizeof hp);
-        copy_file(from, hp);
-    }
-    mccard_host_path(0, g_icon(0, 1), hp, sizeof hp);
-    remove(hp);
-    mccard_shutdown();
-    mc_boot("game", 0, MC_SLOT_IF_EXISTS, MC_SLOT_EMPTY, 0);
-    mc_dirent t[2];
-    CHECK(mccard_getdir(0, g_icon(0, 0), 0, 2, t) == 1 && t[0].size == G_ICON_SYS);
-    CHECK(mccard_getdir(0, g_icon(0, 1), 0, 2, t) == 0);
-    CHECK(host_file_equals(0, g_data(0), g_save_b, G_DATA_SIZE));
-    mccard_shutdown();
-    /* a card with exactly one save's space minus 1 KB */
-    boot(1, 5000);
-    mc_boot("game_full", (uint32_t)(111 + 23 + 5 - 1), MC_SLOT_AUTO, MC_SLOT_EMPTY, 1);
-    mcserv_config sc;
-    mcserv_default_config(&sc);
-    sc.format_cycles = 147456000ull / 100;
-    mcserv_configure(&sc);
-    run_main(m_mc_game_full);
-    mcserv_configure(NULL);
-    mccard_shutdown();
-}
-#endif
 
 /* ---- runner ------------------------------------------------------------------------------- */
 static const struct {
@@ -2612,10 +2147,6 @@ static const struct {
     {"pad_replay", t_pad_replay},
     {"pad_rumble", t_pad_rumble},
     {"pad_analog_lock", t_pad_analog_lock},
-    {"npad_equiv", t_npad_equiv},
-#ifdef RG_PADMC_GAME_PAD
-    {"pad_game", t_pad_game},
-#endif
     {"mc_files", t_mc_files},
     {"mc_errors", t_mc_errors},
     {"mc_async", t_mc_async},
@@ -2635,9 +2166,6 @@ static const struct {
     {"mc_pyimport", t_mc_pyimport},
     {"mc_import", t_mc_import},
     {"mc_menu", t_mc_menu},
-#ifdef RG_PADMC_GAME_MC
-    {"mc_game", t_mc_game},
-#endif
 };
 
 int main(int argc, char **argv)

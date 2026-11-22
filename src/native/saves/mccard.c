@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* PS2 memory card model over a host directory. See mccard.h and docs/PADMC.md.
- * Written from the game's libmc call sites (game/src/main/file/Mc*.c) and public
- * descriptions of the PS2 card file system; no GPL code. */
+/* The memory-card FILE STORE: the game's two cards as host directories and files (see mccard.h,
+ * docs/SAVES.md).  Written from the game's save code (game/src/main/file/Mc*.c) and public
+ * descriptions of the PS2 card file system; no GPL code.  Every call completes on the host
+ * files when it is made. */
 #include "mccard.h"
 
 #include <ctype.h>
@@ -391,7 +392,6 @@ typedef struct mfd {
     uint8_t *buf;   /* write descriptors: the file's contents, committed on flush / close */
     uint32_t len, cap;
     int wdirty;     /* buf differs from the host file */
-    int gone;       /* the card was ejected under it: every call fails with NOCARD */
     int mode;
     uint32_t pos;
     int dirty;      /* metadata changed */
@@ -407,9 +407,6 @@ static struct {
     mcard card[MC_PORTS];
     mfd fd[MAX_FDS_CAP];
     int inited;
-    struct {
-        int port, countdown, result;
-    } fault;
 } M;
 
 void mccard_default_config(mccard_config *c)
@@ -1043,28 +1040,19 @@ static void scan_dir(mcard *c, meta_set *ms, const char *card_dir, const char *h
 
 static int commit_fd(mfd *d);
 
-enum { FD_COMMIT, FD_GONE, FD_DROP };
-/* FD_COMMIT: write pending data and free (shutdown); FD_GONE: drop pending data and
- * keep the descriptor as a dead handle (eject); FD_DROP: drop and free (format, reload) */
+enum { FD_COMMIT, FD_DROP };
+/* FD_COMMIT: write pending data and free (shutdown); FD_DROP: drop and free (format) */
 static void close_port_fds(int port, int how)
 {
     for (int i = 0; i < MAX_FDS_CAP; i++) {
         mfd *d = &M.fd[i];
         if (!d->used || !(port < 0 || d->port == port))
             continue;
-        if (how == FD_COMMIT && !d->gone)
+        if (how == FD_COMMIT)
             commit_fd(d);
         if (d->f)
             fclose(d->f);
         free(d->buf);
-        if (how == FD_GONE) {
-            d->f = NULL;
-            d->buf = NULL;
-            d->len = d->cap = 0;
-            d->wdirty = 0;
-            d->gone = 1;
-            continue;
-        }
         free(d->path);
         memset(d, 0, sizeof *d);
     }
@@ -1224,27 +1212,6 @@ const char *mccard_root(void)
     return M.root;
 }
 
-int mccard_insert(int port, int policy)
-{
-    ensure();
-    if (port < 0 || port >= MC_PORTS)
-        return -1;
-    close_port_fds(port, FD_DROP); /* handles from before the swap are dead */
-    return load_card(port, policy);
-}
-
-void mccard_eject(int port)
-{
-    ensure();
-    if (port < 0 || port >= MC_PORTS)
-        return;
-    close_port_fds(port, FD_GONE);
-    save_meta(port);
-    card_clear(&M.card[port]);
-    memset(&M.card[port], 0, sizeof M.card[port]);
-    strcpy(M.card[port].cwd, "/");
-}
-
 void mccard_mark_changed(int port)
 {
     ensure();
@@ -1278,25 +1245,6 @@ int mccard_open_count(void)
     for (int i = 0; i < MAX_FDS_CAP; i++)
         k += M.fd[i].used;
     return k;
-}
-
-void mccard_inject_fault(int port, int after, int result)
-{
-    M.fault.port = port;
-    M.fault.countdown = after > 0 ? after : 0;
-    M.fault.result = result;
-}
-
-/* every card operation passes here first; nonzero = the injected failure */
-static int fault_hit(int port)
-{
-    if (M.fault.countdown <= 0 || port != M.fault.port)
-        return 0;
-    if (--M.fault.countdown > 0)
-        return 0;
-    if (M.fault.result == MC_RES_NOCARD)
-        mccard_eject(port);
-    return M.fault.result;
 }
 
 /* ---- paths -------------------------------------------------------------------------- */
@@ -1456,7 +1404,7 @@ static void backup_top(int port, mcard *c, const char *top)
     size_t tl = strlen(top);
     for (int i = 0; i < MAX_FDS_CAP; i++) {
         mfd *d = &M.fd[i];
-        if (d->used && !d->gone && d->port == port && (d->mode & MC_O_WRONLY) &&
+        if (d->used && d->port == port && (d->mode & MC_O_WRONLY) &&
             !strncmp(d->path, top, tl) && d->path[tl] == '/')
             return;
     }
@@ -1600,10 +1548,7 @@ int mccard_getinfo(int port, int *type, int *free_clusters, int *format)
 {
     ensure();
     int t = 0, fr = 0, fm = 0, res;
-    int flt = fault_hit(port);
-    if (flt && flt != MC_RES_NOCARD) {
-        res = flt;
-    } else if (port < 0 || port >= MC_PORTS || !M.card[port].present) {
+    if (port < 0 || port >= MC_PORTS || !M.card[port].present) {
         res = MC_RES_NOCARD;
     } else {
         mcard *c = &M.card[port];
@@ -1636,7 +1581,7 @@ static mfd *fd_get(int fd)
 static int fd_open_on(int port, const char *path)
 {
     for (int i = 0; i < MAX_FDS_CAP; i++)
-        if (M.fd[i].used && !M.fd[i].gone && M.fd[i].port == port && !strcmp(M.fd[i].path, path))
+        if (M.fd[i].used && M.fd[i].port == port && !strcmp(M.fd[i].path, path))
             return 1;
     return 0;
 }
@@ -1646,7 +1591,7 @@ static mfd *writer_of(int port, const char *path)
 {
     for (int i = 0; i < MAX_FDS_CAP; i++) {
         mfd *d = &M.fd[i];
-        if (d->used && !d->gone && d->buf && d->port == port && !strcmp(d->path, path))
+        if (d->used && d->buf && d->port == port && !strcmp(d->path, path))
             return d;
     }
     return NULL;
@@ -1654,7 +1599,7 @@ static mfd *writer_of(int port, const char *path)
 
 static int commit_fd(mfd *d)
 {
-    if (!d->wdirty || d->gone)
+    if (!d->wdirty)
         return 0;
     char hp[HOST_PATH_MAX];
     host_of(d->port, d->path, hp);
@@ -1682,10 +1627,7 @@ static int fd_reserve(uint32_t *cap, uint8_t **buf, uint32_t need)
 int mccard_open(int port, const char *path, int mode)
 {
     mcard *c;
-    int r = fault_hit(port);
-    if (r)
-        return r;
-    r = card_check(port, &c);
+    int r = card_check(port, &c);
     if (r)
         return r;
     if (!path || !*path)
@@ -1833,12 +1775,8 @@ int mccard_close(int fd)
     mfd *d = fd_get(fd);
     if (!d)
         return MC_RES_DENIEDPERMIT;
-    int port = d->port, dirty = d->dirty, gone = d->gone;
-    int r = gone ? MC_RES_NOCARD : fault_hit(port);
-    if (r && !gone && M.fd[fd].used && !M.fd[fd].gone)
-        return r; /* an injected failure other than a pulled card: still open */
-    if (!r)
-        r = commit_fd(d);
+    int port = d->port, dirty = d->dirty;
+    int r = commit_fd(d);
     if (!r && d->buf && d->wdirty_seen && d->len > 0x800)
         meta_notify(d->buf, d->len, 1);
     if (d->f)
@@ -1846,7 +1784,7 @@ int mccard_close(int fd)
     free(d->buf);
     free(d->path);
     memset(d, 0, sizeof *d);
-    if (dirty && !gone && M.card[port].present)
+    if (dirty && M.card[port].present)
         save_meta(port);
     return r;
 }
@@ -1857,9 +1795,6 @@ int mccard_seek(int fd, int32_t offset, int whence)
     mfd *d = fd_get(fd);
     if (!d)
         return MC_RES_DENIEDPERMIT;
-    int fr = d->gone ? MC_RES_NOCARD : fault_hit(d->port);
-    if (fr)
-        return fr;
     ment *m = find(&M.card[d->port], d->path);
     if (!m)
         return MC_RES_NOENTRY;
@@ -1879,9 +1814,6 @@ int mccard_read(int fd, void *dst, int size)
     mfd *d = fd_get(fd);
     if (!d)
         return MC_RES_DENIEDPERMIT;
-    int fr = d->gone ? MC_RES_NOCARD : fault_hit(d->port);
-    if (fr)
-        return fr;
     if (!(d->mode & MC_O_RDONLY))
         return MC_RES_DENIEDPERMIT;
     ment *m = find(&M.card[d->port], d->path);
@@ -1928,9 +1860,6 @@ int mccard_write(int fd, const void *src, int size)
     mfd *d = fd_get(fd);
     if (!d)
         return MC_RES_DENIEDPERMIT;
-    int fr = d->gone ? MC_RES_NOCARD : fault_hit(d->port);
-    if (fr)
-        return fr;
     if (!(d->mode & MC_O_WRONLY) || !d->buf)
         return MC_RES_DENIEDPERMIT;
     mcard *c = &M.card[d->port];
@@ -1966,10 +1895,7 @@ int mccard_flush(int fd)
     mfd *d = fd_get(fd);
     if (!d)
         return MC_RES_DENIEDPERMIT;
-    int r = d->gone ? MC_RES_NOCARD : fault_hit(d->port);
-    if (r)
-        return r;
-    r = commit_fd(d);
+    int r = commit_fd(d);
     if (d->dirty) {
         save_meta(d->port);
         d->dirty = 0;
@@ -1980,10 +1906,7 @@ int mccard_flush(int fd)
 int mccard_chdir(int port, const char *path, char *prev_out)
 {
     mcard *c;
-    int r = fault_hit(port);
-    if (r)
-        return r;
-    r = card_check(port, &c);
+    int r = card_check(port, &c);
     if (r)
         return r;
     char ap[MC_PATH_MAX];
@@ -2017,10 +1940,7 @@ static int seq_cmp(const void *a, const void *b)
 int mccard_getdir(int port, const char *path, int cont, int maxent, mc_dirent *out)
 {
     mcard *c;
-    int r = fault_hit(port);
-    if (r)
-        return r;
-    r = card_check(port, &c);
+    int r = card_check(port, &c);
     if (r)
         return r;
     if (!cont) {
@@ -2111,10 +2031,7 @@ static void rename_prefix(int port, mcard *c, const char *from, const char *to)
 int mccard_setinfo(int port, const char *path, const mc_dirent *info, unsigned flags)
 {
     mcard *c;
-    int r = fault_hit(port);
-    if (r)
-        return r;
-    r = card_check(port, &c);
+    int r = card_check(port, &c);
     if (r)
         return r;
     char ap[MC_PATH_MAX];
@@ -2146,7 +2063,7 @@ int mccard_setinfo(int port, const char *path, const mc_dirent *info, unsigned f
             for (int i = 0; i < MAX_FDS_CAP; i++) {
                 mfd *d = &M.fd[i];
                 pos[i] = -1;
-                if (d->used && !d->gone && d->f && d->port == port &&
+                if (d->used && d->f && d->port == port &&
                     (!strcmp(d->path, ap) || (!strncmp(d->path, ap, fl) && d->path[fl] == '/'))) {
                     pos[i] = 1;
                     fclose(d->f);
@@ -2181,10 +2098,7 @@ int mccard_setinfo(int port, const char *path, const mc_dirent *info, unsigned f
 int mccard_delete(int port, const char *path)
 {
     mcard *c;
-    int r = fault_hit(port);
-    if (r)
-        return r;
-    r = card_check(port, &c);
+    int r = card_check(port, &c);
     if (r)
         return r;
     char ap[MC_PATH_MAX], par[MC_PATH_MAX];
@@ -2215,12 +2129,9 @@ int mccard_delete(int port, const char *path)
     return 0;
 }
 
-static int wipe(int port, int formatted)
+int mccard_format(int port)
 {
     ensure();
-    int fr = fault_hit(port);
-    if (fr)
-        return fr;
     if (port < 0 || port >= MC_PORTS || !M.card[port].present)
         return MC_RES_NOCARD;
     mcard *c = &M.card[port];
@@ -2240,30 +2151,9 @@ static int wipe(int port, int formatted)
     c->it_n = c->it_pos = 0;
     c->next_seq = 0;
     add_ent(c, "/", 1);
-    c->formatted = formatted;
+    c->formatted = 1;
     c->changed = 0;
     strcpy(c->cwd, "/");
     save_meta(port);
     return 0;
-}
-
-int mccard_format(int port) { return wipe(port, 1); }
-int mccard_unformat(int port) { return wipe(port, 0); }
-
-int mccard_entspace(int port, const char *path)
-{
-    mcard *c;
-    int r = fault_hit(port);
-    if (r)
-        return r;
-    r = card_check(port, &c);
-    if (r)
-        return r;
-    char ap[MC_PATH_MAX];
-    if (!path || resolve(c, path, ap))
-        return MC_RES_NOENTRY;
-    ment *m = find(c, ap);
-    if (!m || !m->is_dir)
-        return MC_RES_NOENTRY;
-    return ((2 + nchildren(c, ap)) % 2) ? 1 : 0;
 }

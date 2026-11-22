@@ -17,13 +17,13 @@
    the libvu0 files rest on: the register choice is content, not naming. */
 
 void VecScale_13be00(Vec4 *pd, const Vec4 *pa, f32 s)
-{ RG_VU0_FRAME;
+{  rg_u128 vf4 = 0; rg_u128 vf5 = 0; rg_u128 vf6 = 0; rg_u128 g_t0 = 0;
     { /* [port] vu0asm: asm block -> VU0 model */
-rg_vu0_lqc2(4, (char *)(pa)); /* lqc2       vf4, 0(pa) */
-rg_vu0_mfc1(8, (s)); /* mfc1       $8, s */
+vf4 = rgv_ld((char *)(pa)); /* lqc2       vf4, 0(pa) */
+g_t0 = rgv_wf(g_t0, (s)); /* mfc1       $8, s */
 /* nop */
-rg_vu0_qmtc2(8, 5); /* qmtc2.ni   $8, vf5 */
-rg_vu0_fmac(RG_VMUL, RG_XYZW, 6, 4, 5, RG_BC_X); /* vmulx.xyzw vf6, vf4, vf5x */
-rg_vu0_sqc2(6, (char *)(pd)); /* sqc2       vf6, 0(pd) */
+vf5 = g_t0; /* qmtc2.ni   $8, vf5 */
+vf6 = rgv_mulbc(vf6, RGV_XYZW, vf4, vf5, RGV_FX); /* vmulx.xyzw vf6, vf4, vf5x */
+rgv_st((char *)(pd), vf6); /* sqc2       vf6, 0(pd) */
 }
 }

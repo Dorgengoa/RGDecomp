@@ -2,12 +2,12 @@
 #define RGP_SELF_MapAreaModelInit_1899c0 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 #pragma vu0_mmi_reg_binding on
 typedef rg_s128 __attribute__((aligned(4))) rgvb_vz1899c0_t; /* rg:vu0bind vf0 */
-#define vz1899c0 RG_VU0_BIND_VF(0, rgvb_vz1899c0_t)
+/* #define vz1899c0 RG_VU0_BIND_VF(0, rgvb_vz1899c0_t)  (rg:vu0plain: a local of each function) */
 
 
 /*rgp*/
@@ -15,7 +15,7 @@ typedef rg_s128 __attribute__((aligned(4))) rgvb_vz1899c0_t; /* rg:vu0bind vf0 *
 extern void *memset(void *, s32, s32);
 
 void MapAreaModelInit_1899c0(void *arg0)
-{ RG_VU0_FRAME;
+{ 
     s32 temp_2;
     s32 var_16;
     s32 var_4;
@@ -97,8 +97,8 @@ void MapAreaModelInit_1899c0(void *arg0)
     } while (var_16 < 0x10);
     *(s32 *)((u8 *)arg0 + 0x554) = 0;
     if (arg0) { arg0 = (void *)(s32)(u32)arg0; }
-    *(rg_s128 *)((u8 *)arg0 + 0x560) = vz1899c0;
-    *(rg_s128 *)((u8 *)arg0 + 0x570) = vz1899c0;
+    *(rg_s128 *)((u8 *)arg0 + 0x560) = RGV_VF0;
+    *(rg_s128 *)((u8 *)arg0 + 0x570) = RGV_VF0;
     if (arg0) { arg0 = (void *)(s32)(u32)arg0; }
     *(u32 *)((u8 *)arg0 + 0x165C) = 0x3F800000;
     *(s8 *)((u8 *)arg0 + 0x1638) = 0;

@@ -33,23 +33,6 @@ void rg_mv_to_rgba(const rg_mvframe *f, uint32_t *rgba, int stride_px, uint8_t a
     }
 }
 
-void rg_mv_to_ps2_blocks(const rg_mvframe *f, uint8_t *dst, uint8_t alpha)
-{
-    if (!f->y) return;
-    int nw = f->width / 16, nh = f->height / 16;
-    uint32_t *o = (uint32_t *)(void *)dst;
-    for (int bx = 0; bx < nw; bx++)
-        for (int by = 0; by < nh; by++) {
-            for (int y = 0; y < 16; y++) {
-                int yy = by * 16 + y;
-                const uint8_t *py = f->y + yy * f->ystride + bx * 16;
-                const uint8_t *pb = f->cb + (yy >> 1) * f->cstride + bx * 8;
-                const uint8_t *pr = f->cr + (yy >> 1) * f->cstride + bx * 8;
-                for (int x = 0; x < 16; x++) *o++ = pix(py[x], pb[x >> 1], pr[x >> 1], alpha);
-            }
-        }
-}
-
 uint64_t rg_mv_frame_hash(const rg_mvframe *f)
 {
     uint64_t h = 0xcbf29ce484222325ull;

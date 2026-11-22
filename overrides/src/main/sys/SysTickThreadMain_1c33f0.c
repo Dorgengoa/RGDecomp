@@ -8,10 +8,10 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
 #include "port/native_threads.h" /* rg-override */
 #include "port/native_audio.h"   /* rg-override */
 
-extern s32 WaitSema(s32);
 /*rgp*/
 /*rgp*/
 /*rgp*/
@@ -49,14 +49,14 @@ void SysTickThreadMain_1c33f0(void)
     s32 s;
 
     while ((s = rg_SysTickWait(0)) >= 0) {
-        WaitSema(s);
+        rg_sync_wait(s);
         rg_SysTickStep(0);
     }
 }
 
 /* rg-override: frame driver conversion.  The step is driven only when it cannot block:
  * with RG_AUDIO=native its one kernel-reaching callee (command 0x12) goes to the engine. */
-static int rg_SysTickAllowed(void) { return rg_audio_mode() == RG_AUDIO_NATIVE; }
+static int rg_SysTickAllowed(void) { return 1; }
 static const rg_thread_conv rg_SysTickConv = {
     (void *)SysTickThreadMain_1c33f0, "SysTickThreadMain_1c33f0", rg_SysTickWait, rg_SysTickStep, 0, 0,
     rg_SysTickAllowed, 18 /* P-2 */, 0, 0, 0, 0, 1 /* anywhere: no kernel call, no lock */

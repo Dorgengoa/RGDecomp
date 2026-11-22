@@ -24,6 +24,8 @@ Each site must be on the allowlist below with its class:
 --check exits 1 when a site is not on the list (a NEW renderer -> logic door: classify it, and
 if it carries data make sure renderless builds serve it the same way) or when a listed site is
 gone (stale entry); --inject adds a fake unlisted site (the control: must fail).  Pure text scan, ~4 s.
+--cache DIR (lane cut3d5, tools/native/census_cache.py; ctest passes <build>/census-cache): a file is
+read again only when its mtime or size changed (or this script did); without it every file is read.
 """
 from __future__ import annotations
 
@@ -32,49 +34,47 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from census_cache import FileCache  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 
 GAME_API = re.compile(r"\b(sceGsExecStoreImage|GsDownloadImage_140f20|rg_gs_reg_r64|rg_gs_priv_r64|"
+                      r"rg_gs_read_rect|nr_tex_read_area|nr_texstore_read|"
                       r"sceGsSyncPath(?:_109030)?|sceGsSyncV)\s*\(")
-RT_API = re.compile(r"\b(rg_gs_store_hook\s*=(?!=)|gs_read_fifo\s*\(|gpu_mem_read\s*\(|gs_read_priv\s*\()")
+RT_API = re.compile(r"\b(rg_gs_store_hook\s*=(?!=)|nr_readback_hook\s*=(?!=)|gs_read_fifo\s*\(|gpu_mem_read\s*\(|gs_read_priv\s*\()")
 DECL = re.compile(r"^\s*(extern|asm|(?:static\s+)?(?:inline\s+)?(?:void|int|s32|u32|u64|uint32_t|uint64_t|"
                   r"unsigned(?:\s+long)*|long)\b[^=;]*\b\w+\s*\([^)]*\)\s*[;{]?\s*$)")
 
 # (stem, api): (class, why)
 GAME_ALLOW = {
-    ("GfxEndFrame_141c20", "sceGsExecStoreImage"):
+    # (emufinal fix r3) the two read-backs are native calls now: rg_gs_read_rect (port/rg_disp.h) and
+    # nr_tex_read_area; no store-image packet and no sceGsSyncPath / sceGsSyncV wait is left in
+    # GfxEndFrame, GsDownloadImage, GfxSetVideoMode, GsClearDoubleBuffers or FixedTexUploadImpl (lanes flist, tex).
+    ("GfxEndFrame_141c20", "rg_gs_read_rect"):
         ("DATA-LOGIC", "lens-flare 8x8 Z probe -> slot z; renderless: runtime.c sw_store (software GS)"),
-    ("GfxEndFrame_141c20", "sceGsSyncPath_109030"): ("SYNC", "after the probe read"),
-    ("GsDownloadImage_140f20", "sceGsExecStoreImage"):
+    # (emurt gsin finisher r1) GsDownloadImage reads through the texture store by the typed reference (E1
+    # nr_texstore_read; lane tex); nr_tex_read_area is gone
+    ("GsDownloadImage_140f20", "nr_texstore_read"):
         ("DATA-VISUAL", "screen capture for ScreenFadeBlockCaptureFrame / MenuCaptureScreenTex"),
-    ("GsDownloadImage_140f20", "sceGsSyncPath_109030"): ("SYNC", "after the capture"),
     ("ScreenFadeBlockCaptureFrame_177ed0", "GsDownloadImage_140f20"):
         ("DATA-VISUAL", "fade capture: pixels re-uploaded as a texture"),
     ("MenuCaptureScreenTex_298810", "GsDownloadImage_140f20"):
         ("DATA-VISUAL", "menu background capture: pixels re-uploaded as a texture"),
-    ("GfxVblankStartHandler_15df20", "rg_gs_reg_r64"):
-        ("REG", "CSR.FIELD: from the vsync count (nr_hw.c / gs model), not from drawing"),
-    ("SysInitHardware_15e670", "rg_gs_reg_r64"): ("REG", "PMODE read-modify-write of its own value"),
-    ("SysInitHardware_15e670", "sceGsSyncV"): ("SYNC", "boot"),
-    ("GsDbufPutEnv_144150", "rg_gs_reg_r64"): ("REG", "PMODE / DISPFB1 / DISPLAY1: the game's own writes"),
-    ("GsDbufPutEnv_144150", "sceGsSyncV"): ("SYNC", "display switch"),
-    ("GsClearDoubleBuffers_15e600", "sceGsSyncV"): ("SYNC", "clear"),
-    ("GsClearDoubleBuffers_15e600", "sceGsSyncPath_109030"): ("SYNC", "clear"),
-    ("GfxSetVideoMode_1451f0", "sceGsSyncV"): ("SYNC", "mode set"),
-    ("GfxSetVideoMode_1451f0", "sceGsSyncPath_109030"): ("SYNC", "mode set"),
-    ("FixedTexUploadImpl_15d680", "sceGsSyncPath_109030"): ("SYNC", "texture upload"),
-    ("PadWaitReady_1849e0", "sceGsSyncV"): ("SYNC", "pad wait"),
-    ("PadPortOpen_184ed0", "sceGsSyncV"): ("SYNC", "pad open"),
-    ("title_TitleSessionInit_4f0cb0", "sceGsSyncV"): ("SYNC", "title"),
+    # (emufinal fix r1) gone from the compiled set: GfxVblankStartHandler / SysInitHardware / GsDbufPutEnv
+    # rg_gs_reg_r64, and sceGsSyncV in SysInitHardware, GsDbufPutEnv, GsClearDoubleBuffers, PadWaitReady,
+    # PadPortOpen, title_TitleSessionInit (lanes kern, fold, ui2d, flist; devsvc unifdef)
 }
 
 # (path relative to src/, api): (class, why)
 RT_ALLOW = {
-    ("native/render/nr_scene.c", "gpu_mem_read"): ("SERVE", "native_store / probe_async: the GPU's depth"),
-    ("native/render/nr_scene.c", "gs_read_fifo"): ("SERVE", "native_store, GS-model builds"),
-    ("native/render/nr_hw.c", "gs_read_priv"): ("SERVE", "privileged registers, GS-model builds"),
+    ("native/render/nr_scene.c", "gpu_mem_read"): ("SERVE", "native_readback / probe_async: the GPU's depth"),
+    ("native/render/nr_scene.c", "gs_read_fifo"): ("SERVE", "native_readback, the oracle twin's GS-model branch"),
     ("runtime/runtime.c", "rg_gs_store_hook"):
-        ("SERVE", "rendered: nr_native_store_fn; renderless: sw_store (the software GS)"),
+        ("SERVE", "the oracle twin's libgraph: nr_native_store_fn (its words onto native_readback)"),
+    # (gsm stage C) the typed request (nr_texstore.h nr_readback) nr_texstore_read hands to the runtime's reader
+    ("runtime/runtime.c", "nr_readback_hook"):
+        ("SERVE", "rendered: nr_native_readback_fn; renderless: sw_store (the software GS)"),
     ("runtime/runtime.c", "gs_read_fifo"): ("SERVE", "sw_store (renderless builds)"),
     ("ps2/hwbus/hwbus.c", "gs_read_priv"): ("SERVE", "privileged register reads (emulated bus)"),
     ("ps2/dmac/dmac.c", "gs_read_fifo"): ("SERVE", "VIF1 GS->MEM DMA (emulated DMA path)"),
@@ -87,44 +87,67 @@ def strip_comments(t: str) -> str:
     return re.sub(r"//[^\n]*", "", t)
 
 
+CACHE = None   # (cut3d5) census_cache.FileCache; main() sets it
+
+
+def tree(base):
+    """every file path under base (the cache's directory index when there is one: no second walk)"""
+    if CACHE.file:
+        return sorted(Path(x) for x in CACHE.index(base))
+    return sorted(base.rglob("*"))
+
+
 def game_sites():
     files = {}
     for base in (ROOT / "game/src", ROOT / "overrides/src"):   # overrides win (later)
-        for p in base.rglob("*"):
+        for p in tree(base):
             if p.suffix in (".c", ".cpp") and "_data" not in p.parent.name:
                 files[p.stem] = p
     out = {}
-    for stem, p in files.items():
+
+    def one(p):
         try:
             t = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            continue
+            return []
         if not GAME_API.search(t):
-            continue
+            return []
+        r = []
         for i, ln in enumerate(strip_comments(t).splitlines(), 1):
             for m in GAME_API.finditer(ln):
-                if DECL.match(ln) or stem == m.group(1):   # (a declaration / the SDK stub itself)
-                    continue
-                out.setdefault((stem, m.group(1)), []).append(f"{p.relative_to(ROOT).as_posix()}:{i}")
+                r.append([m.group(1), i, bool(DECL.match(ln))])
+        return r
+    for _k, p in files.items():
+        rp = p
+        stem = rp.stem
+        for api, i, decl in CACHE.get(p, "game", lambda: one(p)):
+            if decl or stem == api:   # (a declaration / the SDK stub itself)
+                continue
+            out.setdefault((stem, api), []).append(f"{rp.relative_to(ROOT).as_posix()}:{i}")
     return out
 
 
 def rt_sites():
     out = {}
     src = ROOT / "src"
-    for p in src.rglob("*"):
-        if p.suffix not in (".c", ".cpp") or "sce" in p.relative_to(src).parts[:1]:
-            continue
+
+    def one(p):
         t = p.read_text(encoding="utf-8", errors="replace")
         if not RT_API.search(t):
-            continue
-        rel = p.relative_to(src).as_posix()
+            return []
+        r = []
         for i, ln in enumerate(strip_comments(t).splitlines(), 1):
             for m in RT_API.finditer(ln):
                 if DECL.match(ln) or re.match(r"^\s*(uint32_t|int)\s+(gs_read_fifo|gpu_mem_read|gs_read_priv)\b", ln):
                     continue
-                api = re.match(r"\w+", m.group(1)).group(0)
-                out.setdefault((rel, api), []).append(f"src/{rel}:{i}")
+                r.append([re.match(r"\w+", m.group(1)).group(0), i])
+        return r
+    for p in tree(src):
+        if p.suffix not in (".c", ".cpp") or "sce" in p.relative_to(src).parts[:1]:
+            continue
+        rel = p.relative_to(src).as_posix()
+        for api, i in CACHE.get(p, "rt", lambda: one(p)):
+            out.setdefault((rel, api), []).append(f"src/{rel}:{i}")
     return out
 
 
@@ -133,7 +156,11 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("-v", action="store_true", help="print every site")
     ap.add_argument("--inject", action="store_true", help="control: add a fake unlisted read-back site")
+    ap.add_argument("--cache", type=Path, default=None, help="directory of the per-file result cache")
     a = ap.parse_args()
+    global CACHE
+    CACHE = FileCache(a.cache / "readback_census.json" if a.cache else None,
+                      [Path(__file__).resolve(), Path(__file__).resolve().parent / "census_cache.py"])
     bad = 0
     gs = game_sites()
     if a.inject:
@@ -154,6 +181,8 @@ def main():
                 continue
             bad += 1
             print(f"  STALE       {key[0]:40s} {key[1]:22s} (listed, not found: update the allowlist)")
+    CACHE.save()
+    print(CACHE.summary(), file=sys.stderr)
     print(f"{'FAIL' if bad else 'ok'}: {bad} unclassified / stale")
     return 1 if (a.check and bad) else 0
 

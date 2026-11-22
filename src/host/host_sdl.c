@@ -75,6 +75,14 @@ struct rg_host {
     bool look_active;                     /* rg_host_set_look_active: a camera consumes look */
     int camera_view;                      /* rg_host_set_camera_view: RG_CAMVIEW_* */
     bool look_captured;                   /* relative mouse mode on */
+    /* free camera (docs/INPUT.md "Free camera"; game side src/game/rg_freecam.c) */
+    bool fc_enabled;                      /* input.free_camera */
+    bool fc_active;                       /* rg_host_freecam_set_active */
+    int fc_req;                           /* rg_host_freecam_take: 0, 1 toggle, 2 leave */
+    float fc_mdx, fc_mdy, fc_wheel;       /* captured motion / wheel since the last read */
+    rg_chord fc_chord;                    /* input.free_camera_chord */
+    char fc_notice[96];
+    uint64_t fc_notice_until;             /* SDL_GetTicks ms */
     SDL_AudioStream *audio;
     uint64_t audio_total;
     SDL_AtomicInt starved, starved_frames;   /* device pulls the stream could not fill */
@@ -139,6 +147,9 @@ struct rg_host {
     char paste[2048];                 /* Ctrl+V: clipboard text not taken yet (rg_host_take_paste) */
     int paste_n, copy_req;            /* Ctrl+C requests not taken yet */
     bool text_on;                      /* SDL text input started */
+    bool game_typing;                  /* the game's address pad takes typed text (rg_host_set_game_typing) */
+    char typed[64];                    /* typed text not taken yet (rg_host_take_game_typed) */
+    int typed_n;
     uint32_t last_pad_id;              /* most recently used gamepad */
     rg_prompt_style prompt_prev;
     /* overlay hold chord + overlay prompts (docs/INPUT.md "Opening the settings
@@ -297,6 +308,7 @@ rg_host *rg_host_create(const rg_host_config *cfg)
     rg_capture_init(&h->cap);
     rg_look_acc_init(&h->look);
     rg_chord_init(&h->chord);
+    rg_chord_init(&h->fc_chord);
     h->menu_prompt_prev = RG_PROMPT_PLAYSTATION;
     h->prompt_prev = RG_PROMPT_PLAYSTATION;
     h->applied_mode = -1;
@@ -631,6 +643,8 @@ static void apply_settings(rg_host *h)
     rg_actions_from_settings(&h->acts, s);
     rg_look_acc_from_settings(&h->look, s);
     rg_chord_from_settings(&h->chord, s);
+    rg_freecam_chord_from_settings(&h->fc_chord, s);
+    h->fc_enabled = rg_settings_find(s, "input.free_camera") >= 0 && rg_settings_get_bool(s, "input.free_camera");
     if (rg_settings_find(s, "display.scale") >= 0)
         h->scale = (rg_scale_mode)rg_settings_get_enum(s, "display.scale");
     if (rg_settings_find(s, "display.vsync") >= 0 && rg_settings_get_bool(s, "display.vsync") != (h->vsync != 0))
@@ -732,6 +746,47 @@ int rg_host_take_paste(rg_host *h, char *out, size_t cap)
     return 1;
 }
 
+/* the game's address pad (src/game/rg_textentry.c): while on, digits, '.', ':', Backspace and
+ * Enter are typed text for the game, not pad buttons */
+void rg_host_set_game_typing(rg_host *h, int on)
+{
+    if (!h) return;
+    if (!on) h->typed_n = 0;
+    h->game_typing = on != 0;
+}
+
+int rg_host_take_game_typed(rg_host *h, char *out, size_t cap)
+{
+    if (!h || !out || !cap) return 0;
+    int n = h->typed_n < (int)cap - 1 ? h->typed_n : (int)cap - 1;
+    memcpy(out, h->typed, (size_t)n);
+    out[n] = 0;
+    h->typed_n = 0;
+    return n;
+}
+
+static void typed_push(rg_host *h, char c)
+{
+    if (h->typed_n < (int)sizeof h->typed - 1) h->typed[h->typed_n++] = c;
+}
+
+/* the keys the address pad types with: they do not reach the pad while it is up (1, 3 and
+ * Backspace / Enter are L2 / R2 / Select / Start by default) */
+static int typing_key(SDL_Scancode sc)
+{
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0) return 1;
+    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_PERIOD) return 1;
+    return sc == SDL_SCANCODE_PERIOD || sc == SDL_SCANCODE_SEMICOLON || sc == SDL_SCANCODE_BACKSPACE ||
+           sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER;
+}
+
+static void typing_mask(const rg_host *h, bool *keybuf)
+{
+    if (!h->game_typing || !keybuf) return;
+    for (int sc = 0; sc < SDL_SCANCODE_COUNT; sc++)
+        if (keybuf[sc] && typing_key((SDL_Scancode)sc)) keybuf[sc] = false;
+}
+
 int rg_host_take_copy_request(rg_host *h)
 {
     if (!h || !h->copy_req) return 0;
@@ -816,6 +871,7 @@ static void pad_removed(rg_host *h, SDL_JoystickID id)
     rg_roster_remove(&h->roster, id);
     rg_latch_remove_slot(&h->latch, s);
     rg_chord_remove_slot(&h->chord, s);
+    rg_chord_remove_slot(&h->fc_chord, s);
 }
 
 static void snap_pad(SDL_Gamepad *g, rg_gamepad_snap *s)
@@ -843,6 +899,7 @@ static void live_snapshot(rg_host *h, int port, bool *keybuf, rg_gamepad_snap *p
         snap_pad(h->pads[slots[i]], &pads[i]);
         rg_latch_apply_pad(&h->latch, slots[i], &pads[i]);
         rg_chord_filter(&h->chord, slots[i], &pads[i]);   /* the overlay chord never reaches the game */
+        rg_chord_filter(&h->fc_chord, slots[i], &pads[i]);   /* nor the free camera's */
     }
     in->pads = pads;
     in->npads = ns;
@@ -852,6 +909,7 @@ static void live_snapshot(rg_host *h, int port, bool *keybuf, rg_gamepad_snap *p
         int nkeys = 0;
         const bool *keys = SDL_GetKeyboardState(&nkeys);
         rg_latch_apply_keys(&h->latch, keys, nkeys, keybuf, SDL_SCANCODE_COUNT);
+        typing_mask(h, keybuf);   /* the address pad's typing keys are text, not buttons */
         in->keys = keybuf;
         in->nkeys = SDL_SCANCODE_COUNT;
         in->mouse_buttons = rg_latch_apply_mouse(&h->latch, (uint32_t)SDL_GetMouseState(NULL, NULL));
@@ -888,7 +946,7 @@ static void sync_modes(rg_host *h, const rg_gamepad_snap *pads, int npads)
         else rg_capture_begin(&h->cap, pads, npads);
     }
     else if (!capturing && h->cap.state != RG_CAPTURE_IDLE) rg_capture_end(&h->cap);
-    bool editing = rg_menu_text_editing(&h->menu);
+    bool editing = rg_menu_text_editing(&h->menu) || (h->game_typing && !h->menu.open);
     if (h->win && editing != h->text_on) {
         if (editing) SDL_StartTextInput(h->win);
         else SDL_StopTextInput(h->win);
@@ -917,6 +975,8 @@ static void overlay_input(rg_host *h)
         rg_latch_apply_pad(&h->latch, i, &latched);
         if (rg_chord_update(&h->chord, i, &latched, t)) chord_fired = true;
         rg_chord_filter(&h->chord, i, &pads[i]);
+        if (rg_chord_update(&h->fc_chord, i, &latched, t) && !h->menu.open && h->fc_enabled) h->fc_req = 1;
+        rg_chord_filter(&h->fc_chord, i, &pads[i]);
     }
     in.pads = pads;
     in.npads = h->roster.n;
@@ -948,6 +1008,9 @@ static void overlay_input(rg_host *h)
         case RG_ACT_UI_PAGE_PREV: c = RG_MENU_PAGE_PREV; break;
         case RG_ACT_UI_PAGE_NEXT: c = RG_MENU_PAGE_NEXT; break;
         case RG_ACT_UI_OVERLAY: c = RG_MENU_TOGGLE; break;
+        case RG_ACT_UI_FREE_CAMERA:   /* docs/INPUT.md "Free camera": the game takes it */
+            if (!h->menu.open && h->fc_enabled) h->fc_req = 1;
+            continue;
         default: continue;
         }
         if (c != RG_MENU_TOGGLE && !h->menu.open) continue;
@@ -1113,7 +1176,7 @@ static void draw_overlay(rg_host *h)
  * drives the run.  Releasing drops pending motion (nothing bursts later). */
 static void look_update_capture(rg_host *h)
 {
-    bool want = h->win && h->look.enabled && h->look_active && !h->script && focused(h) &&
+    bool want = h->win && ((h->look.enabled && h->look_active) || h->fc_active) && !h->script && focused(h) &&
                 !(h->settings && h->menu.open);
     if (want == h->look_captured) return;
     if (!SDL_SetWindowRelativeMouseMode(h->win, want) && want) return;   /* refused: stay free */
@@ -1144,6 +1207,112 @@ void rg_host_set_look_active(rg_host *h, bool active)
 }
 
 bool rg_host_look_captured(const rg_host *h) { return h->look_captured; }
+
+/* ---------------------------------------------------------- free camera */
+/* docs/INPUT.md "Free camera".  The host only reads controls and requests; the game
+ * (src/game/rg_freecam.c) decides at a frame boundary whether it engages. */
+static void apply_gain(rg_host *h);
+int rg_host_freecam_take(rg_host *h)
+{
+    int r = h->fc_enabled ? h->fc_req : 0;
+    h->fc_req = 0;
+    return r;
+}
+
+void rg_host_freecam_set_active(rg_host *h, bool active)
+{
+    if (h->fc_active == active) return;
+    h->fc_active = active;
+    h->fc_mdx = h->fc_mdy = h->fc_wheel = 0;
+    rg_look_acc_reset(&h->look);   /* no mouse-camera motion bursts out on either side */
+    apply_gain(h);                 /* muted while engaged (presentation only) */
+    if (h->win) look_update_capture(h);
+}
+
+void rg_host_freecam_notice(rg_host *h, const char *text)
+{
+    SDL_snprintf(h->fc_notice, sizeof h->fc_notice, "%s", text ? text : "");
+    h->fc_notice_until = SDL_GetTicks() + 2000;
+}
+
+static float fc_axis(int16_t v)
+{
+    float f = v / 32767.0f, dz = 0.2f;   /* a fixed dead zone: the free camera has no setting of its own */
+    if (f > 1) f = 1;
+    if (f < -1) f = -1;
+    if (f > -dz && f < dz) return 0;
+    return f > 0 ? (f - dz) / (1 - dz) : (f + dz) / (1 - dz);
+}
+
+void rg_host_freecam_read(rg_host *h, rg_freecam_in *o)
+{
+    memset(o, 0, sizeof *o);
+    float mdx = h->fc_mdx, mdy = h->fc_mdy, wheel = h->fc_wheel;
+    h->fc_mdx = h->fc_mdy = h->fc_wheel = 0;
+    if (h->headless || !h->win || !focused(h) || (h->settings && h->menu.open)) return;
+    int nk = 0;
+    const bool *k = SDL_GetKeyboardState(&nk);
+#define KD(sc) ((int)(sc) < nk && k[(sc)])
+    o->move_z = (float)(KD(SDL_SCANCODE_W) - KD(SDL_SCANCODE_S));
+    o->move_x = (float)(KD(SDL_SCANCODE_D) - KD(SDL_SCANCODE_A));
+    o->move_y = (float)((KD(SDL_SCANCODE_E) || KD(SDL_SCANCODE_SPACE)) - (KD(SDL_SCANCODE_Q) || KD(SDL_SCANCODE_C)));
+    o->zoom = (float)(KD(SDL_SCANCODE_PAGEUP) - KD(SDL_SCANCODE_PAGEDOWN));
+    o->fast = KD(SDL_SCANCODE_LSHIFT) || KD(SDL_SCANCODE_RSHIFT);
+    o->slow = KD(SDL_SCANCODE_LCTRL) || KD(SDL_SCANCODE_RCTRL);
+    o->reset = KD(SDL_SCANCODE_R) || (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_MASK(SDL_BUTTON_MIDDLE)) != 0;
+#undef KD
+    if (h->look_captured) {
+        double kx = RG_LOOK_RAD_PER_COUNT * h->look.yaw_scale, ky = RG_LOOK_RAD_PER_COUNT * h->look.pitch_scale;
+        o->mouse_yaw = (float)(mdx * kx) * (h->look.invert_x ? -1.0f : 1.0f);
+        o->mouse_pitch = (float)(-mdy * ky) * (h->look.invert_y ? -1.0f : 1.0f);
+    }
+    o->zoom += wheel;
+    for (int i = 0; i < h->roster.n; i++) {
+        SDL_Gamepad *g = h->pads[i];
+        if (!g) continue;
+        float lx = fc_axis(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX));
+        float ly = fc_axis(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY));
+        float rx = fc_axis(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX));
+        float ry = fc_axis(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
+        float lt = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f;
+        float rt = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f;
+        o->move_x += lx;
+        o->move_z -= ly;
+        o->move_y += (rt > 0.1f ? rt : 0) - (lt > 0.1f ? lt : 0);
+        o->look_x += rx;
+        o->look_y -= ry;
+        o->zoom += (float)(SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_UP) - SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_DOWN));
+        o->fast |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+        o->slow |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        o->reset |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_NORTH);
+    }
+#define CL(v) ((v) = (v) > 1 ? 1 : (v) < -1 ? -1 : (v))
+    CL(o->move_x); CL(o->move_y); CL(o->move_z); CL(o->look_x); CL(o->look_y);
+#undef CL
+}
+
+/* the free camera's corner line: drawn like the FPS counter (after any window shot, never in
+ * the game picture) */
+static void draw_freecam(rg_host *h)
+{
+    if (!h->ren) return;
+    const char *t = NULL;
+    if (h->fc_notice[0] && SDL_GetTicks() < h->fc_notice_until) t = h->fc_notice;
+    else if (h->fc_active) t = "FREE CAMERA";
+    if (!t) return;
+    int ow = 0, oh = 0;
+    SDL_GetCurrentRenderOutputSize(h->ren, &ow, &oh);
+    float sc = oh >= 1400 ? 3.0f : oh >= 700 ? 2.0f : 1.0f;
+    float cw = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+    SDL_FRect bg = { 0, oh - (cw + 8) * sc, (SDL_strlen(t) * cw + 8) * sc, (cw + 8) * sc };
+    SDL_SetRenderDrawBlendMode(h->ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(h->ren, 0, 0, 0, 160);
+    SDL_RenderFillRect(h->ren, &bg);
+    SDL_SetRenderScale(h->ren, sc, sc);
+    SDL_SetRenderDrawColor(h->ren, 255, 255, 255, 255);
+    SDL_RenderDebugText(h->ren, 4, bg.y / sc + 4, t);
+    SDL_SetRenderScale(h->ren, 1.0f, 1.0f);
+}
 
 void rg_host_set_camera_view(rg_host *h, int view)
 {
@@ -1226,6 +1395,15 @@ static int pump_events(rg_host *h)
                     h->copy_req++;
                 break;
             }
+            /* the game's address pad: Backspace / Enter as text; the typing keys skip the pad */
+            if (h->game_typing && !h->menu.open && !capturing && !(e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT)) &&
+                typing_key(e.key.scancode)) {
+                if (e.key.scancode == SDL_SCANCODE_BACKSPACE) typed_push(h, '\b');
+                else if ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) && !e.key.repeat)
+                    typed_push(h, '\n');
+                rg_roster_note_activity(&h->roster, RG_DEV_KEYBOARD_MOUSE, 0);
+                break;
+            }
             if (e.key.repeat) break;
             rg_roster_note_activity(&h->roster, RG_DEV_KEYBOARD_MOUSE, 0);
             rg_latch_key(&h->latch, (int)e.key.scancode, latch);
@@ -1234,8 +1412,9 @@ static int pump_events(rg_host *h)
                 capture_finish(h);
                 break;
             }
-            /* Esc quits only while the overlay is closed (there it is "back") */
-            if (e.key.key == SDLK_ESCAPE && !h->menu.open) run = 0;
+            /* Esc no longer quits the game (user 2026-11-16: Alt+F4 / window close is the way out);
+               it still leaves the free camera, and is "back" inside the overlay */
+            if (e.key.key == SDLK_ESCAPE && !h->menu.open && h->fc_active) h->fc_req = 2;   /* leaves the free camera */
             else if (e.key.key == SDLK_F11 ||
                      (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
                 rg_host_set_fullscreen(h, !h->fullscreen);
@@ -1255,7 +1434,13 @@ static int pump_events(rg_host *h)
             if (capturing) { rg_capture_mouse_button(&h->cap, e.button.button); capture_finish(h); }
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (h->text_on) rg_menu_text_input(&h->menu, e.text.text);
+            if (h->text_on && rg_menu_text_editing(&h->menu)) rg_menu_text_input(&h->menu, e.text.text);
+            else if (h->text_on && h->game_typing)   /* the game's address pad: digits '.' ':' */
+                for (const char *c = e.text.text; *c; c++)
+                    if ((*c >= '0' && *c <= '9') || *c == '.' || *c == ':') typed_push(h, *c);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            if (h->fc_active) h->fc_wheel += e.wheel.y;   /* free camera field of view */
             break;
         case SDL_EVENT_MOUSE_MOTION:
             h->mouse_dx += e.motion.xrel;
@@ -1292,6 +1477,8 @@ static int pump_events(rg_host *h)
             rg_roster_note_activity(&h->roster, RG_DEV_GAMEPAD, e.gbutton.which);
             h->last_pad_id = e.gbutton.which;
             if (s >= 0) rg_latch_pad(&h->latch, s, e.gbutton.button, latch);
+            if (h->fc_active && !h->menu.open && !capturing && e.gbutton.button == SDL_GAMEPAD_BUTTON_EAST)
+                h->fc_req = 2;   /* leaves the free camera */
             if (capturing) { rg_capture_pad_button(&h->cap, e.gbutton.button); capture_finish(h); }
             break;
         }
@@ -1315,7 +1502,11 @@ static int pump_events(rg_host *h)
     if (h->settings && rg_settings_generation(h->settings) != h->settings_gen) apply_settings(h);
     /* mouse camera: this pump's motion (only while captured; never under a
      * script) becomes look units now, latched by the game's next frame */
-    if (h->look_captured && !h->script) rg_look_acc_motion(&h->look, h->mouse_dx, h->mouse_dy);
+    if (h->look_captured && !h->script && h->fc_active) {   /* the free camera takes it, the game never */
+        h->fc_mdx += h->mouse_dx;
+        h->fc_mdy += h->mouse_dy;
+    } else if (h->look_captured && !h->script)
+        rg_look_acc_motion(&h->look, h->mouse_dx, h->mouse_dy);
     look_update_capture(h);
     return run;
 }
@@ -1485,6 +1676,7 @@ static int present_tex(rg_host *h, SDL_Texture *t, const SDL_FRect *src, uint32_
         if (shot_host) { render_present(h); return 0; }
     }
     draw_fps(h);   /* after the window shot: captures never show the counter */
+    draw_freecam(h);
     render_present(h);
     return 0;
 }
@@ -2174,8 +2366,8 @@ void rg_host_audio_pause(rg_host *h, int paused)
 static void apply_gain(rg_host *h)
 {
     if (h->audio)
-        SDL_SetAudioStreamGain(h->audio, rg_audio_output_gain(h->volume_in_mix ? 1.0f : h->volume, h->win_focus,
-                                                              h->background));
+        SDL_SetAudioStreamGain(h->audio, h->fc_active ? 0.0f : rg_audio_output_gain(h->volume_in_mix ? 1.0f : h->volume,
+                                                                                     h->win_focus, h->background));
 }
 
 void rg_host_set_volume_in_mix(rg_host *h, int on)
@@ -2316,7 +2508,7 @@ int rg_host_audio_devices(rg_host *h, const char **out, int cap)
 
 float rg_host_audio_output_gain(const rg_host *h)
 {
-    return rg_audio_output_gain(h->volume_in_mix ? 1.0f : h->volume, h->win_focus, h->background);
+    return h->fc_active ? 0.0f : rg_audio_output_gain(h->volume_in_mix ? 1.0f : h->volume, h->win_focus, h->background);
 }
 uint32_t rg_host_audio_device_id(const rg_host *h) { return h->adev; }
 uint32_t rg_host_audio_device_switches(const rg_host *h) { return h->dev_switches; }

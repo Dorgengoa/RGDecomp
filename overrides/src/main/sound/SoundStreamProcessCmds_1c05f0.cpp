@@ -6,6 +6,7 @@
 /* rgp:spin */ extern "C" void rg_spin_hint(unsigned int); extern "C" void rg_spin_halt(unsigned int);
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
 #include "port/native_threads.h" /* rg-override */
 #pragma divbyzerocheck on
 
@@ -60,8 +61,6 @@ void FileSlotClose_180540(s32);
 s32 FileSlotOpen_180710(u8 *, s32);
 void RingBufFillFromFile_1c1090(StrmPlayer *, s32, f32);
 void RingBufConsume_1c1bd0(StrmPlayer *, s32);
-s32 SignalSema(s32);
-s32 WaitSema(s32);
 s32 FileSlotGetSizeThunk_180d50(s32, s32 *, s32);
 void FileSlotSeekThunk_180ed0(s32, s32, s32);
 s32 SoundStreamProcessCmds_1c05f0(Strm *s);
@@ -69,13 +68,13 @@ s32 SoundStreamProcessCmds_1c05f0(Strm *s);
 
 static inline void lock(Strm *s) {
     if (s->sema > 0) {
-        WaitSema(s->sema);
+        rg_sync_wait(s->sema);
     }
 }
 
 static inline void unlock(Strm *s) {
     if (s->sema > 0) {
-        SignalSema(s->sema);
+        rg_sync_signal(s->sema);
     }
 }
 
@@ -122,7 +121,7 @@ s32 SoundStreamProcessCmds_1c05f0(Strm *s) {
             break;
         }
         if (s->sema2 > 0) {
-            WaitSema(s->sema2);
+            rg_sync_wait(s->sema2);
         }
     }
     return rg_StreamCmdBody(s);
@@ -181,7 +180,7 @@ static s32 rg_StreamCmdBody(Strm *s) {
         s32 v = *t;
         lk.s = t;
         if (v > 0) {
-            WaitSema(*t);
+            rg_sync_wait(*t);
         }
     }
     if (!pop(s, &cmd)) {
@@ -232,7 +231,7 @@ static s32 rg_StreamCmdBody(Strm *s) {
     {
         volatile s32 *t = lk.s;
         if (*t > 0) {
-            SignalSema(*t);
+            rg_sync_signal(*t);
         }
     }
     if (stop) {

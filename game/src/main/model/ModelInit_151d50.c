@@ -2,11 +2,11 @@
 #define RGP_SELF_ModelInit_151d50 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #pragma vu0_mmi_reg_binding on
 typedef rg_s128 __attribute__((aligned(4))) rgvb_vz151d50_t; /* rg:vu0bind vf0 */
-#define vz151d50 RG_VU0_BIND_VF(0, rgvb_vz151d50_t)
+/* #define vz151d50 RG_VU0_BIND_VF(0, rgvb_vz151d50_t)  (rg:vu0plain: a local of each function) */
 
 
 typedef struct Obj151d50 {
@@ -43,7 +43,7 @@ typedef struct Obj151d50 {
 /*rgp*/
 
 void ModelInit_151d50(Obj151d50 *p)
-{ RG_VU0_FRAME;
+{ 
     s32 i;
     Obj151d50 *s;
 
@@ -64,7 +64,7 @@ void ModelInit_151d50(Obj151d50 *p)
     p->x108 = 0;
     p->x170 = 1.0f;
     if (p) { p = (Obj151d50 *)(s32)(u32)p; }
-    s->v180 = vz151d50;
+    s->v180 = RGV_VF0;
     s->v190.q = 0;
     p->v190.s.w = 1;
     VecSetOnes_13e180(s->sub1A0);

@@ -65,7 +65,7 @@ if(RG_PYTHON)
   set_tests_properties(trace.timing_sites_sync PROPERTIES TIMEOUT 120 LABELS trace)
   if(TARGET rg_trace)
     add_executable(rg-timing-tests timing_tests.c)
-    target_link_libraries(rg-timing-tests PRIVATE rg_trace rg_flags)
+    target_link_libraries(rg-timing-tests PRIVATE rg_trace rg_sce_padmc rg_flags)   # libpad.h: tests/padmc fixture
     if(WIN32)
       target_compile_definitions(rg-timing-tests PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()

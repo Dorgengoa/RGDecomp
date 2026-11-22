@@ -94,11 +94,9 @@ void mcserv_handle(uint32_t fno, const mcserv_req *q, mcserv_rep *p)
     case MCSERV_FNO_FORMAT:
         p->result = mccard_format(q->port);
         break;
-    case MCSERV_FNO_UNFORMAT:
-        p->result = mccard_unformat(q->port);
-        break;
-    case MCSERV_FNO_ENTSPACE:
-        p->result = mccard_entspace(q->port, q->name);
+    case MCSERV_FNO_UNFORMAT: /* (lane emurt dev) no such card command: the game never unformats */
+    case MCSERV_FNO_ENTSPACE: /* nor asks a directory's entry space */
+        p->result = MC_RES_DENIEDPERMIT;
         break;
     case MCSERV_FNO_SLOTMAX:
         p->result = 1;

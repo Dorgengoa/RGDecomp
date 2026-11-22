@@ -790,6 +790,13 @@ static void *ss_alloc_for(uintptr_t caller, size_t n, int zero)
             ((chunk *)p - 1)->caller = (uint32_t)caller;
             H.model_allocs++;
             fp_mix(1, (uint32_t)n, (uint32_t)((uintptr_t)p - H.reg.heap));
+            if (H.fp_on) {
+                /* (gfxquick) $RG_SS_FPLOG=1: the init allocations the fingerprint hashes, with their
+                 * callers (rg-game.map), to find why "the saving process initialised differently" */
+                static int fplog = -1;
+                if (fplog < 0) fplog = getenv("RG_SS_FPLOG") != NULL;
+                if (fplog) fprintf(stderr, "ss init alloc: caller %08x size %u at heap+%x\n", (unsigned)caller, (unsigned)n, (unsigned)((uintptr_t)p - H.reg.heap));
+            }
         }
         unlock();
         if (p && zero)

@@ -12,11 +12,10 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
 #include "port/native_threads.h" /* rg-override */
 
 /*rgp*/
-extern void SignalSema(s32);
-extern void WaitSema(s32);
 extern s32 D_0047E028;
 extern s32 D_0047E038;
 extern s32 D_004811C4;
@@ -45,7 +44,7 @@ static void rg_DiskWatchLocked(void)
     D_004811C4 += 1;
     /* rg-override: was if (sceCdGetDiskType_12a9d8() == 0) CdWaitFileFound_180290(); */
     if (D_0047E028 >= 0) {
-        SignalSema(D_0047E028);
+        rg_sync_signal(D_0047E028);
     }
     D_004811C4 -= 1;
 }
@@ -80,7 +79,7 @@ void CdDiskWatchThread_17fdc0(void) {
 
     rg_DiskWatchAt = 0;
     while ((s = rg_DiskWatchWait(0)) >= 0) {
-        WaitSema(s);
+        rg_sync_wait(s);
         rg_DiskWatchStep(0);
     }
     rg_DiskWatchExit(0);

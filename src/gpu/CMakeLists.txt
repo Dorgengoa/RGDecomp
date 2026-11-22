@@ -87,6 +87,19 @@ set(_rg_entries
   "CS_l2l_read|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1"
   "CS_l2l_write|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1"
   "CS_xfer|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1"
+  # (gsm stage B) the native device's store (gs_store.hlsli): readers through the registry, writers of resource data
+  "PS_load_color|ps_5_0|gs_util.hlsl|/DGS_STORE=1|PS_store_load_color"
+  "PS_load_depth|ps_5_0|gs_util.hlsl|/DGS_STORE=1|PS_store_load_depth"
+  "PS_load_depth|ps_5_0|gs_util.hlsl|/DGS_DEPTH_RT=1 /DGS_STORE=1|PS_store_load_depth_rt"
+  "PS_display|ps_5_0|gs_util.hlsl|/DGS_STORE=1|PS_store_display"
+  "CS_decode|cs_5_0|gs_draw.hlsl|/DGS_DECODE=1 /DGS_STORE=1|CS_store_decode"
+  "CS_clut|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1|CS_store_pal"
+  "CS_store_wb_color|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1"
+  "CS_store_wb_depth|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1"
+  "CS_store_copy|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1"
+  "CS_store_compose|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1"
+  "CS_store_read|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1"
+  "CS_store_scatter|cs_5_0|gs_util.hlsl|/DGS_MEM_RW_PASS=1 /DGS_STORE=1"
   "PS_resample|ps_5_0|gs_post.hlsl"
   "PS_fxaa|ps_5_0|gs_post.hlsl"
   "PS_sharpen|ps_5_0|gs_post.hlsl"
@@ -98,6 +111,8 @@ set(_rg_entries
   "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_ZROV=1|PS_nr_z"
   "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_ZDSV=1|PS_nr_zd"
   "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_ZDSV=1 /DNR_ZDSV_PLAIN=1|PS_nr_zdp"
+  "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_DIRECT=1|PS_nr_d"
+  "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_DIRECT=1 /DNR_ZDSV=1|PS_nr_dzd"
   "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_CROV=1|PS_nr_c"
   "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_CROV=1 /DNR_ZROV=1|PS_nr_cz"
   "PS_nr|ps_5_0|nr_draw.hlsl|/DNR_CROV=1 /DNR_CROV_PLAIN=1|PS_nr_cu"
@@ -122,7 +137,7 @@ foreach(e IN LISTS _rg_entries)
     OUTPUT ${_out}
     COMMAND ${RG_FXC} /nologo /O3 /Ges /T ${_prof} /E ${_entry} /Vn g_${_name}
             ${_def} /Fh ${_out} ${RG_GPU_SHADER_DIR}/${_src}
-    DEPENDS ${RG_GPU_SHADER_DIR}/${_src} ${RG_GPU_SHADER_DIR}/gs_common.hlsli
+    DEPENDS ${RG_GPU_SHADER_DIR}/${_src} ${RG_GPU_SHADER_DIR}/gs_common.hlsli ${RG_GPU_SHADER_DIR}/gs_store.hlsli ${RG_GPU_SHADER_DIR}/nr_mesh.hlsli
     COMMENT "fxc ${_name} (${_prof})"
     VERBATIM)
   list(APPEND RG_GPU_SHADER_HEADERS ${_out})

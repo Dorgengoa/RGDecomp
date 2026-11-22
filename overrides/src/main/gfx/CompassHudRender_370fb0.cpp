@@ -14,6 +14,7 @@ extern "C" float rg_hud_xscale_world(void);
 extern "C" float rg_layout_ui_scale(void);
 extern "C" unsigned char IsWidescreen_1c6ab0(void);
 #include "vec.h"
+#include "port/rg2d.h"
 
 struct Cam {
     u8 pad0[0xC0];
@@ -99,21 +100,6 @@ extern "C" V4 D_00453E10[4];
 extern "C" {
 void MtxMulVec4_10a8c0(Vec4 *, Mtx *, Vec4 *);
 void VecAdd_13be20(Vec4 *, Vec4 *, Vec4 *);
-void GsPktSetOriginMode_13e2f0(void *, s32);
-void GsPktSetTexFilter_13e3d0(void *, s32);
-void GsPktSetTextured_13e400(void *, s32);
-void GsPktSetZWriteMask_13e430(void *, s32);
-void GsPktEnableZTest_13e460(void *, s32);
-void GsPktSetAlphaTestFunc_13e4c0(void *, s32, s32);
-void GsPktSetBlendMode_13e4f0(void *, s32);
-void GsPktSetAlphaBlend_13e500(void *, s32);
-void GsPktSetTexture_13ec00(void *, s32);
-void GsPktSetUV_13ed60(void *, s32, s32);
-void GsPktSetRGBAQ_13ee40(void *, s32, s32, s32, s32);
-void GsPktSetXYZ_13ef10(void *, s32, s32, s32);
-void GsPktClose_13f5b0(void *);
-void GsPktOpenPrim_13f730(void *, s32);
-void GsPktSetDefaultState_13fa80(void *);
 void DrawListAddTexLoad_1418c0(Wrk *, s32, f32);
 void DrawListEndPrim_141a20(Wrk *);
 void *DrawListBeginPrim_141b00(Wrk *);
@@ -239,18 +225,18 @@ static void rg_wide_CompassHudRender_370fb0(Arg *arg) {
     if (arg->f8 != 0) {
         o = DrawListBeginPrim_141b00(w);
         *(P4 *)pts = *(P4 *)D_00453E10;
-        GsPktSetDefaultState_13fa80(o);
-        GsPktEnableZTest_13e460(o, 0);
-        GsPktSetBlendMode_13e4f0(o, 1);
-        GsPktSetAlphaBlend_13e500(o, 1);
-        GsPktSetAlphaTestFunc_13e4c0(o, 1, 0);
-        GsPktSetTextured_13e400(o, 1);
-        GsPktSetZWriteMask_13e430(o, 1);
-        GsPktSetOriginMode_13e2f0(o, 1);
-        GsPktSetTexFilter_13e3d0(o, 1);
-        GsPktOpenPrim_13f730(o, 6);
-        GsPktSetTexture_13ec00(o, arg->f8);
-        GsPktSetRGBAQ_13ee40(o, 0x80, 0x80, 0x80, (s32)(96.0f * arg->f1C));
+        rg2d_default_state(o);
+        rg2d_ztest_on(RG2D_H(o), 0);
+        rg2d_blend_mode(o, 1);
+        rg2d_blend_on(o, 1);
+        rg2d_atest(o, 1, 0);
+        rg2d_textured(o, 1);
+        rg2d_zwrite_mask(o, 1);
+        rg2d_origin_mode(o, 1);
+        rg2d_filter(o, 1);
+        rg2d_prims(o, RG2D_SPRITE);
+        rg2d_texture_node(o, RG2D_H(arg->f8));
+        rg2d_rgbaq(o, 0x80, 0x80, 0x80, (s32)(96.0f * arg->f1C));
         hw = ((unsigned char)IsWidescreen_1c6ab0()) ? (s32)(208.0f * rg_hud_xscale_world()) : 0xD0;
         hh = 0xD0;
         if (rg_layout_ui_scale() != 1.0f) {   /* rg-override: UI scale: the marker sprites too */
@@ -267,13 +253,13 @@ static void rg_wide_CompassHudRender_370fb0(Arg *arg) {
             ProjectToScreen_15d340(&scr, &q);
             uv = D_0047F9D0[i];
             u1 = uv + 1;
-            GsPktSetUV_13ed60(o, uv[0], uv[1]);
-            GsPktSetXYZ_13ef10(o, scr.x - hw, scr.y - hh, 0);
-            GsPktSetUV_13ed60(o, uv[0] + 0x1F, *u1 + 0x1F);
-            GsPktSetXYZ_13ef10(o, scr.x + hw, scr.y + hh, 0);
+            rg2d_uv(o, uv[0], uv[1]);
+            rg2d_xy16(o, scr.x - hw, scr.y - hh, 0);
+            rg2d_uv(o, uv[0] + 0x1F, *u1 + 0x1F);
+            rg2d_xy16(o, scr.x + hw, scr.y + hh, 0);
             i++;
         } while (i < 4);
-        GsPktClose_13f5b0(o);
+        rg2d_flush(o);
         DrawListEndPrim_141a20(w);
     }
     ViewSetScreenMatrix_1562b0(cp, &save);

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* Pad input/output between the host shell and the game's pad service (docs/NATIVE-IOP.md,
- * docs/PADMC.md "Host interface").  Shared by the native pad service (rg_npad.h, the
- * default) and the padman HLE (src/ps2/padmc, the RG_IOP=hle oracle): both ask the same
- * input source for the report of (port, vblank) and send motor changes to the same hook,
- * so a run makes the same input-source calls in either mode.
+/* Host input for the game pad (docs/NATIVE-IOP.md section 6, docs/PADMC.md "Host interface"):
+ * the input source, latched reports, the rumble hook and scripted replay.  Read by the game pad
+ * record's field latch (rg_gamepad.c) and, in the oracle build, by the pad HLE (src/ps2/padmc):
+ * both ask the same input source for the report of (port, field) and send motor changes to
+ * the same hook.
  *
  * The host shell (src/host, via src/runtime) either installs a pull source keyed by
  * VBlank (deterministic replays, the input-action layer) or pushes a latched report. */
@@ -67,7 +67,7 @@ void rg_pad_push_report(int port, const rg_pad_report *r);
 typedef void (*rg_pad_rumble_fn)(void *user, int port, uint8_t small, uint8_t large);
 void rg_pad_set_rumble_hook(rg_pad_rumble_fn fn, void *user);
 
-/* ---- for the pad services (native and HLE) -------------------------------------- */
+/* ---- for the game pad (and the oracle's pad HLE) --------------------------------- */
 /* The report of (port, vblank): the pull source's, else the latched one. */
 void rg_pad_io_report(int port, uint64_t vblank, rg_pad_report *out);
 /* Latched reports back to neutral, connected per `default_connected` (NULL: {1, 0}).

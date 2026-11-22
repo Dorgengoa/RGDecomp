@@ -7,7 +7,8 @@ add_subdirectory(${PROJECT_SOURCE_DIR}/src/native/saves ${CMAKE_BINARY_DIR}/src/
 add_subdirectory(${PROJECT_SOURCE_DIR}/src/native/input ${CMAKE_BINARY_DIR}/src/native/input)
 add_library(rg_ps2_padmc STATIC
   padman.h padman.c
-  mcserv.h mcserv.c)
+  mcserv.h mcserv.c
+  mc_cardtime.h mc_cardtime.c) # (lane emurt dev) the card time model, oracle only
 target_include_directories(rg_ps2_padmc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(rg_ps2_padmc PUBLIC rg_ps2_sif rg_native_saves rg_native_input PRIVATE rg_flags)
 if(WIN32)

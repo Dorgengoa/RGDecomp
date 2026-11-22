@@ -1,6 +1,7 @@
 /* rg-override: replaces game/src/main/effect/DoorCursorDraw_304aa0.cpp sha256 fe3472aa7353d77a2f5cd4c16e5e33ccd89b9679f549eab27f1d41e4d3a0f657
  * why: widescreen stage 1 (docs/WIDESCREEN.md "Stage 1"): WIDE width factor rg_hud_xscale() instead of 0.75 (the same value at 16:9) */
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 1 (src/settings/rg_aspect.h) */
 extern "C" float rg_aspect_d(void);
 extern "C" float rg_hud_xscale(void);
@@ -27,20 +28,6 @@ public:
 };
 
 extern "C" {
-extern void GsPktSetOriginMode_13e2f0(s32, s32);
-extern void GsPktSetGouraud_13e3b0(s32, s32);
-extern void GsPktSetTexFilter_13e3d0(s32, s32);
-extern void GsPktSetTextured_13e400(s32, s32);
-extern void GsPktSetZWriteMask_13e430(s32, s32);
-extern void GsPktSetZTest_13e450(s32, s32);
-extern void GsPktSetAlphaTestFunc_13e4c0(s32, s32, s32);
-extern void GsPktEnableAlphaTest_13e4d0(s32, s32);
-extern void GsPktSetBlendMode_13e4f0(s32, s32);
-extern void GsPktSetAlphaBlend_13e500(s32, s32);
-extern void GsPktSetRGBAQVec_13edd0(s32, f32 *);
-extern void GsPktSetXYZ_13ef10(s32, s32, s32, s32);
-extern void GsPktClose_13f5b0(s32);
-extern void GsPktOpenPrim_13f730(s32, s32);
 extern void DrawListAddTexLoad_1418c0(s32, s32, f32);
 extern void DrawListEndPrim_141a20(s32);
 extern s32 DrawListBeginPrim_141b00(s32);
@@ -171,16 +158,16 @@ static void rg_wide_DoorCursorDraw_304aa0(u8 *o) {
             f20 = f20 * rg_hud_xscale_world();
         }
         NameTableFindByName_159fb0(GetDrawCtxNameTable_15de40(), D_004621F0, 0x32B);
-        GsPktSetOriginMode_13e2f0(c, 0);
-        GsPktEnableAlphaTest_13e4d0(c, 1);
-        GsPktSetAlphaTestFunc_13e4c0(c, 6, 1);
-        GsPktSetGouraud_13e3b0(c, 1);
-        GsPktSetTexFilter_13e3d0(c, 1);
-        GsPktSetAlphaBlend_13e500(c, 1);
-        GsPktSetBlendMode_13e4f0(c, 2);
-        GsPktSetTextured_13e400(c, 0);
-        GsPktSetZTest_13e450(c, 0);
-        GsPktSetZWriteMask_13e430(c, 1);
+        rg2d_origin_mode(RG2D_H(c), 0);
+        rg2d_atest_on(RG2D_H(c), 1);
+        rg2d_atest(RG2D_H(c), 6, 1);
+        rg2d_gouraud(RG2D_H(c), 1);
+        rg2d_filter(RG2D_H(c), 1);
+        rg2d_blend_on(RG2D_H(c), 1);
+        rg2d_blend_mode(RG2D_H(c), 2);
+        rg2d_textured(RG2D_H(c), 0);
+        rg2d_ztest(RG2D_H(c), 0);
+        rg2d_zwrite_mask(RG2D_H(c), 1);
         pf = (f32 *)&col;
         pf[0] = D_0047F160;
         pf[1] = D_0047F164;
@@ -200,21 +187,21 @@ static void rg_wide_DoorCursorDraw_304aa0(u8 *o) {
         C0[0] = C0[0] + w;
         C0[1] = C0[1] + h;
             if (D0[0] < W && D0[1] < H && C0[0] >= 0 && C0[1] >= 0) {
-                GsPktOpenPrim_13f730(c, 2);
-                GsPktSetRGBAQVec_13edd0(c, &col.x);
-                GsPktSetXYZ_13ef10(c, D0[0], D0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, C0[0], D0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, sF0[0], C0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, D0[0], D0[1], sF0[2]);
+                rg2d_prims(RG2D_H(c), RG2D_LINESTRIP);
+                rg2d_rgbaq_v(RG2D_H(c), (const float *)(&col.x));
+                rg2d_xy16(RG2D_H(c), D0[0], D0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), C0[0], D0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), sF0[0], C0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), D0[0], D0[1], sF0[2]);
                 D0[0] = D0[0] - 16;
                 D0[1] = D0[1] - 16;
                 C0[0] = C0[0] + 16;
                 C0[1] = C0[1] + 16;
-                GsPktSetXYZ_13ef10(c, D0[0], D0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, C0[0], D0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, sF0[0], C0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, D0[0], D0[1], sF0[2]);
-                GsPktClose_13f5b0(c);
+                rg2d_xy16(RG2D_H(c), D0[0], D0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), C0[0], D0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), sF0[0], C0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), D0[0], D0[1], sF0[2]);
+                rg2d_flush(RG2D_H(c));
             }
         }
         for (i = 0; i < 12; i++) {
@@ -235,14 +222,14 @@ static void rg_wide_DoorCursorDraw_304aa0(u8 *o) {
             C0[0] = C0[0] + w;
             C0[1] = C0[1] + h;
             if (D0[0] < W && D0[1] < H && C0[0] >= 0 && C0[1] >= 0) {
-                GsPktOpenPrim_13f730(c, 2);
+                rg2d_prims(RG2D_H(c), RG2D_LINESTRIP);
                 col.w = *p;
-                GsPktSetRGBAQVec_13edd0(c, &col.x);
-                GsPktSetXYZ_13ef10(c, D0[0], D0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, C0[0], D0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, sF0[0], C0[1], sF0[2]);
-                GsPktSetXYZ_13ef10(c, D0[0], D0[1], sF0[2]);
-                GsPktClose_13f5b0(c);
+                rg2d_rgbaq_v(RG2D_H(c), (const float *)(&col.x));
+                rg2d_xy16(RG2D_H(c), D0[0], D0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), C0[0], D0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), sF0[0], C0[1], sF0[2]);
+                rg2d_xy16(RG2D_H(c), D0[0], D0[1], sF0[2]);
+                rg2d_flush(RG2D_H(c));
             }
         }
     }

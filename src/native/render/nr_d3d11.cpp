@@ -24,12 +24,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>   /* (lane ovd) */
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "gpu_internal.h"
 #include "nr_texrep.h"
+#include "nr_texreg.h"   /* (gsm stage B2) tr_prof_* */
+
+/* (gsm stage B) the GS local-memory image and its shaders: the GS-model renderer only (gpu_internal.h GPU_GS_IMAGE) */
+#define NR_IMG GPU_GS_IMAGE
+/* a reader's shader / view: the store's (a), or the image's (b) when the backend has one and the reader is not switched */
+#if NR_IMG
+#define IMGSEL(st, a, b) ((st) ? (a) : (b))
+#else
+#define IMGSEL(st, a, b) (a)
+#endif
 
 #if NR_EXACT
 #include "VS_main.h"
@@ -46,21 +58,36 @@
 #include "PS_main_xn_z.h"
 #include "PS_main_xn_rov_z.h"
 #endif
+#include "VS_quad.h"
+#if NR_IMG
 #include "PS_load_depth_rt.h"
 #include "CS_l2l_read.h"
 #include "CS_l2l_write.h"
 #include "CS_xfer.h"
-#include "VS_quad.h"
 #include "PS_load_color.h"
 #include "CS_load_phase.h"
 #include "PS_load_depth.h"
-#include "PS_copy_depth.h"
 #include "PS_display.h"
 #include "CS_wb_color.h"
 #include "CS_wb_depth.h"
 #include "CS_merge.h"
 #include "CS_clut.h"
 #include "CS_decode.h"
+#endif
+#include "PS_copy_depth.h"
+/* (gsm stage B) the store (gs_store.hlsli) */
+#include "PS_store_load_color.h"
+#include "PS_store_load_depth.h"
+#include "PS_store_load_depth_rt.h"
+#include "PS_store_display.h"
+#include "CS_store_decode.h"
+#include "CS_store_pal.h"
+#include "CS_store_wb_color.h"
+#include "CS_store_wb_depth.h"
+#include "CS_store_copy.h"
+#include "CS_store_compose.h"
+#include "CS_store_read.h"
+#include "CS_store_scatter.h"
 #include "PS_resample.h"
 #include "PS_fxaa.h"
 #include "PS_sharpen.h"
@@ -72,6 +99,8 @@
 #include "PS_nr_z.h"
 #include "PS_nr_zd.h"
 #include "PS_nr_zdp.h"
+#include "PS_nr_d.h"
+#include "PS_nr_dzd.h"
 #include "PS_nr_c.h"
 #include "PS_nr_cz.h"
 #include "PS_nr_cu.h"
@@ -98,6 +127,7 @@ struct Target {
      * same, 2 the twin newer (copied back before anything else reads the target) */
     ID3D11Texture2D *ztex;
     ID3D11DepthStencilView *zdsv;
+    ID3D11ShaderResourceView *zsrv;   /* (lane vkdirect) the twin as R32_FLOAT, for depth write-backs ($RG_NR_ZWB) */
     int zst;
 };
 
@@ -133,28 +163,52 @@ public:
     ID3D11DeviceContext *ctx = NULL;
     char devname[128] = "d3d11";
     ID3D11VertexShader *vs_main = NULL, *vs_quad = NULL;
-    ID3D11PixelShader *ps_main = NULL, *ps_load_color = NULL, *ps_load_depth = NULL,
-                      *ps_copy_depth = NULL, *ps_display = NULL;
+    ID3D11PixelShader *ps_copy_depth = NULL;
+#if NR_IMG
+    ID3D11PixelShader *ps_main = NULL, *ps_load_color = NULL, *ps_load_depth = NULL, *ps_display = NULL;
     ID3D11ComputeShader *cs_load_phase = NULL;
     ID3D11ComputeShader *cs_wb_color = NULL, *cs_wb_depth = NULL, *cs_decode = NULL, *cs_merge = NULL;
     ID3D11ComputeShader *cs_clut = NULL;            /* GPU-side CLUT loads (CS_clut) */
+#endif
+    /* (gsm stage B) the store: its buffer (SRV t12, UAV u6), the put staging, the read-back chunk (u7) and its shaders */
+    ID3D11Buffer *st_buf = NULL, *st_up = NULL, *st_out = NULL, *st_out_stage = NULL, *st_desc = NULL;
+    ID3D11ShaderResourceView *st_srv = NULL, *st_up_srv = NULL, *st_desc_srv = NULL;
+    uint32_t st_desc_cap = 0;
+    std::vector<uint32_t> st_dv;
+    ID3D11ComputeShader *cs_st_scatter = NULL;
+    ID3D11UnorderedAccessView *st_uav = NULL, *st_out_uav = NULL;
+    uint32_t st_cap = 0, st_up_cap = 0;
+    uint32_t st_up_head = 0;          /* (perf lane) next free byte of the upload ring st_up (store_put) */
+    int st_ring_ok = -1;              /* (perf lane) D3D11.1 MapNoOverwriteOnDynamicBufferSRV (store_put's ring) */
+    uint64_t n_st_put_disc = 0;       /* (perf lane) puts that started the ring over (DISCARD) */
+    enum { ST_OUT = 1u << 20 };
+    ID3D11PixelShader *ps_st_load_color = NULL, *ps_st_load_depth = NULL, *ps_st_load_depth_rt = NULL, *ps_st_display = NULL;
+    ID3D11ComputeShader *cs_st_decode = NULL, *cs_st_pal = NULL, *cs_st_wb_color = NULL, *cs_st_wb_depth = NULL, *cs_st_copy = NULL,
+                        *cs_st_compose = NULL, *cs_st_read = NULL;
+    uint64_t n_st_put = 0, n_st_put_bytes = 0, n_st_wb = 0, n_st_copy = 0, n_st_read = 0;
+#if NR_IMG
     ID3D11ComputeShader *cs_l2l_read = NULL, *cs_l2l_write = NULL;   /* local->local copies (mem_copy) */
     ID3D11Buffer *l2l_buf = NULL;                   /* the copied pixels (RWBuffer<uint>, u2) */
     ID3D11ComputeShader *cs_xfer = NULL;            /* host->local transfers (mem_xfer_batch) */
     ID3D11Buffer *xdesc_buf = NULL;                 /* their descriptors (raw, t3) */
     ID3D11ShaderResourceView *xdesc_srv = NULL;
     ID3D11UnorderedAccessView *l2l_uav = NULL;
+#endif
     ID3D11UnorderedAccessView *clut_uav = NULL;     /* cb_clut as RWBuffer<uint>, u1 */
     ID3D11Buffer *clut_stage = NULL;                /* clut_read */
+#if NR_IMG
     ID3D11Buffer *merge_buf = NULL;            /* (data, mask) per mirror word */
     ID3D11ShaderResourceView *merge_srv = NULL;
+#endif
     ID3D11Buffer *cb_dec = NULL;
     std::vector<DecTex> dec;
     uint64_t dec_clock = 0;
     ID3D11InputLayout *layout = NULL;
     ID3D11Buffer *vb = NULL, *cb_draw = NULL, *cb_clut = NULL, *cb_util = NULL;
     ID3D11ShaderResourceView *clut_srv = NULL;   /* cb_clut as Buffer<uint>, t5 */
+#if NR_IMG
     ID3D11Buffer *mem = NULL, *mem_staging = NULL;
+#endif
     ID3D11Buffer *tri_buf = NULL;            /* exact triangles (GpuTri), t4 */
     ID3D11ShaderResourceView *tri_srv = NULL;
     bool exact_ok = false;
@@ -169,16 +223,18 @@ public:
     /* depth in an ordered view (docs/PERF-3D.md): the same four with GS_ZROV */
     bool zrov_ok = false;
     ID3D11PixelShader *ps_main_z = NULL, *ps_rov_z = NULL, *ps_main_fz = NULL, *ps_rov_fz = NULL,
-                      *ps_load_depth_rt = NULL;
+                      *ps_load_depth_rt = NULL;   /* (the image's; NR_IMG) */
     /* exact-triangle variants for untextured batches (GS_NOTEX, docs/PERF-3D.md):
      * [rov][zrov]; NULL: use the full shader */
     ID3D11PixelShader *ps_xn[2][2] = {};
+#if NR_IMG
     ID3D11ShaderResourceView *mem_srv = NULL;
     ID3D11UnorderedAccessView *mem_uav = NULL;
     /* scratch local memory for reinterpretations (rt_reinterpret; created on first use) */
     ID3D11Buffer *scr = NULL;
     ID3D11ShaderResourceView *scr_srv = NULL;
     ID3D11UnorderedAccessView *scr_uav = NULL;
+#endif
     ID3D11RasterizerState *rs = NULL;
     ID3D11BlendState *bs[16] = {};
     ID3D11DepthStencilState *ds[4][2] = {};
@@ -420,7 +476,23 @@ public:
                 (unsigned long long)n_nd_kind[3], (unsigned long long)n_nd_zdsv, (unsigned long long)n_z_in,
                 (unsigned long long)n_z_out, (unsigned long long)n_nb_skips, (unsigned long long)n_rt_alloc,
                 (unsigned long long)n_rt_pool_hits, (unsigned long long)n_crov_follow, (unsigned long long)n_crov_same, (unsigned long long)n_crov_cbsame, (unsigned long long)n_crov_merged, (unsigned long long)n_cplain, (unsigned long long)n_om_uav_switch);
+        if (n_direct)
+            fprintf(stderr, "native draws (d3d11) direct pipeline: %llu immediate draws (second draws: alpha-fail / As > 0x80 %llu, drawn twice for factor Ad %llu)\n",
+                    (unsigned long long)n_direct, (unsigned long long)n_direct_pass2, (unsigned long long)n_direct_twice);
+        if (n_z_twin) fprintf(stderr, "native draws (d3d11): depth clones / restores twin to twin %llu (RG_NR_ZCLONE)\n", (unsigned long long)n_z_twin);
+        if (n_z_wb) fprintf(stderr, "native draws (d3d11): depth write-backs read from the twin %llu (RG_NR_ZWB)\n", (unsigned long long)n_z_wb);
+        if (z_out_site[0].line) {   /* (lane vkdirect, measurement) */
+            fprintf(stderr, "native draws (d3d11): twin -> R32 copies by caller (nr_d3d11.cpp line: count):");
+            for (auto &q : z_out_site) if (q.line) fprintf(stderr, " %d: %llu", q.line, (unsigned long long)q.n);
+            fprintf(stderr, "\n");
+        }
+#if NR_IMG
         if (n_reint_cs) fprintf(stderr, "native device: reinterpretation phases by compute %llu\n", (unsigned long long)n_reint_cs);
+#endif
+        if (n_share[0] || n_share[1] || n_tex_mipgen)   /* (gfxquick) */
+            fprintf(stderr, "native draws (d3d11 present): shared frames copied %llu, drawn in place %llu (RG_PRESENT_NOCOPY); "
+                    "decoded-texture mip chains generated %llu (RG_NR_TEXMIPS)\n",
+                    (unsigned long long)n_share[0], (unsigned long long)n_share[1], (unsigned long long)n_tex_mipgen);
         if (n_nd_clip) fprintf(stderr, "native draws (d3d11): meshes through the VU clipper (GS_nr) %llu\n", (unsigned long long)n_nd_clip);
     }
     struct LagSlot { ID3D11Texture2D *st = NULL; int w = 0, h = 0; bool pending = false; } lagq[2];
@@ -438,17 +510,30 @@ public:
     bool destroying = false;
     ~D3D11Backend() override
     {
+        ovd_finish();   /* (lane ovd) */
+        if (tr_prof_on)
+            fprintf(stderr, "gsm prof: d3d11 store puts %llu descriptors, %llu bytes, upload ring %u bytes, %llu ring starts (DISCARD)\n",
+                    (unsigned long long)n_st_put, (unsigned long long)n_st_put_bytes, st_up_cap, (unsigned long long)n_st_put_disc);
         destroying = true;
         for (size_t i = 0; i < targets.size(); i++) rt_destroy((int)i);
         rt_pool_free();
-        REL(vs_main); REL(vs_quad); REL(ps_main); REL(ps_rov); REL(ps_main_f); REL(ps_rov_f); REL(ps_main_z); REL(ps_rov_z); REL(ps_main_fz); REL(ps_rov_fz); REL(ps_load_depth_rt); for (int i = 0; i < 4; i++) REL(ps_xn[i >> 1][i & 1]); REL(ps_load_color); REL(ps_load_depth); REL(cs_load_phase);
-        REL(ps_copy_depth); REL(ps_display); REL(cs_wb_color); REL(cs_wb_depth); REL(cs_merge); REL(merge_srv); REL(merge_buf);
-        REL(cs_clut); REL(clut_uav); REL(clut_stage); REL(cs_l2l_read); REL(cs_l2l_write); REL(l2l_uav); REL(l2l_buf); REL(cs_xfer); REL(xdesc_srv); REL(xdesc_buf);
-        REL(cs_decode); REL(cb_dec);
+        REL(vs_main); REL(vs_quad); REL(ps_rov); REL(ps_main_f); REL(ps_rov_f); REL(ps_main_z); REL(ps_rov_z); REL(ps_main_fz); REL(ps_rov_fz); REL(ps_load_depth_rt); for (int i = 0; i < 4; i++) REL(ps_xn[i >> 1][i & 1]);
+        REL(ps_copy_depth); REL(clut_uav); REL(clut_stage); REL(cb_dec);
+#if NR_IMG
+        REL(ps_main); REL(ps_load_color); REL(ps_load_depth); REL(cs_load_phase);
+        REL(ps_display); REL(cs_wb_color); REL(cs_wb_depth); REL(cs_merge); REL(merge_srv); REL(merge_buf);
+        REL(cs_clut); REL(cs_l2l_read); REL(cs_l2l_write); REL(l2l_uav); REL(l2l_buf); REL(cs_xfer); REL(xdesc_srv); REL(xdesc_buf);
+        REL(cs_decode);
+        REL(mem_srv); REL(mem_uav); REL(mem); REL(mem_staging); REL(scr_srv); REL(scr_uav); REL(scr);
+#endif
+        REL(st_srv); REL(st_uav); REL(st_buf); REL(st_up); REL(st_out_uav); REL(st_out); REL(st_out_stage);   /* (gsm stage B) */
+        REL(st_up_srv); REL(st_desc_srv); REL(st_desc); REL(cs_st_scatter);
+        REL(ps_st_load_color); REL(ps_st_load_depth); REL(ps_st_load_depth_rt); REL(ps_st_display); REL(cs_st_decode); REL(cs_st_pal);
+        REL(cs_st_wb_color); REL(cs_st_wb_depth); REL(cs_st_copy); REL(cs_st_compose); REL(cs_st_read);
         for (DecTex &e : dec) { REL(e.srv); REL(e.uav); REL(e.tex); }
         REL(layout); REL(vb); REL(cb_draw); REL(clut_srv); REL(cb_clut); REL(cb_util);
         REL(tri_srv); REL(tri_buf);
-        REL(mem_srv); REL(mem_uav); REL(mem); REL(mem_staging); REL(rs); REL(scr_srv); REL(scr_uav); REL(scr);
+        REL(rs);
         for (int k = 0; k < SNAP_SLOTS; k++) REL(snap[k]);
         for (int i = 0; i < 16; i++) REL(bs[i]);
         for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) REL(ds[i][j]);
@@ -474,6 +559,7 @@ public:
     bool exact() const override { return exact_ok; }
     bool rov() const override { return rov_ok; }
     bool zrov() const override { return zrov_ok; }
+    bool nr_direct_ok() const override { return zdsv_on && ps_nr_d && ps_nr_dzd; }
 
     bool init(const gpu_config *cfg, int s, char *err, size_t cap)
     {
@@ -572,14 +658,15 @@ public:
             D3D11_FEATURE_DATA_D3D11_OPTIONS2 o2 = {};
             rov_ok = !cfg->no_rov && SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &o2, sizeof o2)) &&
                      o2.ROVsSupported;
-            zrov_ok = rov_ok && !cfg->no_zrov &&
-                      SUCCEEDED(dev->CreatePixelShader(g_PS_load_depth_rt, sizeof g_PS_load_depth_rt, NULL, &ps_load_depth_rt));
+            zrov_ok = rov_ok && !cfg->no_zrov;   /* (gsm stage B: its depth load is PS_store_load_depth_rt) */
         }
 #endif
+#if NR_IMG
         CHK(dev->CreatePixelShader(g_PS_load_color, sizeof g_PS_load_color, NULL, &ps_load_color), "PS_load_color");
         CHK(dev->CreatePixelShader(g_PS_load_depth, sizeof g_PS_load_depth, NULL, &ps_load_depth), "PS_load_depth");
-        CHK(dev->CreatePixelShader(g_PS_copy_depth, sizeof g_PS_copy_depth, NULL, &ps_copy_depth), "PS_copy_depth");
         CHK(dev->CreatePixelShader(g_PS_display, sizeof g_PS_display, NULL, &ps_display), "PS_display");
+#endif
+        CHK(dev->CreatePixelShader(g_PS_copy_depth, sizeof g_PS_copy_depth, NULL, &ps_copy_depth), "PS_copy_depth");
         CHK(dev->CreatePixelShader(g_PS_resample, sizeof g_PS_resample, NULL, &ps_resample), "PS_resample");
         CHK(dev->CreatePixelShader(g_PS_fxaa, sizeof g_PS_fxaa, NULL, &ps_fxaa), "PS_fxaa");
         CHK(dev->CreatePixelShader(g_PS_sharpen, sizeof g_PS_sharpen, NULL, &ps_sharpen), "PS_sharpen");
@@ -591,6 +678,7 @@ public:
             sm.MaxLOD = D3D11_FLOAT32_MAX;
             CHK(dev->CreateSamplerState(&sm, &smp_lin), "sampler");
         }
+#if NR_IMG
         CHK(dev->CreateComputeShader(g_CS_wb_color, sizeof g_CS_wb_color, NULL, &cs_wb_color), "CS_wb_color");
         CHK(dev->CreateComputeShader(g_CS_load_phase, sizeof g_CS_load_phase, NULL, &cs_load_phase), "CS_load_phase");
         CHK(dev->CreateComputeShader(g_CS_wb_depth, sizeof g_CS_wb_depth, NULL, &cs_wb_depth), "CS_wb_depth");
@@ -600,6 +688,20 @@ public:
         CHK(dev->CreateComputeShader(g_CS_l2l_read, sizeof g_CS_l2l_read, NULL, &cs_l2l_read), "CS_l2l_read");
         CHK(dev->CreateComputeShader(g_CS_l2l_write, sizeof g_CS_l2l_write, NULL, &cs_l2l_write), "CS_l2l_write");
         CHK(dev->CreateComputeShader(g_CS_xfer, sizeof g_CS_xfer, NULL, &cs_xfer), "CS_xfer");
+#endif
+        /* (gsm stage B) the store's shaders */
+        CHK(dev->CreatePixelShader(g_PS_store_load_color, sizeof g_PS_store_load_color, NULL, &ps_st_load_color), "PS_store_load_color");
+        CHK(dev->CreatePixelShader(g_PS_store_load_depth, sizeof g_PS_store_load_depth, NULL, &ps_st_load_depth), "PS_store_load_depth");
+        CHK(dev->CreatePixelShader(g_PS_store_load_depth_rt, sizeof g_PS_store_load_depth_rt, NULL, &ps_st_load_depth_rt), "PS_store_load_depth_rt");
+        CHK(dev->CreatePixelShader(g_PS_store_display, sizeof g_PS_store_display, NULL, &ps_st_display), "PS_store_display");
+        CHK(dev->CreateComputeShader(g_CS_store_decode, sizeof g_CS_store_decode, NULL, &cs_st_decode), "CS_store_decode");
+        CHK(dev->CreateComputeShader(g_CS_store_pal, sizeof g_CS_store_pal, NULL, &cs_st_pal), "CS_store_pal");
+        CHK(dev->CreateComputeShader(g_CS_store_wb_color, sizeof g_CS_store_wb_color, NULL, &cs_st_wb_color), "CS_store_wb_color");
+        CHK(dev->CreateComputeShader(g_CS_store_wb_depth, sizeof g_CS_store_wb_depth, NULL, &cs_st_wb_depth), "CS_store_wb_depth");
+        CHK(dev->CreateComputeShader(g_CS_store_copy, sizeof g_CS_store_copy, NULL, &cs_st_copy), "CS_store_copy");
+        CHK(dev->CreateComputeShader(g_CS_store_compose, sizeof g_CS_store_compose, NULL, &cs_st_compose), "CS_store_compose");
+        CHK(dev->CreateComputeShader(g_CS_store_read, sizeof g_CS_store_read, NULL, &cs_st_read), "CS_store_read");
+        CHK(dev->CreateComputeShader(g_CS_store_scatter, sizeof g_CS_store_scatter, NULL, &cs_st_scatter), "CS_store_scatter");
         D3D11_INPUT_ELEMENT_DESC ie[] = {
             { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
             { "ZF", 0, DXGI_FORMAT_R32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 },
@@ -674,6 +776,7 @@ public:
         bd.ByteWidth = 6 * 16;
         CHK(dev->CreateBuffer(&bd, NULL, &cb_post), "cb post");
 
+#if NR_IMG
         /* the local-memory mirror: raw buffer, SRV for shaders, UAV for write-back */
         bd = {};
         bd.ByteWidth = GS_VRAM_BYTES;
@@ -706,6 +809,7 @@ public:
         CHK(dev->CreateBuffer(&bd, NULL, &merge_buf), "merge buffer");
         sd.BufferEx.NumElements = GS_VRAM_BYTES / 2;
         CHK(dev->CreateShaderResourceView(merge_buf, &sd, &merge_srv), "merge srv");
+#endif
 
         D3D11_RASTERIZER_DESC rd = {};
         rd.FillMode = D3D11_FILL_SOLID;
@@ -750,14 +854,27 @@ public:
     }
 
     /* ---------------------------------------------------------- mirror */
+#if NR_IMG
     void mirror_upload(uint32_t off, uint32_t len, const uint8_t *src) override
     {
         D3D11_BOX b = { off, 0, 0, off + len, 1, 1 };
         ctx->UpdateSubresource(mem, 0, &b, src, len, len);
     }
+#endif
 
+#if NR_IMG
     void mirror_download(const uint32_t *runs, int nruns, uint8_t *vram) override
     {
+        if ((store_rd & SR_HOST) && st_uav) {   /* (gsm stage B) through the store */
+            std::vector<uint32_t> w;
+            for (int i = 0; i < nruns; i++) {
+                const uint32_t a = runs[2 * i] & ~3u, e = (runs[2 * i] + runs[2 * i + 1] + 3u) & ~3u;
+                w.resize((e - a) / 4u);
+                if (!store_read(a / 4u, (e - a) / 4u, w.data())) return;
+                memcpy(vram + runs[2 * i], (const uint8_t *)w.data() + (runs[2 * i] - a), runs[2 * i + 1]);
+            }
+            return;
+        }
         for (int i = 0; i < nruns; i++) {
             D3D11_BOX b = { runs[2 * i], 0, 0, runs[2 * i] + runs[2 * i + 1], 1, 1 };
             ctx->CopySubresourceRegion(mem_staging, 0, runs[2 * i], 0, 0, mem, 0, &b);
@@ -768,8 +885,12 @@ public:
             memcpy(vram + runs[2 * i], (const uint8_t *)m.pData + runs[2 * i], runs[2 * i + 1]);
         ctx->Unmap(mem_staging, 0);
     }
+#endif
 
+#if NR_IMG
     bool can_merge() const override { return cs_merge != NULL; }
+#endif
+#if NR_IMG
     void mirror_merge(uint32_t w0, uint32_t n, const uint32_t *dm) override
     {
         if (!n) return;
@@ -786,6 +907,266 @@ public:
         ctx->Dispatch((n + 63) / 64, 1, 1);
         unbind_all();
         ctx->CSSetShader(NULL, NULL, 0);
+    }
+#endif
+
+    /* ---------------------------------------------- (gsm stage B) the store */
+    bool st_rawbuf(uint32_t bytes, bool uav, bool srv, ID3D11Buffer **b, ID3D11ShaderResourceView **s, ID3D11UnorderedAccessView **u,
+                   bool dyn = false)
+    {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = bytes;
+        bd.Usage = dyn ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+        bd.CPUAccessFlags = dyn ? D3D11_CPU_ACCESS_WRITE : 0;
+        bd.BindFlags = (srv ? D3D11_BIND_SHADER_RESOURCE : 0) | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
+        bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        if (FAILED(dev->CreateBuffer(&bd, NULL, b))) return false;
+        if (srv) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = DXGI_FORMAT_R32_TYPELESS;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+            sd.BufferEx.NumElements = bytes / 4;
+            sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+            if (FAILED(dev->CreateShaderResourceView(*b, &sd, s))) return false;
+        }
+        if (uav) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+            ud.Format = DXGI_FORMAT_R32_TYPELESS;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            ud.Buffer.NumElements = bytes / 4;
+            ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+            if (FAILED(dev->CreateUnorderedAccessView(*b, &ud, u))) return false;
+        }
+        return true;
+    }
+    bool store_grow(uint32_t cap) override
+    {
+        ID3D11Buffer *b = NULL;
+        ID3D11ShaderResourceView *s = NULL;
+        ID3D11UnorderedAccessView *u = NULL;
+        if (!st_rawbuf(cap, true, true, &b, &s, &u)) { REL(s); REL(u); REL(b); return false; }
+        if (st_buf) {
+            unbind_all();
+            D3D11_BOX bx = { 0, 0, 0, st_cap, 1, 1 };
+            ctx->CopySubresourceRegion(b, 0, 0, 0, 0, st_buf, 0, &bx);
+        }
+        REL(st_srv); REL(st_uav); REL(st_buf);
+        st_buf = b; st_srv = s; st_uav = u; st_cap = cap;
+        if (getenv("RG_GSM_STORE_LOG")) fprintf(stderr, "gsm store: buffer %u bytes\n", cap);
+        return true;
+    }
+    void store_put(const uint32_t *runs, uint32_t nruns, const uint8_t *blob, uint32_t nblob) override
+    {
+        if (!st_buf || !nruns) return;
+        uint64_t q = tr_prof_on ? tr_prof_now() : 0;
+        /* the ranges (word-aligned) as one CS_store_scatter dispatch: descriptors (dst, len, src, first word),
+         * neighbours in both the store and the blob merged */
+        st_dv.clear();
+        uint32_t words = 0;
+        for (uint32_t i = 0; i < nruns; i++) {
+            const uint32_t dst = runs[3 * i], len = (runs[3 * i + 1] + 3u) & ~3u, src = runs[3 * i + 2];
+            const size_t n = st_dv.size();
+            if (n && st_dv[n - 4] + st_dv[n - 3] == dst && st_dv[n - 2] + st_dv[n - 3] == src) st_dv[n - 3] += len;
+            else { st_dv.push_back(dst); st_dv.push_back(len); st_dv.push_back(src); st_dv.push_back(words); }
+            words += len / 4u;
+        }
+        const uint32_t nd = (uint32_t)(st_dv.size() / 4u);
+        const uint32_t nb = (nblob + 15u) & ~15u, ndb = nd * 16u;
+        auto grow = [&](ID3D11Buffer **b, ID3D11ShaderResourceView **v, uint32_t &cap, uint32_t need) -> bool {
+            if (need <= cap) return true;
+            REL(*v); REL(*b);
+            uint32_t c = cap ? cap : 98304u;   /* (3 x 2^k: never the 4 MB size of the old image) */
+            while (c < need) c *= 2;
+            ID3D11UnorderedAccessView *nu = NULL;
+            if (!st_rawbuf(c, false, true, b, v, &nu, true)) { cap = 0; return false; }   /* (stage B2: dynamic, mapped) */
+            cap = c;
+            return true;
+        };
+        /* (perf lane) the blob and its descriptors appended to ONE upload ring (the descriptors after the blob):
+         * Map(WRITE_NO_OVERWRITE) while it fits, Map(WRITE_DISCARD) and from offset 0 when it does not.  Two
+         * DISCARD maps per put (stage B2) renamed the buffers on every put; with a put before every textured draw
+         * the put's Map waited in the driver (town: 301 ms of map + copy for 65 MB, 31 ms before).  The scatter
+         * reads its descriptors at U[0].z and its source at U[0].w + offset (gs_util.hlsl; Vulkan passes 0, 0).
+         * Without D3D11.1's NO_OVERWRITE on shader-resource buffers (st_ring_ok): DISCARD every put, as before. */
+        const uint32_t need = nb + ndb;
+        if (need > st_up_cap) st_up_head = 0;
+        if (!grow(&st_up, &st_up_srv, st_up_cap, need < (3u << 21) ? (3u << 21) : need)) return;   /* (6 MB: 3 x 2^21) */
+        if (tr_prof_on) { tr_prof_add(TRP_PUT_DESC, q, nd); q = tr_prof_now(); }
+        if (st_ring_ok < 0) {
+            D3D11_FEATURE_DATA_D3D11_OPTIONS o1 = {};
+            st_ring_ok = SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o1, sizeof o1)) && o1.MapNoOverwriteOnDynamicBufferSRV;
+        }
+        D3D11_MAP mm = D3D11_MAP_WRITE_NO_OVERWRITE;
+        if (!st_ring_ok || !st_up_head || st_up_head + need > st_up_cap) { mm = D3D11_MAP_WRITE_DISCARD; st_up_head = 0; }
+        const uint32_t at = st_up_head;
+        D3D11_MAPPED_SUBRESOURCE ms;
+        if (FAILED(ctx->Map(st_up, 0, mm, 0, &ms))) return;
+        memcpy((uint8_t *)ms.pData + at, blob, nblob);
+        memcpy((uint8_t *)ms.pData + at + nb, st_dv.data(), ndb);
+        ctx->Unmap(st_up, 0);
+        st_up_head = at + need;
+        n_st_put_disc += mm == D3D11_MAP_WRITE_DISCARD;
+        if (tr_prof_on) { tr_prof_add(TRP_PUT_COPY, q, nblob); q = tr_prof_now(); }
+        unbind_all();
+        uint32_t uu[8][4] = {};
+        uu[0][0] = nd; uu[0][1] = words; uu[0][2] = at + nb; uu[0][3] = at;
+        util_cb(uu);
+        ctx->CSSetConstantBuffers(0, 1, &cb_util);
+        ctx->CSSetUnorderedAccessViews(6, 1, &st_uav, NULL);
+        ID3D11ShaderResourceView *sv[2] = { st_up_srv, st_up_srv };
+        ctx->CSSetShaderResources(13, 2, sv);
+        ctx->CSSetShader(cs_st_scatter, NULL, 0);
+        const uint32_t g = (words + 63u) / 64u;
+        ctx->Dispatch(g < 16384u ? g : 16384u, (g + 16383u) / 16384u, 1);
+        ID3D11UnorderedAccessView *nu = NULL;
+        ctx->CSSetUnorderedAccessViews(6, 1, &nu, NULL);
+        ID3D11ShaderResourceView *ns[2] = {};
+        ctx->CSSetShaderResources(13, 2, ns);
+        ctx->CSSetShader(NULL, NULL, 0);
+        if (tr_prof_on) tr_prof_add(TRP_PUT_DISPATCH, q, words);
+        n_st_put += nd;
+        n_st_put_bytes += nblob;
+    }
+    bool store_wb(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r, uint32_t off, const uint32_t *prev) override
+    {
+        if (!st_uav || id < 0 || (size_t)id >= targets.size()) return false;
+        Target &t = targets[id];
+        unbind_all();
+        ID3D11ShaderResourceView *zsrc = NULL;   /* (as rt_writeback) */
+        if (zwb_env == -2) { const char *e = getenv("RG_NR_ZWB"); zwb_env = e ? (atoi(e) != 0) : -1; }
+        if (t.depth && t.zst == 2 && t.ztex && (zwb_env >= 0 ? zwb_env != 0 : direct_hint != 0)) {
+            if (!t.zsrv) {
+                D3D11_TEXTURE2D_DESC td;
+                t.ztex->GetDesc(&td);
+                if (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+                    sd.Format = DXGI_FORMAT_R32_FLOAT;
+                    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                    sd.Texture2D.MipLevels = 1;
+                    if (FAILED(dev->CreateShaderResourceView(t.ztex, &sd, &t.zsrv))) t.zsrv = NULL;
+                }
+            }
+            zsrc = t.zsrv;
+        }
+        if (!zsrc) zsync(t);
+        uint32_t u[8][4] = {};
+        u[0][0] = bp; u[0][1] = bw; u[0][2] = (uint32_t)psm; u[0][3] = (uint32_t)scale;
+        u[1][0] = (uint32_t)r.x0; u[1][1] = (uint32_t)r.y0;
+        u[1][2] = (uint32_t)(r.x1 - r.x0); u[1][3] = (uint32_t)(r.y1 - r.y0);
+        u[2][0] = off;
+        if (prev) { u[3][0] = prev[0]; u[3][1] = prev[1]; u[3][2] = prev[2]; u[3][3] = prev[3]; }   /* (perf lane) */
+        util_cb(u);
+        ctx->CSSetConstantBuffers(0, 1, &cb_util);
+        ctx->CSSetUnorderedAccessViews(6, 1, &st_uav, NULL);
+        if (t.depth) {
+            ctx->CSSetShaderResources(1, 1, zsrc ? &zsrc : &t.srv);
+            ctx->CSSetShader(cs_st_wb_depth, NULL, 0);
+        } else {
+            ctx->CSSetShaderResources(0, 1, &t.srv);
+            ctx->CSSetShader(cs_st_wb_color, NULL, 0);
+        }
+        ctx->Dispatch((UINT)(r.x1 - r.x0 + 7) / 8, (UINT)(r.y1 - r.y0 + 7) / 8, 1);
+        ID3D11UnorderedAccessView *nu = NULL;
+        ctx->CSSetUnorderedAccessViews(6, 1, &nu, NULL);
+        unbind_all();
+        ctx->CSSetShader(NULL, NULL, 0);
+        n_st_wb++;
+        return true;
+    }
+    bool store_copy(const uint32_t u[3][4], uint32_t off) override
+    {
+        if (!st_uav) return false;
+        unbind_all();
+        uint32_t uu[8][4] = {};
+        memcpy(uu, u, 3 * 16);
+        uu[3][0] = off;
+        util_cb(uu);
+        ctx->CSSetConstantBuffers(0, 1, &cb_util);
+        ctx->CSSetUnorderedAccessViews(6, 1, &st_uav, NULL);
+        ctx->CSSetShader(cs_st_copy, NULL, 0);
+        ctx->Dispatch((u[1][1] + 7) / 8, (u[1][2] + 7) / 8, 1);
+        ID3D11UnorderedAccessView *nu = NULL;
+        ctx->CSSetUnorderedAccessViews(6, 1, &nu, NULL);
+        ctx->CSSetShader(NULL, NULL, 0);
+        n_st_copy++;
+        return true;
+    }
+    void store_compose(uint32_t block, uint32_t off) override
+    {
+        if (!st_uav) return;
+        unbind_all();
+        uint32_t uu[8][4] = {};
+        uu[0][0] = block; uu[0][1] = off;
+        util_cb(uu);
+        ctx->CSSetConstantBuffers(0, 1, &cb_util);
+        ctx->CSSetUnorderedAccessViews(6, 1, &st_uav, NULL);
+        ctx->CSSetShader(cs_st_compose, NULL, 0);
+        ctx->Dispatch(1, 1, 1);
+        ID3D11UnorderedAccessView *nu = NULL;
+        ctx->CSSetUnorderedAccessViews(6, 1, &nu, NULL);
+        ctx->CSSetShader(NULL, NULL, 0);
+    }
+    /* words [w0, w0 + nw) of the store into st_out at byte at (nw <= ST_OUT / 4 - at / 4) */
+    bool st_read_gpu(uint32_t w0, uint32_t nw, uint32_t at)
+    {
+        if (!st_out) {
+            ID3D11ShaderResourceView *ns = NULL;
+            if (!st_rawbuf(ST_OUT, true, false, &st_out, &ns, &st_out_uav)) return false;
+            D3D11_BUFFER_DESC bd = {};
+            bd.ByteWidth = ST_OUT;
+            bd.Usage = D3D11_USAGE_STAGING;
+            bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateBuffer(&bd, NULL, &st_out_stage))) return false;
+        }
+        unbind_all();
+        uint32_t uu[8][4] = {};
+        uu[0][0] = w0; uu[0][1] = nw; uu[0][2] = at;
+        util_cb(uu);
+        ctx->CSSetConstantBuffers(0, 1, &cb_util);
+        ID3D11UnorderedAccessView *uv[2] = { st_uav, st_out_uav };
+        ctx->CSSetUnorderedAccessViews(6, 2, uv, NULL);
+        ctx->CSSetShader(cs_st_read, NULL, 0);
+        const uint32_t g = (nw + 63u) / 64u;
+        ctx->Dispatch(g < 16384u ? g : 16384u, (g + 16383u) / 16384u, 1);
+        ID3D11UnorderedAccessView *nu[2] = {};
+        ctx->CSSetUnorderedAccessViews(6, 2, nu, NULL);
+        ctx->CSSetShader(NULL, NULL, 0);
+        n_st_read++;
+        return true;
+    }
+    bool store_get(uint32_t off, uint32_t len, uint8_t *out) override
+    {
+        if (!st_buf || (uint64_t)off + len > st_cap) return false;
+        if (!st_out && !st_read_gpu(0, 0, 0)) return false;   /* (makes the staging buffer) */
+        unbind_all();
+        while (len) {
+            const uint32_t n = len < (uint32_t)ST_OUT ? len : (uint32_t)ST_OUT;
+            D3D11_BOX b = { off, 0, 0, off + n, 1, 1 };
+            ctx->CopySubresourceRegion(st_out_stage, 0, 0, 0, 0, st_buf, 0, &b);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (FAILED(ctx->Map(st_out_stage, 0, D3D11_MAP_READ, 0, &m))) return false;
+            memcpy(out, m.pData, n);
+            ctx->Unmap(st_out_stage, 0);
+            out += n; off += n; len -= n;
+        }
+        return true;
+    }
+    bool store_read(uint32_t w0, uint32_t nw, uint32_t *out) override
+    {
+        if (!st_uav) return false;
+        spre();
+        while (nw) {
+            const uint32_t n = nw < ST_OUT / 4u ? nw : ST_OUT / 4u;
+            if (!st_read_gpu(w0, n, 0)) return false;
+            D3D11_BOX b = { 0, 0, 0, n * 4u, 1, 1 };
+            ctx->CopySubresourceRegion(st_out_stage, 0, 0, 0, 0, st_out, 0, &b);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (FAILED(ctx->Map(st_out_stage, 0, D3D11_MAP_READ, 0, &m))) return false;
+            memcpy(out, m.pData, (size_t)n * 4u);
+            ctx->Unmap(st_out_stage, 0);
+            out += n; w0 += n; nw -= n;
+        }
+        return true;
     }
 
     /* --------------------------------------------------------- targets */
@@ -885,7 +1266,7 @@ public:
         REL(t.rtv); REL(t.dsv); REL(t.srv); REL(t.uav); REL(t.tex); REL(t.snap_srv); REL(t.snap);
 #endif
 #line 881
-        REL(t.zdsv); REL(t.ztex);
+        REL(t.zsrv); REL(t.zdsv); REL(t.ztex);
         t.zst = 0;
         t.used = 0;
     }
@@ -903,6 +1284,7 @@ public:
     void rt_clear(int id) override
     {
         if (id < 0 || (size_t)id >= targets.size() || !targets[id].used) return;
+        if (ovd_on > 0) ovd_flush(id, 0);   /* (lane ovd) */
         Target &t = targets[id];
         unbind_all();
         float z[4] = { 0, 0, 0, 0 };
@@ -933,6 +1315,7 @@ public:
     void rt_destroy(int id) override
     {
         if (id < 0 || (size_t)id >= targets.size() || !targets[id].used) return;
+        if (ovd_on > 0) ovd_flush(id, 3);   /* (lane ovd) */
         unbind_all();
         if (rt_pool_on < 0) { const char *e = getenv("RG_GPU_RT_POOL"); rt_pool_on = !(e && e[0] == '0'); }
 #if defined(_WIN64)
@@ -1021,6 +1404,7 @@ public:
         Target &o = targets[id];
         Target n;
         if (!make_target(n, o.depth, w, h)) { free_target(n); return; }
+        if (ovd_on > 0) ovd_flush(id, 3);   /* (lane ovd) */
         unbind_all();
         zsync(o);
         int cw = (o.w < w ? o.w : w) * scale, ch = (o.h < h ? o.h : h) * scale;
@@ -1048,6 +1432,7 @@ public:
 
     void rt_load(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) override
     {
+        if (store_rd & SR_LOAD) spre();
         Target &t = targets[id];
         unbind_all();
         zsync(t);
@@ -1062,33 +1447,84 @@ public:
         set_viewport(t.w * scale, t.h * scale);
         set_scissor(r);
         ctx->PSSetConstantBuffers(0, 1, &cb_util);
-        ctx->PSSetShaderResources(0, 1, &mem_srv);
+#if NR_IMG
+        const bool st = (store_rd & SR_LOAD) && st_srv;
+#else
+        const bool st = true;
+#endif   /* (gsm stage B) through the store */
+        if (st) ctx->PSSetShaderResources(12, 1, &st_srv);
+#if NR_IMG
+        else ctx->PSSetShaderResources(0, 1, &mem_srv);
+#endif
         if (t.depth && zrov_ok) {
             ctx->OMSetRenderTargets(1, &t.rtv, NULL);
             ctx->OMSetBlendState(bs[15], NULL, 0xFFFFFFFF);
             ctx->OMSetDepthStencilState(ds[GZ_OFF][0], 0);
-            ctx->PSSetShader(ps_load_depth_rt, NULL, 0);
+            ctx->PSSetShader(IMGSEL(st, ps_st_load_depth_rt, ps_load_depth_rt), NULL, 0);
         } else if (t.depth) {
             ctx->OMSetRenderTargets(0, NULL, t.dsv);
             ctx->OMSetDepthStencilState(ds_load, 0);
-            ctx->PSSetShader(ps_load_depth, NULL, 0);
+            ctx->PSSetShader(IMGSEL(st, ps_st_load_depth, ps_load_depth), NULL, 0);
         } else {
             ctx->OMSetRenderTargets(1, &t.rtv, NULL);
             ctx->OMSetBlendState(bs[15], NULL, 0xFFFFFFFF);
             ctx->OMSetDepthStencilState(ds[GZ_OFF][0], 0);
-            ctx->PSSetShader(ps_load_color, NULL, 0);
+            ctx->PSSetShader(IMGSEL(st, ps_st_load_color, ps_load_color), NULL, 0);
         }
         size_t q0 = prof ? pts() : 0;
         ctx->Draw(3, 0);
         if (prof) pev_add(PC_LOAD, q0, (double)(r.x1 - r.x0) * (r.y1 - r.y0));
         unbind_all();
+        if (st) { ID3D11ShaderResourceView *ns = NULL; ctx->PSSetShaderResources(12, 1, &ns); }
     }
 
+    /* (cut10) the colour target's bytes are RGBA8 (typeless or UNORM): PS_load_color's c / 255 is those bytes */
+    std::vector<uint32_t> px_tmp;
+    bool rt_load_px(int id, const GpuRect &r, const uint32_t *px) override
+    {
+        if (id < 0 || (size_t)id >= targets.size()) return false;
+        Target &t = targets[id];
+        if (!t.used || t.depth || !t.tex || r.x0 < 0 || r.y0 < 0 || r.x1 > t.w || r.y1 > t.h || r.x1 <= r.x0 || r.y1 <= r.y0) return false;
+        unbind_all();
+        const int w = r.x1 - r.x0, h = r.y1 - r.y0, s = scale;
+        const uint32_t *src = px;
+        if (s > 1) {
+            px_tmp.resize((size_t)w * s * (size_t)h * s);
+            for (int y = 0; y < h * s; y++)
+                for (int x = 0; x < w * s; x++) px_tmp[(size_t)y * (size_t)(w * s) + (size_t)x] = px[(size_t)(y / s) * (size_t)w + (size_t)(x / s)];
+            src = px_tmp.data();
+        }
+        D3D11_BOX b = { (UINT)(r.x0 * s), (UINT)(r.y0 * s), 0, (UINT)(r.x1 * s), (UINT)(r.y1 * s), 1 };
+        size_t q0 = prof ? pts() : 0;
+        ctx->UpdateSubresource(t.tex, 0, &b, src, (UINT)(w * s * 4), 0);
+        if (prof) pev_add(PC_LOAD, q0, (double)w * h);
+        return true;
+    }
+
+#if NR_IMG
     void rt_writeback(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) override
     {
         Target &t = targets[id];
         unbind_all();
-        zsync(t);
+        /* (lane vkdirect) the twin holds the newer depth and is shader-readable: read it, no copy */
+        ID3D11ShaderResourceView *zsrc = NULL;
+        if (zwb_env == -2) { const char *e = getenv("RG_NR_ZWB"); zwb_env = e ? (atoi(e) != 0) : -1; }
+        if (t.depth && t.zst == 2 && t.ztex && (zwb_env >= 0 ? zwb_env != 0 : direct_hint != 0)) {
+            if (!t.zsrv) {
+                D3D11_TEXTURE2D_DESC td;
+                t.ztex->GetDesc(&td);
+                if (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+                    sd.Format = DXGI_FORMAT_R32_FLOAT;
+                    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                    sd.Texture2D.MipLevels = 1;
+                    if (FAILED(dev->CreateShaderResourceView(t.ztex, &sd, &t.zsrv))) t.zsrv = NULL;
+                }
+            }
+            zsrc = t.zsrv;
+        }
+        if (zsrc) n_z_wb++;
+        else zsync(t);
         uint32_t u[8][4] = {};
         u[0][0] = bp; u[0][1] = bw; u[0][2] = (uint32_t)psm; u[0][3] = (uint32_t)scale;
         u[1][0] = (uint32_t)r.x0; u[1][1] = (uint32_t)r.y0;
@@ -1097,7 +1533,7 @@ public:
         ctx->CSSetConstantBuffers(0, 1, &cb_util);
         ctx->CSSetUnorderedAccessViews(0, 1, &mem_uav, NULL);
         if (t.depth) {
-            ctx->CSSetShaderResources(1, 1, &t.srv);
+            ctx->CSSetShaderResources(1, 1, zsrc ? &zsrc : &t.srv);
             ctx->CSSetShader(cs_wb_depth, NULL, 0);
         } else {
             ctx->CSSetShaderResources(0, 1, &t.srv);
@@ -1109,7 +1545,9 @@ public:
         unbind_all();
         ctx->CSSetShader(NULL, NULL, 0);
     }
+#endif
 
+#if NR_IMG
     int reint_cs = -1;
     uint64_t n_reint_cs = 0;
     bool rt_reinterpret(int dst, uint32_t dbp, uint32_t dbw, int dpsm, const GpuRect &dr, int src, uint32_t sbp, uint32_t sbw,
@@ -1201,6 +1639,7 @@ public:
             }
         return true;
     }
+#endif
 
     bool rt_copy(int dst, int dx, int dy, int src, const GpuRect &sr) override
     {
@@ -1273,24 +1712,37 @@ public:
     }
     bool clut_load_gpu(const uint32_t u[3][4]) override
     {
+#if NR_IMG
         if (!cs_clut || !clut_uav) return false;
+#else
+        if (!cs_st_pal || !clut_uav) return false;
+#endif
+#if NR_IMG
+        const bool st = (store_rd & SR_PAL) && st_uav;
+#else
+        const bool st = true;
+#endif   /* (gsm stage B) through the store */
+        if (st) spre();
         unbind_all();
         uint32_t uu[8][4] = {};
         memcpy(uu, u, 3 * 16);
         util_cb(uu);
         ctx->CSSetConstantBuffers(0, 1, &cb_util);
-        ID3D11UnorderedAccessView *uavs[2] = { mem_uav, clut_uav };
+        ID3D11UnorderedAccessView *uavs[2] = { IMGSEL(st, NULL, mem_uav), clut_uav };
         ctx->CSSetUnorderedAccessViews(0, 2, uavs, NULL);
-        ctx->CSSetShader(cs_clut, NULL, 0);
+        if (st) ctx->CSSetUnorderedAccessViews(6, 1, &st_uav, NULL);
+        ctx->CSSetShader(IMGSEL(st, cs_st_pal, cs_clut), NULL, 0);
         ctx->Dispatch(4, 1, 1);
         ID3D11UnorderedAccessView *nu[2] = {};
         ctx->CSSetUnorderedAccessViews(0, 2, nu, NULL);
+        if (st) ctx->CSSetUnorderedAccessViews(6, 1, nu, NULL);
         ctx->CSSetShader(NULL, NULL, 0);
         return true;
     }
     /* local->local copy (docs/NATIVE-RENDER.md "Checkpoint 10"): the source pixels into l2l_buf,
      * then written at the destination (both in the mirror: the copy reads the source as it was).
      * u: (sbp, sbw, spsm, sx) (sy, w, h, dbp) (dbw, dpsm, dx, dy) */
+#if NR_IMG
     bool mem_copy(const uint32_t u[3][4]) override
     {
         if (!cs_l2l_read || !cs_l2l_write) return false;
@@ -1324,7 +1776,9 @@ public:
         ctx->CSSetShader(NULL, NULL, 0);
         return true;
     }
+#endif
 
+#if NR_IMG
     bool mem_xfer_batch(const uint8_t *bytes, uint32_t nbytes, const uint32_t *desc, uint32_t ndesc, uint32_t npx) override
     {
         if (!cs_xfer || !merge_srv || !ndesc || !npx || nbytes > XFER_BYTES || ndesc > XFER_DESCS) return false;
@@ -1366,6 +1820,7 @@ public:
         ctx->CSSetShader(NULL, NULL, 0);
         return true;
     }
+#endif
 
     bool clut_read(GpuClutCB *out) override
     {
@@ -1401,6 +1856,7 @@ public:
         }
     }
 
+#if NR_IMG
     void draw(const GpuDraw &g) override
     {
 #if NR_EXACT
@@ -1568,6 +2024,7 @@ public:
         (void)g;   /* (native-only: no GS-exact draw path) */
 #endif
     }
+#endif
 
     /* ------------------------------------------------ native draws
      * docs/NATIVE-RENDER.md: model meshes with their own pipeline
@@ -1580,6 +2037,9 @@ public:
     /* colour-view draws whose primitives cover disjoint pixels: the same back end through plain
      * (unordered) views, no interlock ($RG_NR_CPLAIN, default 0 until gated) */
     ID3D11PixelShader *ps_nr_cu = NULL, *ps_nr_czu = NULL;
+    /* graphics.pipeline = direct (GpuNrDraw.direct): immediate draws, without / with the depth twin */
+    ID3D11PixelShader *ps_nr_d = NULL, *ps_nr_dzd = NULL;
+    uint64_t n_direct = 0, n_direct_pass2 = 0, n_direct_twice = 0;
     int cplain_on = -1;
     uint64_t n_cplain = 0, n_om_uav_switch = 0;
     ID3D11Texture2D *nb_last_rtv_tex = NULL, *nb_last_uav_tex = NULL;
@@ -1655,7 +2115,7 @@ public:
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
             td.Format = DXGI_FORMAT_R32_TYPELESS;
-            td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            td.BindFlags = twin_bind();   /* (lane vkdirect; was D3D11_BIND_DEPTH_STENCIL) */
             if (FAILED(dev->CreateTexture2D(&td, NULL, &t.ztex))) return NULL;
             D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
             dd.Format = DXGI_FORMAT_D32_FLOAT;
@@ -1671,12 +2131,56 @@ public:
         }
         return t.zdsv;
     }
+    /* (lane direct 2026-11-13) whole depth-target copies (rt_clone / rt_put: the interpolated passes'
+     * saved and restored depth) between the twins when the source's twin holds the newer depth: no
+     * twin -> R32 copy of the source before it, no R32 -> twin copy of the destination at its next
+     * draw (the destination's R32 copy is made when something reads it: zsync).  $RG_NR_ZCLONE=0/1;
+     * unset: on while immediate draws come in direct mode (graphics.pipeline) */
+    int zclone_env = -2, direct_hint = 0;
+    /* (lane vkdirect 2026-11-14) $RG_NR_ZWB=0/1 (unset: on while draws come in direct mode): a depth
+     * write-back (target -> local memory) reads the twin when it holds the newer depth, instead of
+     * copying twin -> R32 first (town: every twin -> R32 copy of a direct-mode run was this one).  The
+     * twin is shader-readable when it was created in direct mode (twin_bind) */
+    int zwb_env = -2;
+    uint64_t n_z_wb = 0;
+    UINT twin_bind() const { return D3D11_BIND_DEPTH_STENCIL | (direct_hint ? D3D11_BIND_SHADER_RESOURCE : 0u); }
+    uint64_t n_z_twin = 0;
+    bool ztwin_copy(Target &d, Target &s)
+    {
+        if (zclone_env == -2) { const char *e = getenv("RG_NR_ZCLONE"); zclone_env = e ? (atoi(e) != 0) : -1; }
+        if (!(zclone_env >= 0 ? zclone_env != 0 : direct_hint != 0)) return false;
+        if (!zdsv_on || !s.depth || !d.depth || s.zst != 2 || !s.ztex || s.w != d.w || s.h != d.h) return false;
+        if (!d.ztex) {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = (UINT)(d.w * scale);
+            td.Height = (UINT)(d.h * scale);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.Format = DXGI_FORMAT_R32_TYPELESS;
+            td.BindFlags = twin_bind();   /* (lane vkdirect; was D3D11_BIND_DEPTH_STENCIL) */
+            if (FAILED(dev->CreateTexture2D(&td, NULL, &d.ztex))) return false;
+            D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+            dd.Format = DXGI_FORMAT_D32_FLOAT;
+            dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+            if (FAILED(dev->CreateDepthStencilView(d.ztex, &dd, &d.zdsv))) { REL(d.ztex); return false; }
+        }
+        if (ovd_on > 0) ovd_flush((int)(&d - targets.data()), 5);   /* (lane ovd) */
+        ctx->CopyResource(d.ztex, s.ztex);
+        d.zst = 2;
+        n_z_twin++;
+        tag_bytes += 2.0 * (double)rt_bytes1(s);
+        return true;
+    }
     /* target t about to be read (or partly written) by anything but a twin draw */
-    void zsync(Target &t)
+    struct { int line; uint64_t n; } z_out_site[16] = {};   /* (lane vkdirect, measurement) twin -> R32 copies by caller line */
+    void zsync(Target &t, int site = __builtin_LINE())
     {
         if (t.zst == 2 && t.ztex) {
             ctx->CopyResource(t.tex, t.ztex);
             n_z_out++;
+            for (auto &q : z_out_site) if (q.line == site || !q.line) { q.line = site; q.n++; break; }
             tag_bytes += 2.0 * (double)rt_bytes1(t);
         }
         if (t.zst == 2) t.zst = 1;
@@ -1694,11 +2198,22 @@ public:
     ID3D11SamplerState *smp_nr[2][2][2] = {};
     /* graphics.anisotropic: [log2(degree) - 1][clamp u][clamp v] (GpuNrDraw.aniso 2..16) */
     ID3D11SamplerState *smp_nr_an[4][2][2] = {};
-    struct NrMeshBuf { ID3D11Buffer *vb = NULL, *ib = NULL; uint32_t nidx = 0; uint64_t used = 0; };
+    struct NrMeshBuf { ID3D11Buffer *vb = NULL, *ib = NULL; uint32_t nidx = 0; uint64_t used = 0; uint32_t bytes = 0; /* (cut3d4) vb + ib */ };
     std::unordered_map<uint32_t, NrMeshBuf> nr_mesh;
     uint64_t nr_clock = 0;
     struct NrTex { uint32_t key[8]; GpuRect rect; int valid; int tw, th; uint64_t used; uint64_t h;
-                   ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; ID3D11UnorderedAccessView *uav; };
+                   ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; ID3D11UnorderedAccessView *uav;
+                   int mips; /* (gfxquick) a full mip chain, regenerated after each decode */ };
+    /* (gfxquick) $RG_NR_TEXMIPS=1: decoded textures get a mip chain (GenerateMips after each decode)
+     * and the anisotropic samplers read it; default 0 = one level, as before
+     * (docs/NATIVE-RENDER.md "Quick wins (2026-11-13, gfxquick)") */
+    int tex_mips = -1;
+    uint64_t n_tex_mipgen = 0;
+    bool texmips_on()
+    {
+        if (tex_mips < 0) { const char *e = getenv("RG_NR_TEXMIPS"); tex_mips = e && e[0] == '1'; }
+        return tex_mips > 0;
+    }
     /* the native texture cache (docs/NATIVE-RENDER.md "Native texture cache"): up to
      * NR_TEX_MAX entries / nr_tex_budget bytes, found through nr_map (hash of key + rect),
      * least recently used evicted.  (Was a 512-entry list searched linearly: the battle's and
@@ -1854,6 +2369,8 @@ public:
         }
         if (rov_ok && FAILED(dev->CreatePixelShader(g_PS_nr_c, sizeof g_PS_nr_c, NULL, &ps_nr_c))) return false;
         if (rov_ok && zrov_ok && FAILED(dev->CreatePixelShader(g_PS_nr_cz, sizeof g_PS_nr_cz, NULL, &ps_nr_cz))) return false;
+        dev->CreatePixelShader(g_PS_nr_d, sizeof g_PS_nr_d, NULL, &ps_nr_d);
+        dev->CreatePixelShader(g_PS_nr_dzd, sizeof g_PS_nr_dzd, NULL, &ps_nr_dzd);
         if (rov_ok) {
             dev->CreatePixelShader(g_PS_nr_cu, sizeof g_PS_nr_cu, NULL, &ps_nr_cu);
             if (zrov_ok) dev->CreatePixelShader(g_PS_nr_czu, sizeof g_PS_nr_czu, NULL, &ps_nr_czu);
@@ -1893,7 +2410,7 @@ public:
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         bd.ByteWidth = 26 * 16;           /* NrCB: 26 rows */
         if (FAILED(dev->CreateBuffer(&bd, NULL, &cb_nr))) return false;
-        bd.ByteWidth = 256 * 16;          /* NrBones: the bone rows 768..1023 (skinned meshes) */
+        bd.ByteWidth = 256 * 16;          /* NrBones: the bone rows 688..943, NR_BONE_ROW0 (skinned meshes) */
         if (FAILED(dev->CreateBuffer(&bd, NULL, &cb_nr_bones))) return false;
         for (int c = 0; c < 3; c++) {
             D3D11_RASTERIZER_DESC rd = {};
@@ -1937,7 +2454,7 @@ public:
                     sm.AddressU = u ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
                     sm.AddressV = v ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
                     sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-                    sm.MaxLOD = 0.0f;
+                    sm.MaxLOD = texmips_on() ? D3D11_FLOAT32_MAX : 0.0f;   /* (gfxquick) RG_NR_TEXMIPS */
                     if (FAILED(dev->CreateSamplerState(&sm, &smp_nr_an[a][u][v]))) return false;
                 }
         return true;
@@ -1945,6 +2462,7 @@ public:
 
     void nr_release()
     {
+        REL(ps_nr_d); REL(ps_nr_dzd);
         REL(vs_nr); REL(gs_nr); REL(ps_nr); REL(ps_nr_z); REL(ps_nr_zd); REL(ps_nr_cu); REL(ps_nr_czu); REL(ps_nr_c); REL(ps_nr_cz); REL(layout_nr); REL(cb_nr); REL(cb_nr_bones);
         REL(vs_im); REL(layout_im); REL(im_vb); REL(rs_im);
         im_vb_bytes = im_vb_off = 0;
@@ -1986,6 +2504,7 @@ public:
         sd.pSysMem = m.idx;
         if (FAILED(dev->CreateBuffer(&bd, &sd, &b.ib))) { REL(b.vb); return; }
         b.nidx = m.nidx;
+        b.bytes = m.nvtx * 28 + m.nidx * 4;   /* (cut3d4) */
         std::lock_guard<std::mutex> lk(pre_mx);
         pre.push_back(std::make_pair(m.id, b));
         pre_n.store((int)pre.size());
@@ -2009,6 +2528,7 @@ public:
                 e.second.used = nr_clock;
                 NrMeshBuf &nb = (nr_mesh[e.first] = e.second);
                 n_nr_mesh_pre++;
+                n_nr_mesh_live++; n_nr_mesh_live_bytes += nb.bytes;   /* (cut3d4) */
                 if (e.first == m.id) hit = &nb;
             }
             if (hit) return hit;
@@ -2020,6 +2540,7 @@ public:
             std::sort(u.begin(), u.end());
             for (size_t i = 0; i < u.size() / 8; i++) {
                 NrMeshBuf &b = nr_mesh[u[i].second];
+                n_nr_mesh_live--; n_nr_mesh_live_bytes -= b.bytes;   /* (cut3d4) */
                 REL(b.vb); REL(b.ib);
                 nr_mesh.erase(u[i].second);
             }
@@ -2038,7 +2559,31 @@ public:
         b.nidx = m.nidx;
         b.used = nr_clock;
         n_nr_mesh++;
+        b.bytes = m.nvtx * 28 + m.nidx * 4; n_nr_mesh_live++; n_nr_mesh_live_bytes += b.bytes;   /* (cut3d4) */
         return &(nr_mesh[m.id] = b);
+    }
+    /* (cut3d4) the owner freed mesh id (nr_scene.c mesh GC, past every recorded frame that drew it):
+     * its buffers go now (a bound buffer stays alive in the context until unbound); a pre-warmed
+     * copy not taken yet goes too */
+    void nr_mesh_release(uint32_t id) override
+    {
+        if (pre_n.load()) {
+            std::lock_guard<std::mutex> lk(pre_mx);
+            for (size_t i = 0; i < pre.size();) {
+                if (pre[i].first != id) { i++; continue; }
+                REL(pre[i].second.vb); REL(pre[i].second.ib);
+                pre.erase(pre.begin() + i);
+                n_nr_mesh_rel++;
+            }
+            pre_n.store((int)pre.size());
+        }
+        if (ovd_on > 0) ovd_topo.erase(id);   /* (lane ovd) */
+        auto it = nr_mesh.find(id);
+        if (it == nr_mesh.end()) return;
+        n_nr_mesh_live--; n_nr_mesh_live_bytes -= it->second.bytes;
+        REL(it->second.vb); REL(it->second.ib);
+        nr_mesh.erase(it);
+        n_nr_mesh_rel++;
     }
 
     bool nr_tex_cached(const uint32_t *key, const GpuRect &rc) override
@@ -2056,6 +2601,7 @@ public:
         mk_noclear = false;
         if (id < 0) return -1;
         unbind_all();
+        if (ztwin_copy(targets[id], targets[src])) return id;
         zsync(targets[src]);
         ctx->CopyResource(targets[id].tex, targets[src].tex);
         tag_bytes += 2.0 * (double)rt_bytes1(targets[src]);
@@ -2082,6 +2628,7 @@ public:
         const Target &d = targets[dst], &s = targets[src];
         if (d.depth != s.depth || d.w != s.w || d.h != s.h) return false;
         unbind_all();
+        if (ztwin_copy(targets[dst], targets[src])) return true;
         zsync(targets[src]);
         zwrote(targets[dst]);
         ctx->CopyResource(d.tex, s.tex);
@@ -2097,6 +2644,7 @@ public:
         }
         const GpuRect &rc = g.dec_rect;
         nr_clock++;
+        n_nr_tex_look++;
         uint64_t hk = nr_hash(g.dec_key, rc);
         if (NrTex *f = nr_find(g.dec_key, rc, hk)) {
             f->used = nr_clock;
@@ -2169,9 +2717,26 @@ public:
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
             ud.Format = DXGI_FORMAT_R32_UINT;
             ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-            if (FAILED(dev->CreateTexture2D(&td, NULL, &e->tex)) ||
+            /* (gfxquick) RG_NR_TEXMIPS: all levels + GenerateMips (needs a render-target bind); one
+             * level again when the device refuses that for this texture */
+            e->mips = 0;
+            if (texmips_on() && (w > 1 || h > 1)) {
+                D3D11_TEXTURE2D_DESC tm = td;
+                D3D11_SHADER_RESOURCE_VIEW_DESC sv = srv_unorm;
+                tm.MipLevels = 0;
+                tm.BindFlags |= D3D11_BIND_RENDER_TARGET;
+                tm.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+                sv.Texture2D.MipLevels = (UINT)-1;
+                if (SUCCEEDED(dev->CreateTexture2D(&tm, NULL, &e->tex)) &&
+                    SUCCEEDED(dev->CreateShaderResourceView(e->tex, &sv, &e->srv)) &&
+                    SUCCEEDED(dev->CreateUnorderedAccessView(e->tex, &ud, &e->uav)))
+                    e->mips = 1;
+                else { REL(e->srv); REL(e->uav); REL(e->tex); }
+            }
+            if (!e->mips &&
+                (FAILED(dev->CreateTexture2D(&td, NULL, &e->tex)) ||
                 FAILED(dev->CreateShaderResourceView(e->tex, &srv_unorm, &e->srv)) ||
-                FAILED(dev->CreateUnorderedAccessView(e->tex, &ud, &e->uav))) {
+                FAILED(dev->CreateUnorderedAccessView(e->tex, &ud, &e->uav)))) {
                 REL(e->srv); REL(e->uav); REL(e->tex);
                 e->valid = 0;
                 return NULL;
@@ -2186,6 +2751,7 @@ public:
         if (g.dec_rgba) {
             /* decoded by the core (a pending transfer's data) */
             ctx->UpdateSubresource(e->tex, 0, NULL, g.dec_rgba, (UINT)w * 4u, 0);
+            if (e->mips) { ctx->GenerateMips(e->srv); n_tex_mipgen++; }   /* (gfxquick) */
             memcpy(e->key, g.dec_key, sizeof e->key);
             e->rect = rc;
             e->valid = 1;
@@ -2198,9 +2764,18 @@ public:
         c.d[10][2] = (uint32_t)rc.x0 | ((uint32_t)rc.y0 << 16);
         c.d[10][3] = (uint32_t)rc.x1 | ((uint32_t)rc.y1 << 16);
         ctx->UpdateSubresource(cb_dec, 0, NULL, &c, 0, 0);
-        ctx->CSSetShader(cs_decode, NULL, 0);
+#if NR_IMG
+        const bool st = (store_rd & SR_DECODE) && st_srv;
+#else
+        const bool st = true;
+#endif   /* (gsm stage B) through the store */
+        if (st) spre();
+        ctx->CSSetShader(IMGSEL(st, cs_st_decode, cs_decode), NULL, 0);
         ctx->CSSetConstantBuffers(0, 1, &cb_dec);
-        ctx->CSSetShaderResources(0, 1, &mem_srv);
+        if (st) ctx->CSSetShaderResources(12, 1, &st_srv);
+#if NR_IMG
+        else ctx->CSSetShaderResources(0, 1, &mem_srv);
+#endif
         ctx->CSSetShaderResources(5, 1, &clut_srv);
         ctx->CSSetUnorderedAccessViews(0, 1, &e->uav, NULL);
         ctx->Dispatch((UINT)(w + 7) / 8, (UINT)(h + 7) / 8, 1);
@@ -2209,7 +2784,9 @@ public:
         ctx->CSSetUnorderedAccessViews(0, 1, &nu, NULL);
         ctx->CSSetShaderResources(0, 1, &ns);
         ctx->CSSetShaderResources(5, 1, &ns);
+        ctx->CSSetShaderResources(12, 1, &ns);
         ctx->CSSetShader(NULL, NULL, 0);
+        if (e->mips) { ctx->GenerateMips(e->srv); n_tex_mipgen++; }   /* (gfxquick) */
         memcpy(e->key, g.dec_key, sizeof e->key);
         e->rect = rc;
         e->valid = 1;
@@ -2258,6 +2835,36 @@ public:
         return s;
     }
 
+    /* graphics.pipeline = direct (GpuNrDraw.direct, gpu_internal.h): the source term premultiplied by
+     * the shader, one fixed-function factor for the destination (F through SV_Target1, or the stored
+     * alpha); alpha written as the source's */
+    ID3D11BlendState *nr_blend_direct(int abe, int dst, int op, int src, uint32_t cmask)
+    {
+        uint32_t key = 0x80000000u | (abe ? 0x100u : 0u) | (abe ? (uint32_t)(dst | (op << 4) | (src << 6)) : 0u) | ((cmask & 15u) << 12);
+        auto it = nr_bs.find(key);
+        if (it != nr_bs.end()) return it->second;
+        D3D11_BLEND_DESC b = {};
+        D3D11_RENDER_TARGET_BLEND_DESC &t = b.RenderTarget[0];
+        t.RenderTargetWriteMask = (UINT8)(cmask & 15u);
+        if (abe) {
+            static const D3D11_BLEND df[6] = { D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_SRC1_ALPHA, D3D11_BLEND_INV_SRC1_ALPHA,
+                                               D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_INV_DEST_ALPHA };
+            static const D3D11_BLEND sf[4] = { D3D11_BLEND_ONE, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_DEST_COLOR };
+            t.BlendEnable = TRUE;
+            t.SrcBlend = sf[src >= 0 && src < 4 ? src : 0];
+            t.DestBlend = df[dst >= 0 && dst < 6 ? dst : 0];
+            /* (REV_SUBTRACT = destination term - source term, as nr_blend) */
+            t.BlendOp = op == 1 ? D3D11_BLEND_OP_REV_SUBTRACT : op == 2 ? D3D11_BLEND_OP_SUBTRACT : D3D11_BLEND_OP_ADD;
+            t.SrcBlendAlpha = D3D11_BLEND_ONE;
+            t.DestBlendAlpha = D3D11_BLEND_ZERO;
+            t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        }
+        ID3D11BlendState *s = NULL;
+        if (FAILED(dev->CreateBlendState(&b, &s))) return NULL;
+        nr_bs[key] = s;
+        return s;
+    }
+
     /* RG_NR_CPUTIME=1 (measurement): CPU time of nr_draw's phases, printed
      * every 4,000 native draws */
     int nrt_on = -1;
@@ -2294,6 +2901,12 @@ public:
         ID3D11BlendState *bs = NULL;
         ID3D11DepthStencilState *ds = NULL;
     } nb;
+    /* (cut3d2 prototype, RG_NR_GSLAZY=1, default 0) the VU clipper's geometry shader stays bound from one
+     * clipper mesh to the next; unbound before any other draw of nr_draw and by nb_forget (which every other
+     * user of the context calls first).  docs/NATIVE-RENDER.md "API cut 3D 2": the per-draw bind / unbind is
+     * where the worker waits on the driver. */
+    bool nb_gs = false;
+    int gs_lazy = -1;
     /* the constants last uploaded (a DISCARD map only when they change) */
     float nb_cb[26][4];
     bool nb_cb_ok = false;
@@ -2316,6 +2929,7 @@ public:
     }
     void nb_forget()
     {
+        if (nb_gs) { ctx->GSSetShader(NULL, NULL, 0); nb_gs = false; }   /* (cut3d2 prototype) */
         pend_flush();
         if (nrun_q0 != (size_t)-1) {
             pev_add(PC_NR, nrun_q0, (double)nrun_draws);
@@ -2331,9 +2945,20 @@ public:
         nb = NrBound();
     }
 
+#include "nr_ovd_d3d11.inc"   /* (lane ovd 2026-11-16) $RG_NR_OVD: culling / overdraw census, measurement only */
+
     bool nr_draw(const GpuNrDraw &g) override
     {
         if (!nr_ok) return false;
+        /* (gsm stage C) the store current before this draw binds or caches any state: a flush inside the texture decode
+         * below (nr_tex_get -> spre -> tr_flush -> store_put -> unbind_all -> nb_forget) undid what the draw had bound,
+         * with `force` already decided, so the draw went to no target: the save2 Load screen (f02100) came out a
+         * uniform grey whenever its background's texels were still pending at the decode (gsm stage B2 "FENCED BUG") */
+        /* (perf lane) only when the draw's texture is not decoded already, i.e. when the decode below will read the
+         * store: a flush before EVERY textured draw (the store_put Map + unbind_all + a full rebind per draw) cost
+         * town D3D11 ~10 % wall (out/emurt/lanes/perf/REPORT.md, source A).  A hit reads no store words, and its key
+         * (content keys, nr_texreg tr_key) changes with any pending write that would reach its texels */
+        if (g.tme && g.tex_rt < 0 && !nr_find(g.dec_key, g.dec_rect, nr_hash(g.dec_key, g.dec_rect))) spre();
         if (nrt_on < 0) { const char *e = getenv("RG_NR_CPUTIME"); nrt_on = e && atoi(e) != 0; }
         if (nb_on < 0) { const char *e = getenv("RG_NR_STATECACHE"); nb_on = !(e && e[0] == '0'); }
         double nt0 = nrt_on ? nrt_now() : 0, nt1 = 0, nt2 = 0, nt3 = 0;
@@ -2344,6 +2969,7 @@ public:
          * depth-stencil twin (RG_NR_ZDSV=0); else the twin's fixed-function test and write */
         const bool zr = zv && (g.crov || !zdsv_on);
         const bool zd = zv && !zr;
+        if (ovd_on && ovd_enabled()) ovd_draw_check(g, zd);   /* (lane ovd) */
         if (zr && (!ps_nr_z || !zt->uav)) return false;
         if (g.crov && (!g.im || !ct.uav || (zr ? !ps_nr_cz : (!ps_nr_c || zt)))) return false;
         const gpu_nr_draw *d = g.d;
@@ -2354,8 +2980,13 @@ public:
         } else if (!g.nim || !vs_im) {
             return false;
         }
-        ID3D11BlendState *bst = nr_blend(g.abe, g.alpha_abcd, g.cmask);
+        /* graphics.pipeline = direct: an immediate draw with the direct shaders (never with a depth
+         * ordered view: RG_NR_ZDSV=0 keeps the plain output-merger path) */
+        const bool dm = g.direct && g.im && !g.crov && !zr && (zd ? ps_nr_dzd : ps_nr_d);
+        ID3D11BlendState *bst = dm ? nr_blend_direct(g.abe, g.d_dst, g.d_op, g.d_src, g.cmask) : nr_blend(g.abe, g.alpha_abcd, g.cmask);
         if (!bst) return false;
+        if (dm) n_direct++;
+        direct_hint = g.direct_mode;   /* (lane vkdirect: every draw says it; was `if (g.im) direct_hint = g.direct`) */
         if (!nb_on) unbind_all();
         /* consecutive colour-ROV immediate draws with nothing changed between them share one
          * draw call (RG_NR_CROVMERGE): the barrier D3D11 puts between draws on a UAV goes, the
@@ -2502,7 +3133,7 @@ public:
                 nb.ncb = ncb;
             }
             ID3D11PixelShader *ps = g.crov ? (zr ? (cplain ? ps_nr_czu : ps_nr_cz) : (cplain ? ps_nr_cu : ps_nr_c))
-                                   : zr ? ps_nr_z : zd ? ps_nr_zd : ps_nr;
+                                   : dm ? (zd ? ps_nr_dzd : ps_nr_d) : zr ? ps_nr_z : zd ? ps_nr_zd : ps_nr;
             if (force || nb.ps != ps) { S(); ctx->PSSetShader(ps, NULL, 0); nb.ps = ps; }
             ID3D11RasterizerState *r = g.im ? rs_im : (zd ? rs_nrzd : rs_nr)[g.cull >= 0 && g.cull <= 2 ? g.cull : 0];
             if (force || nb.rs != r) { S(); ctx->RSSetState(r); nb.rs = r; }
@@ -2540,9 +3171,10 @@ public:
                 nb_srv_stale = false;
             }
             if (srv) {
-                ID3D11SamplerState *sm = tsrv ? smp_nr[g.lin ? 1 : 0][1][1]
+                /* ((tgt6) a mesh reading a work buffer's copy, RG_NR_TGT >= 4: its own wrap modes) */
+                ID3D11SamplerState *sm = tsrv && g.im ? smp_nr[g.lin ? 1 : 0][1][1]
                                               : smp_nr[g.lin ? 1 : 0][g.clamp_u ? 1 : 0][g.clamp_v ? 1 : 0];
-                if (!tsrv && g.aniso > 1) {
+                if ((!tsrv || !g.im) && g.aniso > 1) {   /* ((tgt7) a mesh's live work-buffer copy too) */
                     int a = g.aniso >= 16 ? 3 : g.aniso >= 8 ? 2 : g.aniso >= 4 ? 1 : 0;
                     sm = smp_nr_an[a][g.clamp_u ? 1 : 0][g.clamp_v ? 1 : 0];
                 }
@@ -2584,10 +3216,18 @@ public:
         if (dbg_stats < 0) { const char *e = getenv("RG_NR_STATS"); dbg_stats = e ? atoi(e) : 0; }
         static long dbg_skip = -1, dbg_seen;
         if (dbg_skip < 0) { const char *e = getenv("RG_NR_STATS_SKIP"); dbg_skip = e ? atol(e) : 0; }
+        if (gs_lazy < 0) { const char *e = getenv("RG_NR_GSLAZY"); gs_lazy = e && atoi(e) != 0; }   /* (cut3d2 prototype) */
+        if (nb_gs && !(gs_lazy && !g.im && !dbg_stats && g.cb[25][2] != 0.0f && gs_nr)) {
+            ctx->GSSetShader(NULL, NULL, 0);   /* (cut3d2 prototype) this draw runs without the clipper */
+            nb_gs = false;
+        }
+        OvdRec *ovr = ovd_on > 0 && !dbg_stats && !(g.im && mc) ? &ovd_tmp : NULL;   /* (lane ovd) */
+        if (ovr) { ovd_tmp = OvdRec(); ovd_pre(g, mb, zd, zr, !g.im && g.cb[25][2] != 0.0f && gs_nr, *ovr); }
         if (g.im && g.nruns > 0) {
             /* runs of alternating ALPHA (A, B swapped): one blend state each */
-            ID3D11BlendState *bsw = nr_blend(g.abe, (g.alpha_abcd & ~0xFu) | ((g.alpha_abcd & 3u) << 2) | ((g.alpha_abcd >> 2) & 3u),
-                                             g.cmask);
+            ID3D11BlendState *bsw = dm ? nr_blend_direct(g.abe, g.d_dst_sw, g.d_op_sw, g.d_src, g.cmask)
+                                       : nr_blend(g.abe, (g.alpha_abcd & ~0xFu) | ((g.alpha_abcd & 3u) << 2) | ((g.alpha_abcd >> 2) & 3u),
+                                                  g.cmask);
             uint32_t at = 0;
             int cur = 0;
             for (int i = 0; i < g.nruns; i++) {
@@ -2614,6 +3254,27 @@ public:
         } else if (g.im) {
             S();
             ctx->Draw(g.nim, vstart);
+            if (dm && g.d_twice) { ctx->Draw(g.nim, vstart); n_direct_twice++; }
+            if (dm && g.d_pass2) {
+                /* the second draw (AFAIL: the pixels failing the alpha test; F > 1: the pixels with
+                 * As > 0x80), with its own shader flags, blend, depth write and colour mask */
+                float all[26][4];
+                memcpy(all, nb_cb, sizeof all);
+                memcpy(&all[1][0], &g.d_fl2, 4);
+                D3D11_MAPPED_SUBRESOURCE ms;
+                if (SUCCEEDED(ctx->Map(cb_nr, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    memcpy(ms.pData, all, sizeof all);
+                    ctx->Unmap(cb_nr, 0);
+                    memcpy(nb_cb, all, sizeof all);
+                    ID3D11BlendState *b2 = nr_blend_direct(g.abe, g.d_dst2, g.d_op2, g.d_src, g.d_cmask2);
+                    const bool ff = zt && !zr;
+                    ID3D11DepthStencilState *ds2 = ds[ff ? g.zfunc : GZ_OFF][ff && g.d_zwrite2 ? 1 : 0];
+                    if (b2 && b2 != nb.bs) { ctx->OMSetBlendState(b2, bf, 0xFFFFFFFFu); nb.bs = b2; }
+                    if (ds2 != nb.ds) { ctx->OMSetDepthStencilState(ds2, 0); nb.ds = ds2; }
+                    ctx->Draw(g.nim, vstart);
+                    n_direct_pass2++;
+                }
+            }
         } else if (dbg_stats && dbg_seen++ >= dbg_skip && dbg_n < 4000) {
             /* debugging: pipeline statistics of each native draw (stalls) */
             D3D11_QUERY_DESC qd = { D3D11_QUERY_PIPELINE_STATISTICS, 0 };
@@ -2637,16 +3298,27 @@ public:
         } else if (g.cb[25][2] != 0.0f && gs_nr) {
             /* a mesh with the VU clipper: GS_nr cuts the triangles it would (unbound after:
              * every other draw of the context runs without a geometry shader) */
+            if (gs_lazy) {   /* (cut3d2 prototype) bound once per run of clipper meshes */
+                if (!nb_gs) {
+                    S();
+                    ctx->GSSetShader(gs_nr, NULL, 0);
+                    ctx->GSSetConstantBuffers(0, 1, &cb_nr);
+                    nb_gs = true;
+                }
+                ctx->DrawIndexed(mb->nidx, 0, 0);
+            } else {
             ctx->GSSetShader(gs_nr, NULL, 0);
             ctx->GSSetConstantBuffers(0, 1, &cb_nr);
             ctx->DrawIndexed(mb->nidx, 0, 0);
             ctx->GSSetShader(NULL, NULL, 0);
+            }
             n_nd_clip++;
         } else {
             ctx->DrawIndexed(mb->nidx, 0, 0);
         }
+        if (ovr) ovd_post(g, mb, *ovr);   /* (lane ovd) */
         /* depth written: the twin is newer (zd), or the ordered view (zr: the twin is stale) */
-        if (zt && g.zwrite && g.zfunc != GZ_OFF) {
+        if (zt && (g.zwrite || (dm && g.d_pass2 && g.d_zwrite2)) && g.zfunc != GZ_OFF) {
             if (zd) zt->zst = 2;
             else if (zr) zt->zst = 0;
         }
@@ -2682,12 +3354,34 @@ public:
             if (FAILED(dev->CreateBuffer(&bd, NULL, &snap[k]))) return -1;
         }
         uint32_t at = 0;
+#if NR_IMG
+        if ((store_rd & SR_HOST) && st_uav) {   /* (gsm stage B) the runs through the store, then copied */
+#else
+        if (st_uav) {   /* (gsm stage B) the runs through the store, then copied */
+#endif
+            /* (perf lane) the flush only when one of the runs' blocks has an unsent table entry (tr_runs_dirty) */
+            spre_runs(runs, nruns);
+            for (int i = 0; i < nruns; i++) {
+                if (at + runs[2 * i + 1] > SNAP_BYTES || ((runs[2 * i] | runs[2 * i + 1]) & 3u)) return -1;
+                if (!st_read_gpu(runs[2 * i] / 4u, runs[2 * i + 1] / 4u, at)) return -1;
+                at += runs[2 * i + 1];
+            }
+            if (at) {
+                D3D11_BOX b = { 0, 0, 0, at, 1, 1 };
+                ctx->CopySubresourceRegion(snap[k], 0, 0, 0, 0, st_out, 0, &b);
+            }
+        }
+#if NR_IMG
+        else
         for (int i = 0; i < nruns; i++) {
             if (at + runs[2 * i + 1] > SNAP_BYTES) return -1;
             D3D11_BOX b = { runs[2 * i], 0, 0, runs[2 * i] + runs[2 * i + 1], 1, 1 };
             ctx->CopySubresourceRegion(snap[k], 0, at, 0, 0, mem, 0, &b);
             at += runs[2 * i + 1];
         }
+#else
+        else return -1;
+#endif
         /* no Flush here: a frame takes many early copies (one after every batch
          * run that wrote the region), and each flush cost the GS worker driver
          * time; the copy goes with the next kick, snap_map submits it if not */
@@ -2703,6 +3397,7 @@ public:
     }
     void snap_unmap(int slot) override { if (slot >= 0 && snap[slot]) ctx->Unmap(snap[slot], 0); }
 
+#if NR_IMG
     /* The decoded copy of g's texture rect: cached under the same key and
      * rect, or decoded now (g.dec_new) into the least recently used slot.
      * NULL: sample the mirror. */
@@ -2761,9 +3456,18 @@ public:
         c.d[10][2] = (uint32_t)rc.x0 | ((uint32_t)rc.y0 << 16);
         c.d[10][3] = (uint32_t)rc.x1 | ((uint32_t)rc.y1 << 16);
         ctx->UpdateSubresource(cb_dec, 0, NULL, &c, 0, 0);
-        ctx->CSSetShader(cs_decode, NULL, 0);
+#if NR_IMG
+        const bool st = (store_rd & SR_DECODE) && st_srv;
+#else
+        const bool st = true;
+#endif   /* (gsm stage B) through the store */
+        if (st) spre();
+        ctx->CSSetShader(IMGSEL(st, cs_st_decode, cs_decode), NULL, 0);
         ctx->CSSetConstantBuffers(0, 1, &cb_dec);
-        ctx->CSSetShaderResources(0, 1, &mem_srv);
+        if (st) ctx->CSSetShaderResources(12, 1, &st_srv);
+#if NR_IMG
+        else ctx->CSSetShaderResources(0, 1, &mem_srv);
+#endif
         ctx->CSSetShaderResources(5, 1, &clut_srv);
         ctx->CSSetUnorderedAccessViews(0, 1, &e->uav, NULL);
         ctx->Dispatch((UINT)(w + 7) / 8, (UINT)(h + 7) / 8, 1);
@@ -2772,6 +3476,7 @@ public:
         ctx->CSSetUnorderedAccessViews(0, 1, &nu, NULL);
         ctx->CSSetShaderResources(0, 1, &ns);
         ctx->CSSetShaderResources(5, 1, &ns);
+        ctx->CSSetShaderResources(12, 1, &ns);
         ctx->CSSetShader(NULL, NULL, 0);
         memcpy(e->key, g.dec_key, sizeof e->key);
         e->rect = rc;
@@ -2780,6 +3485,7 @@ public:
         n_decodes++;
         return e;
     }
+#endif
 
     void put_cb(const GpuDrawCB &cb)
     {
@@ -2817,6 +3523,12 @@ public:
             if (FAILED(dev->CreateTexture2D(&td, NULL, &disp_staging))) return false;
             disp_w = W; disp_h = H;
         }
+#if NR_IMG
+        const bool st = (store_rd & SR_DISP) && st_srv && ((d.c[0].en && d.c[0].rt < 0) || (d.c[1].en && d.c[1].rt < 0));   /* (gsm stage B) */
+#else
+        const bool st = true;   /* (gsm stage B) circuits without a target read the store */
+#endif
+        if (st) spre();
         unbind_all();
         uint32_t u[8][4] = {};
         u[0][0] = (uint32_t)d.out_w; u[0][1] = (uint32_t)d.out_h; u[0][2] = (uint32_t)d.scale;
@@ -2824,7 +3536,7 @@ public:
         u[1][0] = (uint32_t)d.x0; u[1][1] = (uint32_t)d.y0;
         u[1][2] = (uint32_t)d.mmod | ((uint32_t)d.slbg << 1); u[1][3] = d.alp;
         u[2][0] = d.bg;
-        ID3D11ShaderResourceView *srv[3] = { mem_srv, NULL, NULL };
+        ID3D11ShaderResourceView *srv[3] = { IMGSEL(st, NULL, mem_srv), NULL, NULL };
         for (int i = 0; i < 2; i++) {
             const GpuCircuit &c = d.c[i];
             int mirror = c.rt < 0;
@@ -2842,18 +3554,20 @@ public:
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->IASetInputLayout(NULL);
         ctx->VSSetShader(vs_quad, NULL, 0);
-        ctx->PSSetShader(ps_display, NULL, 0);
+        ctx->PSSetShader(IMGSEL(st, ps_st_display, ps_display), NULL, 0);
         ctx->PSSetConstantBuffers(0, 1, &cb_util);
         ctx->PSSetShaderResources(0, 3, srv);
+        if (st) ctx->PSSetShaderResources(12, 1, &st_srv);
         ctx->RSSetState(rs);
         set_viewport(W, H);
         D3D11_RECT rc = { 0, 0, W, H };
         ctx->RSSetScissorRects(1, &rc);
-        ctx->OMSetRenderTargets(1, &disp_rtv, NULL);
+        ctx->OMSetRenderTargets(1, disp_out ? &disp_out : &disp_rtv, NULL);   /* (gfxquick) RG_PRESENT_NOCOPY */
         ctx->OMSetBlendState(bs[15], NULL, 0xFFFFFFFF);
         ctx->OMSetDepthStencilState(ds[GZ_OFF][0], 0);
         ctx->Draw(3, 0);
         unbind_all();
+        if (st) { ID3D11ShaderResourceView *ns = NULL; ctx->PSSetShaderResources(12, 1, &ns); }
         return true;
     }
 
@@ -2905,14 +3619,46 @@ public:
         IDXGIKeyedMutex *km = NULL;
         HANDLE h = NULL;
         int w = 0, ht = 0;
+        ID3D11RenderTargetView *rtv = NULL;   /* (gfxquick) RG_PRESENT_NOCOPY */
     } shs[2];
     int sh_cur = 0;
     void *sh_last = NULL;
-    void free_share(ShareSlot &s) { REL(s.km); REL(s.tex); s.h = NULL; s.w = s.ht = 0; }
-    int share_out(ID3D11Texture2D *src, int W, int H)
+    void free_share(ShareSlot &s) { REL(s.rtv); REL(s.km); REL(s.tex); s.h = NULL; s.w = s.ht = 0; }
+    /* (gfxquick) $RG_PRESENT_NOCOPY=1: display_post draws its last pass into the shared texture
+     * (the same pixels; no CopyResource of the window-sized frame).  0 (default) = the copy.
+     * n_share[0] frames copied, [1] drawn in place */
+    int share_nocopy = -1;
+    uint64_t n_share[2] = {};
+    ID3D11RenderTargetView *disp_out = NULL;   /* compose()'s target instead of disp_rtv (not owned) */
+    ShareSlot *share_acquire(int W, int H, bool want_rtv)
     {
         sh_last = NULL;
         ShareSlot &s = shs[sh_cur];
+        if (share_slot(s, W, H) != 0) return NULL;
+        if (want_rtv && !s.rtv && FAILED(dev->CreateRenderTargetView(s.tex, NULL, &s.rtv))) { s.rtv = NULL; return NULL; }
+        /* the presenter released it (key 0) after drawing it, at most two frames ago */
+        if (s.km->AcquireSync(0, 500) != S_OK) return NULL;
+        return &s;
+    }
+    int share_done(ShareSlot &s, int W, int H)
+    {
+        if (prof) disp_end((double)W * H);
+        s.km->ReleaseSync(1);
+        ctx->Flush();
+        sh_last = (void *)s.h;
+        sh_cur ^= 1;
+        return 0;
+    }
+    int share_out(ID3D11Texture2D *src, int W, int H)
+    {
+        ShareSlot *sp = share_acquire(W, H, false);
+        if (!sp) return -1;
+        ctx->CopyResource(sp->tex, src);
+        n_share[0]++;
+        return share_done(*sp, W, H);
+    }
+    int share_slot(ShareSlot &s, int W, int H)
+    {
         if (!s.tex || s.w != W || s.ht != H) {
             free_share(s);
             D3D11_TEXTURE2D_DESC td = {};
@@ -2934,16 +3680,6 @@ public:
             res->Release();
             s.w = W; s.ht = H;
         }
-        /* the presenter released it (key 0) after drawing it, at most two
-         * frames ago */
-        HRESULT hr = s.km->AcquireSync(0, 500);
-        if (hr != S_OK) return -1;
-        ctx->CopyResource(s.tex, src);
-        if (prof) disp_end((double)W * H);
-        s.km->ReleaseSync(1);
-        ctx->Flush();
-        sh_last = (void *)s.h;
-        sh_cur ^= 1;
         return 0;
     }
     void *shared_out() override { return sh_last; }
@@ -2964,10 +3700,27 @@ public:
 
     int display(const GpuDisplay &d, uint32_t *out) override
     {
+        if (ovd_on > 0) ovd_display();   /* (lane ovd) */
         if (prof_mode == 2) fr_mark();
         disp_q0 = prof_mode == 1 ? pts() : (size_t)-1;
-        if (!compose(d)) return -1;
-        int rc = readback(disp_staging, disp_tex, disp_w, disp_h, out);
+        int rc = -2;
+        /* (gfxquick) RG_PRESENT_NOCOPY: the window's frame (out == NULL) composed straight into the
+         * shared texture (the display size of the frame before; a size change composes again) */
+        if (share_nocopy < 0) { const char *e = getenv("RG_PRESENT_NOCOPY"); share_nocopy = e && e[0] == '1'; }
+        if (!out && share_nocopy > 0 && disp_tex) {
+            ShareSlot *shd = share_acquire(disp_w, disp_h, true);
+            if (shd) {
+                disp_out = shd->rtv;
+                const bool ok = compose(d);
+                disp_out = NULL;
+                if (ok && disp_w == shd->w && disp_h == shd->ht) { n_share[1]++; rc = share_done(*shd, disp_w, disp_h); }
+                else { shd->km->ReleaseSync(0); sh_last = NULL; if (!ok) return -1; }
+            }
+        }
+        if (rc == -2) {
+            if (!compose(d)) return -1;
+            rc = readback(disp_staging, disp_tex, disp_w, disp_h, out);
+        }
         if ((prof_mode == 1 || prof_mode == 3) && pq_next > 1024) prof_collect();
         return rc;
     }
@@ -3044,6 +3797,7 @@ public:
 
     int display_post(const GpuDisplay &d, const GpuPost &p, uint32_t *out) override
     {
+        if (ovd_on > 0) ovd_display();   /* (lane ovd) */
         if (!compose(d)) return -1;
         ID3D11ShaderResourceView *cur = disp_srv;
         int cw = disp_w, ch = disp_h, slot = 0;
@@ -3068,6 +3822,10 @@ public:
         /* 3. to the window rectangle */
         if (!resample(cur, cw, ch, slot, p.final_w, p.final_h, p.downsample, p.upscale)) return -1;
         /* 4. brightness/gamma, output filter -> RGBA8 */
+        /* (gfxquick) RG_PRESENT_NOCOPY: for the window (out == NULL) into the shared texture itself */
+        if (share_nocopy < 0) { const char *e = getenv("RG_PRESENT_NOCOPY"); share_nocopy = e && e[0] == '1'; }
+        const bool nocopy = !out && share_nocopy > 0;
+        if (!nocopy)
         if (!ensure_post(post[2], cw, ch, DXGI_FORMAT_R8G8B8A8_UNORM)) return -1;
         if (!post_staging || post_sw != cw || post_sh != ch) {
             REL(post_staging);
@@ -3089,6 +3847,15 @@ public:
             float pf[4][4] = { { (float)cw, (float)ch, p.brightness, 1.0f / g },
                                { (float)lines, strength, 0, 0 } };
             uint32_t pq[2][4] = { { (uint32_t)p.output_filter, 0, 0, 0 } };
+            if (nocopy) {
+                ShareSlot *shd = share_acquire(cw, ch, true);
+                if (!shd) return -1;   /* (as a failed share_out: the caller reads frames back) */
+                PostTex st;   /* (a view of the shared slot: not owned) */
+                st.w = cw; st.h = ch; st.fmt = DXGI_FORMAT_R8G8B8A8_UNORM; st.tex = shd->tex; st.rtv = shd->rtv;
+                post_pass(ps_final, cur, st, pf, pq);
+                n_share[1]++;
+                return share_done(*shd, cw, ch);
+            }
             post_pass(ps_final, cur, post[2], pf, pq);
         }
         return readback(post_staging, post[2].tex, cw, ch, out);

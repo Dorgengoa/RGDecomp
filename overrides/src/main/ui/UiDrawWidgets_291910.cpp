@@ -93,7 +93,6 @@ void DrawListAddTexLoad_1418c0(s32, s32, f32);
 s32 DrawListBeginPrim_141b00(s32);
 void DrawListEndPrim_141a20(s32);
 void GsPktSetupUiDrawState_2932b0(s32);
-void GsPktSetZWriteMask_13e430(s32, s32);
 void UiDrawSpriteMaybe_2929d0(Ctx *, s32, Sprite *, s32, s32, f32 *);
 void UiDrawSpritePixelMaybe_292300(Ctx *, s32, Prim *, s32, s32, f32 *);
 void TextStyleInitWithFontType_2931c0(void *, long long);
@@ -109,6 +108,7 @@ int rg_layout_active(void);
 int rg_layout_cluster_anchor(float x0, float x1, float left, float width);
 }
 #include <stdlib.h>
+#include "port/rg2d.h"
 extern "C" {
 typedef struct RgImg {
     s16 h0, h2, h4, h6, h8, hA, hC, hE;
@@ -239,7 +239,7 @@ void UiDrawWidgets_291910(Ctx *ctx) {
                 if (e->cb != 0) e->cb(ctxHandle, spr, x, y, 1);
             }
             GsPktSetupUiDrawState_2932b0(ctxHandle);
-            GsPktSetZWriteMask_13e430(ctxHandle, 0);
+            rg2d_zwrite_mask(RG2D_H(ctxHandle), 0);
             for (; prim->id != -1; prim++) {
                 if (e->flags & 0x800) continue;
                 if (prim->flags & 0x80) {

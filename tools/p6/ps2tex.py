@@ -13,7 +13,7 @@ out/ (gitignored) and is never committed.
         u8 fmt, mips, clut_type, img_type, u16 w, h, u64 tex0 ...}; img_type 5 = PSMT8,
         4 = PSMT4 (32-bit CLUT; T8 CLUTs in CSM1 order).  T8 pixels are stored as the GS holds
         them after an upload as PSMCT32 (gaiji.py's swizzle); T4 pixels are linear, low nibble
-        first.  The GS address helpers below (nr_gsmem.c) are for reading GS memory dumps.
+        first.  The GS address helpers below (nr_texconv.c) are for reading GS memory dumps.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ PORT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(PORT, 'tools', 'assets'))
 import gaiji  # noqa: E402  (Hd6, pak_entries, the T8 swizzle)
 
-# ------------------------------------------------------------ GS addresses (nr_gsmem.c) ---
+# ------------------------------------------------------------ GS addresses (nr_texconv.c) ---
 
 
 def _blk32(bx, by):

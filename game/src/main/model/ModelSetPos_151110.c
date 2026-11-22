@@ -3,19 +3,19 @@
 #define RGP_SELF_ModelSetPos_151110 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 typedef rg_u128 u128;
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz151110_t; /* rg:vu0bind vf0 */
-#define vz151110 RG_VU0_BIND_VF(0, rgvb_vz151110_t)
+/* #define vz151110 RG_VU0_BIND_VF(0, rgvb_vz151110_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_va151110_t; /* rg:vu0bind vf1 */
-#define va151110 RG_VU0_BIND_VF(1, rgvb_va151110_t)
+/* #define va151110 RG_VU0_BIND_VF(1, rgvb_va151110_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_vb151110_t; /* rg:vu0bind vf2 */
-#define vb151110 RG_VU0_BIND_VF(2, rgvb_vb151110_t)
+/* #define vb151110 RG_VU0_BIND_VF(2, rgvb_vb151110_t)  (rg:vu0plain: a local of each function) */
 
 
 
@@ -47,20 +47,16 @@ typedef struct {
     Vec4 unk180;
 } T_00150ff0;
 
-static inline void CopyXYZ(rg_vu0_state *rg_vu0_p_, void *d, void *s)
+static inline void CopyXYZ(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, void *d, void *s)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     u128 *pd = (u128 *)d;
     u128 *ps = (u128 *)s;
-    va151110 = *(volatile u128 *)pd;
-    vb151110 = *(volatile u128 *)ps;
-    va151110 = _vaddbc(va151110, 0xE, vb151110, vz151110, 8);
-    *pd = va151110;
+    *rgp_vf1 = *(volatile u128 *)pd;
+    *rgp_vf2 = *(volatile u128 *)ps;
+    *rgp_vf1 = rgv_addbc(*rgp_vf1, RGV_XYZ, *rgp_vf2, RGV_VF0, RGV_FX);
+    *pd = *rgp_vf1;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 /*rgp*/
@@ -68,7 +64,7 @@ static inline void CopyXYZ(rg_vu0_state *rg_vu0_p_, void *d, void *s)
 /*rgp*/
 
 void ModelSetPos_151110(T_00150ff0 *self, Vec4 *other)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     s32 i;
     s32 v;
 
@@ -77,7 +73,7 @@ void ModelSetPos_151110(T_00150ff0 *self, Vec4 *other)
     }
 
     if (self) { self = (T_00150ff0 *)(s32)(u32)self; }
-    CopyXYZ(&rg_vu0, &self->unk180, other);
+    CopyXYZ(&vf1, &vf2, &self->unk180, other);
     if (self) { self = (T_00150ff0 *)(s32)(u32)self; }
 
     i = 0;

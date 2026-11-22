@@ -48,11 +48,33 @@ def run(exe, scale, out, env_extra):
     sh = shutil.which('sh') or 'sh'
     subprocess.run([sh, os.path.join(PORT, 'tools', 'native', 'render_fx.sh'), name, 'native', exe, 'boot:save2',
                     str(scale), '100', str(FIELD)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tex = os.path.join(d, 'rt_%05d_0000_tex.pam' % FRAME)
     mem = os.path.join(d, 'rt_%05d_0000_mem.vram' % FRAME)
     png = os.path.join(PORT, 'out', 'nrender', 'runs', name, 'f%05d_display.png' % FIELD)
-    if not os.path.exists(mem) or not os.path.exists(png):
+    if not os.path.exists(png):
         return None, None
-    return read_rect(open(mem, 'rb').read(), TBP, TBW, W, W), png
+    if os.path.exists(tex):
+        # (emufinal fix r4) the draw samples the map as a GPU target (target operations, RG_NR_TGT 4): the
+        # mirror never holds the shuffle's result, so read the target itself (nr_dev.cpp RG_NR_RTDUMP_TBP),
+        # at the internal resolution: (texels, side) with side = W * scale
+        return read_pam(tex, W * scale), png
+    if not os.path.exists(mem):
+        return None, None
+    return (read_rect(open(mem, 'rb').read(), TBP, TBW, W, W), W), png
+
+
+def read_pam(path, side):
+    """top-left side x side RGBA texels of a P7 RGB_ALPHA file (the target may be larger than the map)"""
+    b = open(path, 'rb').read()
+    end = b.index(b'ENDHDR\n') + 7
+    hdr = dict(l.split(' ', 1) for l in b[:end].decode().splitlines()[1:-1])
+    w, h = int(hdr['WIDTH']), int(hdr['HEIGHT'])
+    side = min(side, w, h)
+    px = b[end:]
+    out = bytearray()
+    for y in range(side):
+        out += px[(y * w) * 4:(y * w + side) * 4]
+    return bytes(out), side
 
 
 def region(png):
@@ -87,22 +109,28 @@ def main():
         print('shadowcheck: x1 run produced no dump (exe without RG_NR_RTDUMP, or no save2 card)')
         return 2
     rr = region(refpng)
-    x1bad = sum(1 for i in range(W * W) if abs(ref[i * 4 + 3] - ref[i * 4]) > 16)
+    ref, rside = ref
+    x1bad = sum(1 for i in range(rside * rside) if abs(ref[i * 4 + 3] - ref[i * 4]) > 16)
     print('shadowcheck x1: map texels whose alpha is not their red (+-16): %d' % x1bad)
     ok = True
     for s in [int(v) for v in a.scales.split(',') if v]:
-        m, png = run(a.exe, s, a.out, {'RG_NR_UV16': '0'} if fault else {})
+        # (tgt7) the control's fault for each path the shuffle can take: the strips' snap without the 1/16 rounding
+        # (RG_NR_TGT < 4) and the target operation's read stretched (RG_NR_TGT >= 4, where no strip exists)
+        m, png = run(a.exe, s, a.out, {'RG_NR_UV16': '0', 'RG_NR_TOP_FAULT': '1'} if fault else {})
         if m is None:
             print('shadowcheck x%d: no dump' % s)
             return 2
         # the shuffle copies each texel's own red/green into its alpha: a band texel's alpha
         # no longer follows its red (x1: 0 such texels)
+        m, side = m
+        sc = max(1, side // W)   # internal-res texels per map texel (1 for the mirror read)
         bad = cols = 0
         hit = set()
-        for i in range(W * W):
+        for i in range(side * side):
             if abs(m[i * 4 + 3] - m[i * 4]) > 16:
                 bad += 1
-                hit.add(i % W)
+                hit.add((i % side) // sc)
+        bad = (bad + sc * sc - 1) // (sc * sc)   # in map texels, comparable with x1
         r = region(png)
         px = [abs(x - y) for p, q in zip(rr.getdata(), r.getdata()) for x, y in zip(p, q)]
         mse = sum(v * v for v in px) / len(px)

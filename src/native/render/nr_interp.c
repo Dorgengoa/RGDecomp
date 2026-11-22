@@ -10,7 +10,7 @@
 
 #include "nr_const.h"
 #include "nr_gs.h"
-#include "nr_im.h"
+#include "nr_imm.h"   /* (emurt gsin) immediate draws */
 #include "nr_mesh.h"
 #include "nr_vu1.h"
 #include "nr_trig.h"
@@ -194,10 +194,15 @@ void nr_ip_w_rec(uint32_t id)
     if (!grow((void **)&L->sig, &L->sigcap, (size_t)L->nsig + 1, sizeof *L->sig)) {
         uint64_t sg = 0, vh = 0;
         uint32_t nv = 0;
-        nr_im_rec_info(id, &sg, &nv, &vh);
+        nr_imm_rec_info(id, &sg, &nv, &vh);
         (void)nv;
         L->sig[L->nsig++] = sg ^ (vh * 0x9E3779B97F4A7C15ull);   /* (state and vertex data folded: census only) */
     }
+}
+
+void nr_ip_w_live(void)
+{
+    if (w_on) restore_if_dirty();
 }
 
 void nr_ip_w_image(const void *qw, uint32_t nqw)
@@ -230,7 +235,7 @@ static int derivable_c(const nr_qw *c)
     return !memcmp(&g_dvb.c[64], &c[64], 3 * sizeof(nr_qw)) && !memcmp(&g_dvb.c[68], &c[68], 8 * sizeof(nr_qw));
 }
 
-void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint64_t frame_reg, int has_box,
+void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint32_t target_base, int has_box,
                 const float box[4], const void *c, const void *bones, uint32_t bones_hi)
 {
     ip_log *L;
@@ -252,7 +257,7 @@ void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint64
     t->mesh = (const nr_mesh *)mesh;
     t->variant = variant;
     t->ctx = ctx;
-    t->fbp = (uint32_t)(frame_reg & 0x1FF);
+    t->fbp = (target_base >> 5) & 0x1FFu;   /* (the target in 32-block units) */
     t->has_box = has_box;
     memcpy(t->box, box, sizeof t->box);
     t->bones_hi = bones_hi;
@@ -1343,6 +1348,7 @@ void nr_ip_settle(void) {}
 void nr_ip_stats(FILE *f) { (void)f; }
 void nr_ip_w_rec(uint32_t id) { (void)id; }
 void nr_ip_w_image(const void *qw, uint32_t nqw) { (void)qw; (void)nqw; }
+void nr_ip_w_live(void) {}
 void nr_ip_w_reset(void) {}
 int nr_ip_pass(void) { return 0; }
 int nr_ip_w_present(double tau) { (void)tau; return 0; }
@@ -1350,10 +1356,10 @@ void nr_ip_w_nopass(int on) { (void)on; }
 void nr_ip_w_last(nr_ip_wlast *out) { memset(out, 0, sizeof *out); out->code = 1; out->S = NAN; }
 void nr_ip_w_settle(void) {}
 int nr_ip_w_ready(void) { return 0; }
-void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint64_t frame_reg, int has_box,
+void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint32_t target_base, int has_box,
                 const float box[4], const void *c, const void *bones, uint32_t bones_hi)
 {
-    (void)id; (void)mesh; (void)variant; (void)ctx; (void)frame_reg; (void)has_box; (void)box; (void)c; (void)bones;
+    (void)id; (void)mesh; (void)variant; (void)ctx; (void)target_base; (void)has_box; (void)box; (void)c; (void)bones;
     (void)bones_hi;
 }
 const nr_ip_draw *nr_ip_draw_for(uint32_t id) { (void)id; return NULL; }

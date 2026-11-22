@@ -2,10 +2,10 @@
 #define RGP_SELF_ClothSolveDistance_185450 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
-#include "libvu0.h"
+#include "port/vmath.h" /* was libvu0.h */
 
 /* Separation-vector push-apart: two points p0/p1 are pushed apart along
    their difference vector until they are >= a apart (b is a secondary
@@ -20,53 +20,53 @@
 typedef rg_u128 u128_185450;
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v1_185450_t; /* rg:vu0bind vf1 */
-#define v1_185450 RG_VU0_BIND_VF(1, rgvb_v1_185450_t)
+/* #define v1_185450 RG_VU0_BIND_VF(1, rgvb_v1_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v2_185450_t; /* rg:vu0bind vf2 */
-#define v2_185450 RG_VU0_BIND_VF(2, rgvb_v2_185450_t)
+/* #define v2_185450 RG_VU0_BIND_VF(2, rgvb_v2_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v10_185450_t; /* rg:vu0bind vf10 */
-#define v10_185450 RG_VU0_BIND_VF(10, rgvb_v10_185450_t)
+/* #define v10_185450 RG_VU0_BIND_VF(10, rgvb_v10_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v11_185450_t; /* rg:vu0bind vf11 */
-#define v11_185450 RG_VU0_BIND_VF(11, rgvb_v11_185450_t)
+/* #define v11_185450 RG_VU0_BIND_VF(11, rgvb_v11_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v13_185450_t; /* rg:vu0bind vf13 */
-#define v13_185450 RG_VU0_BIND_VF(13, rgvb_v13_185450_t)
+/* #define v13_185450 RG_VU0_BIND_VF(13, rgvb_v13_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v14_185450_t; /* rg:vu0bind vf14 */
-#define v14_185450 RG_VU0_BIND_VF(14, rgvb_v14_185450_t)
+/* #define v14_185450 RG_VU0_BIND_VF(14, rgvb_v14_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v20_185450_t; /* rg:vu0bind vf20 */
-#define v20_185450 RG_VU0_BIND_VF(20, rgvb_v20_185450_t)
+/* #define v20_185450 RG_VU0_BIND_VF(20, rgvb_v20_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v21_185450_t; /* rg:vu0bind vf21 */
-#define v21_185450 RG_VU0_BIND_VF(21, rgvb_v21_185450_t)
+/* #define v21_185450 RG_VU0_BIND_VF(21, rgvb_v21_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_185450 __attribute__((aligned(4))) rgvb_v22_185450_t; /* rg:vu0bind vf22 */
-#define v22_185450 RG_VU0_BIND_VF(22, rgvb_v22_185450_t)
+/* #define v22_185450 RG_VU0_BIND_VF(22, rgvb_v22_185450_t)  (rg:vu0plain: a local of each function) */
 
 typedef float __attribute__((aligned(4))) rgvb_q_185450_t; /* rg:vu0bind Q */
-#define q_185450 RG_VU0_BIND_Q(rgvb_q_185450_t)
+/* #define q_185450 RG_VU0_BIND_Q(rgvb_q_185450_t)  (rg:vu0plain: a local of each function) */
 
 
 void ClothSolveDistance_185450(Vec4 *p0, Vec4 *p1, f32 a, f32 b)
-{ RG_VU0_FRAME;
+{  rg_u128 v1_185450 = 0; rg_u128 v2_185450 = 0; rg_u128 vf6 = 0; rg_u128 v10_185450 = 0; rg_u128 v11_185450 = 0; rg_u128 vf12 = 0; rg_u128 v13_185450 = 0; rg_u128 v14_185450 = 0; rg_u128 v20_185450 = 0; rg_u128 v21_185450 = 0; rg_u128 v22_185450 = 0; rg_u128 vf31 = 0; rg_u128 vacc = 0; float q_185450 = 0.0f; rg_u128 g_a3 = 0; rg_u128 g_t0 = 0;
     v10_185450 = *(u128_185450 *)p0;
     v11_185450 = *(u128_185450 *)p1;
-    Vu0PushApartOne();
-    v1_185450 = _vsub(v1_185450, 0xF, v10_185450, v11_185450);
-    v2_185450 = _vmul(v2_185450, 0xE, v1_185450, v1_185450);
-    Vu0PushApartLen(a, b);
-    Vu0PushApartRsqrt();
-    q_185450 = _vwaitq(q_185450);
-    Vu0PushApartSubQ();
-    v13_185450 = _vmul(v13_185450, 8, v13_185450, v20_185450);
-    v14_185450 = _vmul(v14_185450, 8, v14_185450, v20_185450);
-    v21_185450 = _vmulbc(v21_185450, 0xF, v1_185450, v13_185450, 8);
-    v22_185450 = _vmulbc(v22_185450, 0xF, v1_185450, v14_185450, 8);
-    v10_185450 = _vsub(v10_185450, 0xF, v10_185450, v21_185450);
-    v11_185450 = _vadd(v11_185450, 0xF, v11_185450, v22_185450);
+    do { vf31 = rgv_sub(vf31, RGV_XYZW, vf31, vf31);           vf31 = rgv_addbc(vf31, RGV_XYZW, vf31, RGV_VF0, RGV_FW); } while (0);
+    v1_185450 = rgv_sub(v1_185450, RGV_XYZW, v10_185450, v11_185450);
+    v2_185450 = rgv_mul(v2_185450, RGV_XYZ, v1_185450, v1_185450);
+    do { g_a3 = rgv_wf(g_a3, (a)); g_t0 = rgv_wf(g_t0, (b));           vf12 = g_a3; v13_185450 = g_t0;           vacc = rgv_addbc(vacc, RGV_X, v2_185450, v2_185450, RGV_FY);           vf6 = rgv_maddbc(vf6, RGV_X, vacc, vf31, v2_185450, RGV_FZ); } while (0);
+    do { q_185450 = rgv_rsqrt(vf12, RGV_FX, vf6, RGV_FX);           v14_185450 = rgv_sub(v14_185450, RGV_X, vf31, v13_185450); } while (0);
+    q_185450 = (q_185450);
+    v20_185450 = rgv_subs(v20_185450, RGV_X, vf31, q_185450);
+    v13_185450 = rgv_mul(v13_185450, RGV_X, v13_185450, v20_185450);
+    v14_185450 = rgv_mul(v14_185450, RGV_X, v14_185450, v20_185450);
+    v21_185450 = rgv_mulbc(v21_185450, RGV_XYZW, v1_185450, v13_185450, RGV_FX);
+    v22_185450 = rgv_mulbc(v22_185450, RGV_XYZW, v1_185450, v14_185450, RGV_FX);
+    v10_185450 = rgv_sub(v10_185450, RGV_XYZW, v10_185450, v21_185450);
+    v11_185450 = rgv_add(v11_185450, RGV_XYZW, v11_185450, v22_185450);
     if (p0) {
         p0 = (Vec4 *)(s32)(u32)p0;
     }

@@ -66,7 +66,7 @@ typedef struct rg_vif1_chain_res {
     int irq;
 } rg_vif1_chain_res;
 extern int (*rg_vif1_chain_hook)(uint32_t tadr, int tte, rg_vif1_chain_res *r);
-/* rg_sce_graphics_native (libdma_native.c, RG_NATIVE_ONLY rg-game): transfer counters */
+/* the transfer counters (oracle: libdma.c; the native-only rg_sce_graphics_native: libgraph.c, the GS input) */
 void sce_graphics_native_stats(FILE *f);
 int sceDmaRestart(sceDmaChan *d, int chcr);
 

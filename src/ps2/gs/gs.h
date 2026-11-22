@@ -337,9 +337,7 @@ void gs_gif_write(gs_state *gs, int path, const void *qwords, uint32_t nqw);
 /* vu_gif_sink_fn-compatible adapter (user = gs_state*), routes to PATH1. */
 void gs_vu1_gif_sink(void *user, const uint8_t *data, uint32_t bytes,
                      uint32_t vu_addr);
-/* vif_gif_sink_fn-compatible adapter (src/ps2/vif/vif.h; user = gs_state*),
- * routes VIF1 DIRECT/DIRECTHL data to PATH2. */
-void gs_vif1_gif_sink(void *user, const uint8_t *data, uint32_t bytes);
+/* (the VIF1 input adapter gs_vif1_gif_sink: gs_sink.h, the model's input path) */
 /* GIF_CTRL.RST: drop every path's tag/packet state and queued data and
  * release the bus.  GS registers, VRAM and the CLUT are untouched (unlike
  * gs_reset / CSR.RESET). */

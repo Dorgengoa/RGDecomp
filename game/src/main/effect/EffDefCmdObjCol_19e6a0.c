@@ -3,7 +3,7 @@
 #define RGP_SELF_EffDefCmdObjCol_19e6a0 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 /* EffDefCmdObjCol_19e6a0 -- asm-free (s88m): the vu0inline.h Vu0CopyVectorXYZ helper is spelled with
@@ -18,31 +18,27 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz19e6a0_t; /* rg:vu0bind vf0 */
-#define vz19e6a0 RG_VU0_BIND_VF(0, rgvb_vz19e6a0_t)
+/* #define vz19e6a0 RG_VU0_BIND_VF(0, rgvb_vz19e6a0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_va19e6a0_t; /* rg:vu0bind vf1 */
-#define va19e6a0 RG_VU0_BIND_VF(1, rgvb_va19e6a0_t)
+/* #define va19e6a0 RG_VU0_BIND_VF(1, rgvb_va19e6a0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_vb19e6a0_t; /* rg:vu0bind vf2 */
-#define vb19e6a0 RG_VU0_BIND_VF(2, rgvb_vb19e6a0_t)
+/* #define vb19e6a0 RG_VU0_BIND_VF(2, rgvb_vb19e6a0_t)  (rg:vu0plain: a local of each function) */
 
 
-static inline void CopyXYZ(rg_vu0_state *rg_vu0_p_, void *d, void *s)
+static inline void CopyXYZ(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, void *d, void *s)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     u128 *pd = (u128 *)(u32)d;
     u128 *ps = (u128 *)(s32)(u32)s;
     ps = (u128 *)(s32)ps;
-    va19e6a0 = *pd;
-    vb19e6a0 = *ps;
-    va19e6a0 = _vaddbc(va19e6a0, 0xE, vb19e6a0, vz19e6a0, 8);
-    *pd = va19e6a0;
+    *rgp_vf1 = *pd;
+    *rgp_vf2 = *ps;
+    *rgp_vf1 = rgv_addbc(*rgp_vf1, RGV_XYZ, *rgp_vf2, RGV_VF0, RGV_FX);
+    *pd = *rgp_vf1;
     if (ps) { ps = (u128 *)(s32)(u32)ps; }
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 typedef struct Obj {
@@ -64,7 +60,7 @@ typedef struct Obj {
 /*rgp*/
 
 s32 EffDefCmdObjCol_19e6a0(void *arg0, s32 arg1, Obj **arg2)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     Vec4 v __attribute__((aligned(16)));
     Obj *o;
     void *p;
@@ -132,6 +128,6 @@ s32 EffDefCmdObjCol_19e6a0(void *arg0, s32 arg1, Obj **arg2)
     if (p == NULL) {
         return 0;
     }
-    CopyXYZ(&rg_vu0, (u8 *)p + 0x20, &v);
+    CopyXYZ(&vf1, &vf2, (u8 *)p + 0x20, &v);
     return 1;
 }

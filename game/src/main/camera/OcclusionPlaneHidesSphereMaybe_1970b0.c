@@ -27,7 +27,7 @@ typedef struct A {
 /*rgp*/
 
 u8 OcclusionPlaneHidesSphereMaybe_1970b0(A *a, B *b)
-{ RG_VU0_FRAME;
+{ 
     u8 v;
     f32 t;
 

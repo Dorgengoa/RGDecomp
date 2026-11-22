@@ -11,13 +11,13 @@
  * third at 0x491980), 0x4927E0..0x494F60 step 0x4F0 (8 CameraRecs).
  * All 0x0049xxxx addresses are MAIN .bss (data2c_main_bss + (a - 0x481080)). */
 #include "types.h"
+#include "port/rg2d.h"
 
 extern unsigned char data2c_main_bss[];
 #define BSS(a) ((void *)(data2c_main_bss + ((a) - 0x00481080u)))
 
 void *VuMicrocodeTableInitMaybe_152830(void *);
 void *MemStackCtor_14e030(void *);
-void *GsPktCtorMaybe_13fb80(void *);
 void CameraRecInit_156940(void *);
 void LightStateInit_156b50(void *);
 void *NameTableNodeCtor_15ae50(void *);
@@ -40,7 +40,7 @@ void MainSinit_469190(void)
     for (p = 0x004918C0u; p < 0x00491980u; p += 0x60)
         MemStackCtor_14e030(BSS(p + 8));
     MemStackCtor_14e030(BSS(0x00491980u));
-    GsPktCtorMaybe_13fb80(BSS(0x004919E0u));
+    rg2d_construct(BSS(0x004919E0u));
     for (p = 0x004927E0u; p < 0x00494F60u; p += 0x4F0)
         CameraRecInit_156940(BSS(p));
     *(s32 *)BSS(0x00494F84u) = 0;

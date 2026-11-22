@@ -3,6 +3,7 @@
 /* rgp:protos */
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 2 world-anchored text (src/settings/rg_layout.h) */
 extern "C" void rg_layout_about_begin(float ax, int screen_px);
 extern "C" void rg_layout_about_end(void);
@@ -462,25 +463,6 @@ s32 NameTableFindByName_159fb0(s32, void *, s32);
 s32 DrawEnvGetWidth_1451e0(s32);
 s32 DrawEnvGetHeight_1451d0(s32);
 s32 DrawListBeginPrim_141b00(s32);
-void GsPktSetAlphaBlend_13e500(s32, s32);
-void GsPktSetBlendMode_13e4f0(s32, s32);
-void GsPktEnableAlphaTest_13e4d0(s32, s32);
-void GsPktSetAlphaTestFunc_13e4c0(s32, s32, s32);
-void GsPktEnableZTest_13e460(s32, s32);
-void GsPktSetZTest_13e450(s32, s32);
-void GsPktSetGouraud_13e3b0(s32, s32);
-void GsPktSetOriginMode_13e2f0(s32, s32);
-void GsPktSetTexFilter_13e3d0(s32, s32);
-void GsPktSetAntialias_13e390(s32, s32);
-void GsPktSetZWriteMask_13e430(s32, s32);
-void GsPktSetTextured_13e400(s32, s32);
-void GsPktSetUseUV_13e3e0(s32, s32);
-void GsPktOpenPrim_13f730(s32, s32);
-void GsPktSetTexture_13ec00(s32, s32);
-void GsPktSetRGBAQ_13ee40(s32, s32, s32, s32, s32);
-void GsPktSetUV_13ed60(s32, s32, s32);
-void GsPktSetXYZPixelVec_13ef70(s32, IVec4 *);
-void GsPktClose_13f5b0(s32);
 void DrawListEndPrim_141a20(s32);
 extern f32 D_0045B080[];
 extern f32 D_0047D82C;
@@ -780,19 +762,19 @@ extern "C" void ScreenMarkerDrawAll_31af50(Self *self) {
         f = fl;
         if (!(f & 1)) continue;
         c = DrawListBeginPrim_141b00(mgr);
-        GsPktSetAlphaBlend_13e500(c, 1);
-        GsPktSetBlendMode_13e4f0(c, 1);
-        GsPktEnableAlphaTest_13e4d0(c, 1);
-        GsPktSetAlphaTestFunc_13e4c0(c, 6, 0);
-        GsPktEnableZTest_13e460(c, 1);
-        GsPktSetZTest_13e450(c, 2);
-        GsPktSetGouraud_13e3b0(c, 1);
-        GsPktSetOriginMode_13e2f0(c, 0);
-        GsPktSetTexFilter_13e3d0(c, 0);
-        GsPktSetAntialias_13e390(c, 0);
-        GsPktSetZWriteMask_13e430(c, 0);
-        GsPktSetTextured_13e400(c, 1);
-        GsPktSetUseUV_13e3e0(c, 1);
+        rg2d_blend_on(RG2D_H(c), 1);
+        rg2d_blend_mode(RG2D_H(c), 1);
+        rg2d_atest_on(RG2D_H(c), 1);
+        rg2d_atest(RG2D_H(c), 6, 0);
+        rg2d_ztest_on(RG2D_H(c), 1);
+        rg2d_ztest(RG2D_H(c), 2);
+        rg2d_gouraud(RG2D_H(c), 1);
+        rg2d_origin_mode(RG2D_H(c), 0);
+        rg2d_filter(RG2D_H(c), 0);
+        rg2d_antialias(RG2D_H(c), 0);
+        rg2d_zwrite_mask(RG2D_H(c), 0);
+        rg2d_textured(RG2D_H(c), 1);
+        rg2d_use_uv(RG2D_H(c), 1);
         if (f & 0x3E) {
             u = 0x4E;
             t = 0xE0;
@@ -838,14 +820,14 @@ extern "C" void ScreenMarkerDrawAll_31af50(Self *self) {
             sc = scl[q];
             if (lo.x >= 0 && lo.y >= 0 && hi.x < W && hi.y < H) {
                 if (rgax[q] != -99999) rg_layout_about_begin((float)rgax[q], 1);
-                GsPktOpenPrim_13f730(c, 6);
-                GsPktSetTexture_13ec00(c, self->tex);
-                GsPktSetRGBAQ_13ee40(c, (s32)col.x, (s32)col.y, (s32)col.z, (s32)sc);
-                GsPktSetUV_13ed60(c, (s16)u, (s16)t);
-                GsPktSetXYZPixelVec_13ef70(c, &hi);
-                GsPktSetUV_13ed60(c, (s16)u + 0x12, (s16)t + 0x12);
-                GsPktSetXYZPixelVec_13ef70(c, &lo);
-                GsPktClose_13f5b0(c);
+                rg2d_prims(RG2D_H(c), RG2D_SPRITE);
+                rg2d_texture_node(RG2D_H(c), RG2D_H(self->tex));
+                rg2d_rgbaq(RG2D_H(c), (s32)col.x, (s32)col.y, (s32)col.z, (s32)sc);
+                rg2d_uv(RG2D_H(c), (s16)u, (s16)t);
+                rg2d_xy_pixel_v(RG2D_H(c), (const int32_t *)(&hi));
+                rg2d_uv(RG2D_H(c), (s16)u + 0x12, (s16)t + 0x12);
+                rg2d_xy_pixel_v(RG2D_H(c), (const int32_t *)(&lo));
+                rg2d_flush(RG2D_H(c));
                 rg_layout_about_end();
             }
             }

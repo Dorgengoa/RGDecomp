@@ -3,6 +3,8 @@
 /* rgp:protos */
 #line 1
 #include "types.h"
+#include "port/rg_loop.h" /* rg-override: C2 kernel boundary */
+#include "port/native_audio.h" /* rg-override: direct PCM mixer calls (emufinal av) */
 /* rg-override: widescreen stage 1 (src/settings/rg_aspect.h) */
 extern "C" float rg_aspect_d(void);
 extern "C" float rg_hud_xscale(void);
@@ -44,7 +46,6 @@ typedef struct Sys5d80 {
 } Sys5d80;
 
 extern "C" {
-void DelayThread_117618(s32);
 float Tanf_1290b8(f32);
 void Srand_1336f8(s32);
 void ViewSetProjectionBasic_143180(s32, f32, f32, f32, f32);
@@ -190,7 +191,6 @@ void OptionsSetDataSetIndexMaybe_3d5f00(s32, s32);
 void OptionsSetFlagMaybe_3d6180(s32, s32);
 void GameDataUnlockByMinGaugeLevelMaybe_3e4110(Sys5d80 *, int, int, int);
 void SoundStreamSetMasterVolumeThunkMaybe_1bc6f0(f32);
-void SoundRpcFrameTickThunkMaybe_1bd690(s32, int, int, int);
 
 extern char D_0044B5A0[];
 extern char D_0044B5E0[];
@@ -487,7 +487,7 @@ extern "C" void GameSessionInit_1f5d80(Cfg5d80 *rgp_sbv_cfg)
         if (LoaderCountQueued_1cd620(p) <= 0) {
             break;
         }
-        DelayThread_117618(10);
+        rg_loop_wait_us(10);
     }
     FontResLoadAll_205540();
     MenuStaticMsgLoad_2052e0();
@@ -548,7 +548,7 @@ extern "C" void GameSessionInit_1f5d80(Cfg5d80 *rgp_sbv_cfg)
     }
     OptionsSetDataSetIndexMaybe_3d5f00(s->mC, -1);
     while (!ready5d80()) {
-        DelayThread_117618(10);
+        rg_loop_wait_us(10);
     }
     hit = false;
     for (;;) {
@@ -562,21 +562,22 @@ extern "C" void GameSessionInit_1f5d80(Cfg5d80 *rgp_sbv_cfg)
                 break;
             }
         }
-        DelayThread_117618(10);
+        rg_loop_wait_us(10);
     }
     SoundEnvPresetApplyWaitLoad_2f48c0();
     for (;;) {
         if (((unsigned char)LoadingScreenIsClosed_3430b0()) != 0) {
             break;
         }
-        DelayThread_117618(10);
+        rg_loop_wait_us(10);
     }
     LoadingScreenStop_3431e0();
     SynopsisStackRelease_206b10();
     LoaderSetSyncMode_1cd880(p, 0, 0);
     if (StreamPlayAllowedMaybe_2f5210() != 0) {
         s32 e = GetStreamMgr_207ea0();
-        SoundRpcFrameTickThunkMaybe_1bd690(e, 0, 0, 0);
+        (void)e;
+        rg_audio_pcm_start(); /* (emufinal av, R18) was the pcm_mixer RPC start (0x8100) */
         SoundStreamSetMasterVolumeThunkMaybe_1bc6f0(1.0f);
         StreamChan0SetFillThreshold_2073e0(D_0047DCEC);
     }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* rg_net unit tests (lane insnet): rg-net-tests NAME; exit 0 = pass. */
+/* rg_net unit tests (lanes insnet, insnet2): rg-net-tests NAME; exit 0 = pass. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,16 +18,22 @@ static int fails;
 static int t_frames(void)
 {
     char err[128];
+    uint32_t cmd_min = rg_net_cmd_bytes(0), cmd_max = rg_net_cmd_bytes(RG_NET_TAPE_MAX);
     CHECK(rg_net_check_len(RG_MSG_HELLO, RG_NET_HELLO_BYTES, err, sizeof err) == 0);
     CHECK(rg_net_check_len(RG_MSG_HELLO, RG_NET_HELLO_BYTES + 1, err, sizeof err) < 0);
-    CHECK(rg_net_check_len(RG_MSG_INPUT, RG_NET_INPUT_BYTES, err, sizeof err) == 0);
-    CHECK(rg_net_check_len(RG_MSG_INPUT, 0, err, sizeof err) < 0);
-    CHECK(rg_net_check_len(RG_MSG_SAVE, RG_NET_MAX_BODY, err, sizeof err) == 0);
-    CHECK(rg_net_check_len(RG_MSG_SAVE, RG_NET_MAX_BODY + 1, err, sizeof err) < 0);
-    CHECK(rg_net_check_len(RG_MSG_SETTINGS, 8193, err, sizeof err) < 0);
+    CHECK(rg_net_check_len(RG_MSG_TEAM, RG_NET_TEAM_BYTES, err, sizeof err) == 0);
+    CHECK(rg_net_check_len(RG_MSG_TEAM, RG_NET_TEAM_BYTES - 1, err, sizeof err) < 0);
+    CHECK(rg_net_check_len(RG_MSG_MATCH, RG_NET_MATCH_BYTES, err, sizeof err) == 0);
+    CHECK(rg_net_check_len(RG_MSG_MATCH, 0, err, sizeof err) < 0);
+    CHECK(rg_net_check_len(RG_MSG_CMD, cmd_min, err, sizeof err) == 0);
+    CHECK(rg_net_check_len(RG_MSG_CMD, cmd_max, err, sizeof err) == 0);
+    CHECK(rg_net_check_len(RG_MSG_CMD, cmd_min - 1, err, sizeof err) < 0);
+    CHECK(rg_net_check_len(RG_MSG_CMD, cmd_max + 1, err, sizeof err) < 0);
+    CHECK(cmd_max <= RG_NET_MAX_BODY);
     CHECK(rg_net_check_len(RG_MSG_PING, 0, err, sizeof err) == 0);
     CHECK(rg_net_check_len(RG_MSG_PING, 1, err, sizeof err) < 0);
     CHECK(rg_net_check_len(0, 0, err, sizeof err) < 0);
+    CHECK(rg_net_check_len(3, 0, err, sizeof err) < 0);   /* protocol 1's SAVE: retired */
     CHECK(rg_net_check_len(RG_MSG_COUNT_, 0, err, sizeof err) < 0);
     CHECK(rg_net_check_len(0xFFFF, 4, err, sizeof err) < 0);
 
@@ -37,58 +43,126 @@ static int t_frames(void)
     memcpy(h.magic, "RGINSNET", 8);
     h.protocol = RG_NET_PROTOCOL;
     h.role = 1;
-    h.build = 0x0123456789ABCDEFull;
+    h.rules = 0x0123456789ABCDEFull;
     h.data = 42;
     strcpy(h.name, "ALPHA\x01");
     rg_net_hello_pack(&h, b);
     CHECK(rg_net_hello_unpack(b, &g, err, sizeof err) == 0);
-    CHECK(g.build == h.build && g.data == 42 && g.role == 1 && g.protocol == RG_NET_PROTOCOL);
+    CHECK(g.rules == h.rules && g.data == 42 && g.role == 1 && g.protocol == RG_NET_PROTOCOL);
     CHECK(!strcmp(g.name, "ALPHA?"));   /* control characters scrubbed */
     b[0] = 'X';
     CHECK(rg_net_hello_unpack(b, &g, err, sizeof err) < 0);
     rg_net_hello_pack(&h, b);
     b[12] = 7;   /* role 7 */
     CHECK(rg_net_hello_unpack(b, &g, err, sizeof err) < 0);
-
-    rg_net_input in = {100, 104, 0xBEEF, 1, 2, 3, 4}, out;
-    uint8_t ib[RG_NET_INPUT_BYTES];
-    rg_net_input_pack(&in, ib);
-    CHECK(rg_net_input_unpack(ib, &out, err, sizeof err) == 0);
-    CHECK(out.first == 100 && out.last == 104 && out.buttons == 0xBEEF && out.ry == 4);
-    in.last = 99;
-    rg_net_input_pack(&in, ib);
-    CHECK(rg_net_input_unpack(ib, &out, err, sizeof err) < 0);
-    in.last = 100 + RG_NET_MAX_SPAN;
-    rg_net_input_pack(&in, ib);
-    CHECK(rg_net_input_unpack(ib, &out, err, sizeof err) < 0);
-
-    rg_net_hashmsg hm = {12345, 0xFEEDFACECAFEBEEFull}, hm2;
-    uint8_t hb[RG_NET_HASH_BYTES];
-    rg_net_hash_pack(&hm, hb);
-    rg_net_hash_unpack(hb, &hm2);
-    CHECK(hm2.field == 12345 && hm2.hash == hm.hash);
     return fails;
 }
 
-static int t_stream(void)
+/* the bodies: TEAM, MATCH, CMD (with its tape and rule state) round trips; bad values refused */
+static int t_messages(void)
 {
-    static rg_net_stream s;
-    char err[128];
-    rg_net_pad a = {1, 0x80, 0x80, 0x80, 0x80}, b = {2, 0, 0, 0, 0}, o;
-    rg_net_stream_init(&s, 1000);
-    CHECK(rg_net_stream_get(&s, 1000, &o) == 0);
-    CHECK(rg_net_stream_add(&s, 1001, 1004, &a, err, sizeof err) < 0);   /* gap */
-    CHECK(rg_net_stream_add(&s, 1000, 1004, &a, err, sizeof err) == 0);
-    CHECK(rg_net_stream_get(&s, 1004, &o) == 1 && o.buttons == 1);
-    CHECK(rg_net_stream_get(&s, 1005, &o) == 0);
-    CHECK(rg_net_stream_add(&s, 1003, 1006, &b, err, sizeof err) < 0);   /* overlap */
-    CHECK(rg_net_stream_add(&s, 1005, 1005 + RG_NET_MAX_SPAN, &b, err, sizeof err) < 0);
-    CHECK(rg_net_stream_add(&s, 1005, 1006, &b, err, sizeof err) == 0);
-    CHECK(rg_net_stream_get(&s, 1005, &o) == 1 && o.buttons == 2);
-    CHECK(rg_net_stream_get(&s, 1002, &o) == 1 && o.buttons == 1);
-    for (uint32_t f = 1007; f < 1007 + 3 * RG_NET_RING; f += 500)
-        CHECK(rg_net_stream_add(&s, f, f + 499, &a, err, sizeof err) == 0);
-    CHECK(rg_net_stream_get(&s, 1002, &o) == -1);   /* fell out of the ring */
+    char err[160];
+    rg_net_matchmsg m = {3, RG_MATCH_REMATCH, 1}, m2;
+    uint8_t mb[RG_NET_MATCH_BYTES];
+    rg_net_match_pack(&m, mb);
+    CHECK(rg_net_match_unpack(mb, &m2, err, sizeof err) == 0 && m2.match == 3 && m2.what == RG_MATCH_REMATCH && m2.value == 1);
+    m.what = 9;
+    rg_net_match_pack(&m, mb);
+    CHECK(rg_net_match_unpack(mb, &m2, err, sizeof err) < 0);
+    m.what = RG_MATCH_FIRST;
+    m.value = 2;
+    rg_net_match_pack(&m, mb);
+    CHECK(rg_net_match_unpack(mb, &m2, err, sizeof err) < 0);
+
+    static rg_net_team t, t2;
+    static uint8_t tb[RG_NET_TEAM_BYTES];
+    memset(&t, 0, sizeof t);
+    t.match = 1;
+    t.count = 5;
+    t.used = 0x1F;
+    t.king = 2;
+    t.extra = 3;
+    for (int i = 0; i < 5; i++) {
+        t.cells[i] = (uint8_t)(i | (i & 1 ? 0x80 : 0));
+        memcpy(t.rec[i], "MANTIS", 6);
+        t.rec[i][0x18] = (uint8_t)(1 + i);
+        t.rec[i][0x1A] = (uint8_t)(200 + i);
+    }
+    rg_net_team_pack(&t, tb);
+    CHECK(rg_net_team_unpack(tb, &t2, err, sizeof err) == 0);
+    CHECK(!memcmp(&t, &t2, sizeof t));
+    tb[4] = 6;   /* six members */
+    CHECK(rg_net_team_unpack(tb, &t2, err, sizeof err) < 0);
+    rg_net_team_pack(&t, tb);
+    tb[5] = 5;   /* king out of range */
+    CHECK(rg_net_team_unpack(tb, &t2, err, sizeof err) < 0);
+    rg_net_team_pack(&t, tb);
+    tb[8] = 7;   /* column 7 */
+    CHECK(rg_net_team_unpack(tb, &t2, err, sizeof err) < 0);
+    rg_net_team_pack(&t, tb);
+    tb[16 + 0x18] = 0;   /* level 0 */
+    CHECK(rg_net_team_unpack(tb, &t2, err, sizeof err) < 0);
+
+    static rg_net_cmd c, c2;
+    static uint8_t cb[RG_NET_MAX_BODY];
+    memset(&c, 0, sizeof c);
+    c.match = 2;
+    c.seq = 7;
+    c.turn = 4;
+    c.kind = RG_CMD_SPECIAL;
+    c.side = 1;
+    c.piece = 3;
+    c.mx = 2;
+    c.my = 5;
+    c.target_side = 0;
+    c.target = 1;
+    c.cx = 2;
+    c.cy = 3;
+    c.gx = c.gy = -1;
+    c.special = 1;
+    c.ntape = 3;
+    c.tape_site[0] = RG_ROLL_RESIST;
+    c.tape[0] = 0x7FFFFFFF;
+    c.tape_site[1] = RG_ROLL_SPREAD;
+    c.tape[1] = 12;
+    c.tape_site[2] = RG_ROLL_POWER;
+    c.tape[2] = 99;
+    c.after.turn = 4;
+    c.after.side = 1;
+    for (int i = 0; i < 10; i++) {
+        c.after.p[i].hp = (int16_t)(100 - i);
+        c.after.p[i].maxhp = 120;
+        c.after.p[i].x = (int8_t)(i % 5);
+        c.after.p[i].y = (int8_t)(i / 5 * 5);
+        c.after.p[i].status[i % 8] = 0x10;
+        c.after.p[i].charges = 3;
+    }
+    uint32_t n = rg_net_cmd_pack(&c, cb, sizeof cb);
+    CHECK(n == rg_net_cmd_bytes(3));
+    CHECK(rg_net_cmd_unpack(cb, n, &c2, err, sizeof err) == 0);
+    CHECK(c2.kind == RG_CMD_SPECIAL && c2.piece == 3 && c2.mx == 2 && c2.my == 5 && c2.target == 1 && c2.special == 1);
+    CHECK(c2.ntape == 3 && c2.tape[0] == 0x7FFFFFFF && c2.tape_site[2] == RG_ROLL_POWER && c2.tape[2] == 99);
+    char d[160];
+    CHECK(rg_net_state_diff(&c.after, &c2.after, d, sizeof d) == 0);
+    c2.after.p[8].hp = 1;
+    CHECK(rg_net_state_diff(&c.after, &c2.after, d, sizeof d) == 1 && strstr(d, "Player 2 piece 3 hp"));
+    CHECK(rg_net_cmd_unpack(cb, n - 1, &c2, err, sizeof err) < 0);   /* length != tape */
+    cb[22] = RG_NET_TAPE_MAX + 1;
+    CHECK(rg_net_cmd_unpack(cb, n, &c2, err, sizeof err) < 0);
+    rg_net_cmd_pack(&c, cb, sizeof cb);
+    cb[RG_NET_CMD_HEAD] = 0;   /* roll site 0 */
+    CHECK(rg_net_cmd_unpack(cb, n, &c2, err, sizeof err) < 0);
+    rg_net_cmd_pack(&c, cb, sizeof cb);
+    cb[13] = 9;   /* move to column 9 */
+    CHECK(rg_net_cmd_unpack(cb, n, &c2, err, sizeof err) < 0);
+    rg_net_cmd_pack(&c, cb, sizeof cb);
+    cb[10] = 1;   /* kind 1 (none) */
+    CHECK(rg_net_cmd_unpack(cb, n, &c2, err, sizeof err) < 0);
+    rg_net_cmd_pack(&c, cb, sizeof cb);
+    cb[12] = 0xFF;   /* an attack without a piece */
+    cb[10] = RG_CMD_ATTACK;
+    CHECK(rg_net_cmd_unpack(cb, n, &c2, err, sizeof err) < 0);
+    CHECK(rg_net_cmd_pack(&c, cb, 10) == 0);   /* too small a buffer */
     return fails;
 }
 
@@ -118,7 +192,7 @@ static int t_loopback(void)
     rg_net_sock *l = NULL;
     for (int k = 0; k < 20 && !l; k++) {
         port = base + k * 7;
-        l = rg_net_sock_listen(port, err, sizeof err);
+        l = rg_net_sock_listen_local(port, err, sizeof err);
     }
     if (!l) {
         fprintf(stderr, "listen: %s\n", err);
@@ -130,10 +204,10 @@ static int t_loopback(void)
     rg_net_sock *a = rg_net_sock_accept(l, 3000, err, sizeof err);
     CHECK(a != NULL);
     if (!a) return fails;
-    rg_net_input in = {5, 9, 0x1234, 1, 2, 3, 4};
-    uint8_t ib[RG_NET_INPUT_BYTES];
-    rg_net_input_pack(&in, ib);
-    CHECK(rg_net_send_msg(c, RG_MSG_INPUT, ib, sizeof ib) == 0);
+    rg_net_matchmsg mm = {1, RG_MATCH_FIRST, 1};
+    uint8_t ib[RG_NET_MATCH_BYTES];
+    rg_net_match_pack(&mm, ib);
+    CHECK(rg_net_send_msg(c, RG_MSG_MATCH, ib, sizeof ib) == 0);
     CHECK(rg_net_send_msg(c, RG_MSG_PING, NULL, 0) == 0);
     rg_net_msg m;
     int got = 0;
@@ -142,8 +216,8 @@ static int t_loopback(void)
         CHECK(rg_net_sock_pump(a, 10, err, sizeof err) == 0);
         while (rg_net_peek_msg(a, &m, err, sizeof err) == 1) {
             if (got == 0) {
-                rg_net_input o;
-                CHECK(m.type == RG_MSG_INPUT && rg_net_input_unpack(m.body, &o, err, sizeof err) == 0 && o.buttons == 0x1234);
+                rg_net_matchmsg o;
+                CHECK(m.type == RG_MSG_MATCH && rg_net_match_unpack(m.body, &o, err, sizeof err) == 0 && o.value == 1);
             } else
                 CHECK(m.type == RG_MSG_PING);
             rg_net_msg_done(a, &m);
@@ -167,7 +241,7 @@ static int t_loopback(void)
     rg_net_sock *a2 = rg_net_sock_accept(l, 3000, err, sizeof err);
     CHECK(c && a2);
     if (c && a2) {
-        uint8_t bad2[12] = {RG_MSG_HASH, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4};
+        uint8_t bad2[12] = {RG_MSG_MATCH, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4};
         rg_net_sock_send(a2, bad2, sizeof bad2);
         perr = 0;
         for (int k = 0; k < 200 && !perr; k++) {
@@ -221,7 +295,7 @@ int main(int argc, char **argv)
     if (argc < 2) return 2;
     int r = -1;
     if (!strcmp(argv[1], "frames")) r = t_frames();
-    else if (!strcmp(argv[1], "stream")) r = t_stream();
+    else if (!strcmp(argv[1], "messages")) r = t_messages();
     else if (!strcmp(argv[1], "address")) r = t_address();
     else if (!strcmp(argv[1], "loopback")) r = t_loopback();
     if (r < 0) {

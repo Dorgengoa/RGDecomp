@@ -3,7 +3,10 @@
  * (EventCameraCmdShake*); below 100 % the offset they recorded this frame is scaled
  * out of this draw-only copy (eye +0x50, look-at +0x60) before it is drawn; 100 % = the
  * generated body.  The step lives in rg_aspect.c (rg_event_shake_unscale_draw_copy) so this
- * unit's virtual-call sites stay retail's (ctest devirt.verify) */
+ * unit's virtual-call sites stay retail's (ctest devirt.verify).
+ * Free camera (docs/INPUT.md "Free camera"): on a free-camera frame rg_freecam_draw_copy
+ * (src/game/rg_freecam.c) gives the same draw-only copy the free pose (no shake step) and
+ * rg_freecam_fov scales the view angle; the live camera object is never written */
 /* rgp:protos */
 #line 1
 /* PARKED, 163/163 words, 48 bad -- ALL of it is the FPR<->member
@@ -14,6 +17,8 @@
    `x=dx; y=dy; z=dz; w=dw;`.  Out of round trips. */
 #include "types.h"
 extern "C" void rg_event_shake_unscale_draw_copy(void *cam);   /* rg_aspect.c */
+extern "C" int rg_freecam_draw_copy(void *cam);                 /* src/game/rg_freecam.c */
+extern "C" float rg_freecam_fov(float a);                       /* src/game/rg_freecam.c */
 
 /* jalr $25 == a C++ VIRTUAL call.  Slot byte offset = 8 + 4*index,
    because mwcc's vtable carries two leading words. */
@@ -133,9 +138,10 @@ extern "C" void TaskUpdateDrawInfo_2f6ff0(void)
         w.f254 = cam->f254;
         w.f258 = cam->f258;
         rg_event_shake_unscale_draw_copy(&w);   /* rg_aspect.c: no vcall site here (devirt.verify) */
+        if (rg_freecam_draw_copy(&w) == 0)   /* free camera: no vcall site here (devirt.verify) */
         CameraShakeApply_3056b0(cam, &w, 0, 0);
         CameraSetViewFromCameraBase_142dd0(dl, &w, 0, 0);
-        ViewSetProjectionBasic_143180(dl, (D_0047D1FC * ((CCam *)&w)->v2()) / 180.0f, 1.0f,
+        ViewSetProjectionBasic_143180(dl, rg_freecam_fov((D_0047D1FC * ((CCam *)&w)->v2()) / 180.0f), 1.0f,
                      (f32)60000, 0.75f);
         DrawListAddCameraMatrixPacket_1481b0(dl);
     }

@@ -93,12 +93,13 @@ int bt_ovr_l5math(void)
     BT_FBITS(fails, r.m[14], -0.375f);
     BT_FBITS(fails, r.m[15], 1.0f);
 
-    /* projective divide: 1/3 through vdiv truncates (0x3EAAAAAA, IEEE would
-       round up to 0x3EAAAAAB) */
+    /* projective divide: 1/3 through vdiv.  (emufinal fold) the override is plain math with the native float
+       rules (port/vmath.h, the rules the run hash was recorded with): IEEE rounding, 0x3EAAAAAB (the VU
+       model's oracle mode truncated to 0x3EAAAAAA) */
     MtxIdentity_13d2e0(&m);
     bt_set(&a, 1, 2, 1, 3);
     MtxProjectPoint_13c8c0(&p, &m, &a);
-    BT_FBITS(fails, p.v[0], bt_u2f(0x3EAAAAAAu));
+    BT_FBITS(fails, p.v[0], bt_u2f(0x3EAAAAABu));
     BT_FBITS(fails, p.v[3], 3.0f);
 
     /* two points through translate(1,2,3) */

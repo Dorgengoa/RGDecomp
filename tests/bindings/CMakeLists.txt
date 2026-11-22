@@ -49,7 +49,9 @@ foreach(v IN ITEMS pass wrong)
     ${RG_BT_DIR}/test_sce_vu0.c
     ${RG_BT_DIR}/test_crt.c
     ${RG_BT_DIR}/platform_host.c)
-  target_include_directories(${t} PRIVATE ${RG_BT_DIR} ${CMAKE_CURRENT_BINARY_DIR}/gen)
+  # (emufinal fold) the VU0 model headers (test / oracle only): test_sce_vu0.c checks libvu0 on the model
+  target_include_directories(${t} PRIVATE ${RG_BT_DIR} ${CMAKE_CURRENT_BINARY_DIR}/gen
+    ${CMAKE_SOURCE_DIR}/src/sce/vu0/model)
   # platform_host.c: kernel HLE + hwbus (GS/DMAC/VIF) for the handler lane,
   # the VU interpreter + retail ELF reader for the vcallms lane
   target_link_libraries(${t} PRIVATE rg_sce_vu0_oracle rg_crt rg_sce_kernel rg_ps2_hwbus

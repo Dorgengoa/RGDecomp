@@ -127,6 +127,13 @@ uint to_stored(uint psm, uint4 c)
     return v;
 }
 
+#ifdef GS_STORE
+// (gsm stage B) the native device's store: every read through its writers (gs_store.hlsli)
+#if defined(GS_MEM_RW) && !defined(GS_STORE_RW)
+#define GS_STORE_RW 1
+#endif
+#include "gs_store.hlsli"
+#else
 #ifndef GS_MEM_RW
 ByteAddressBuffer g_mem : register(t0);
 #else
@@ -134,6 +141,7 @@ RWByteAddressBuffer g_mem : register(u0);
 #endif
 
 uint mem_rd32(uint a) { return g_mem.Load(a & 0x3FFFFC); }
+#endif
 
 // Raw pixel bits (gs_mem.c gs_read_pixel)
 uint gs_read_pixel(uint psm, uint bp, uint bw, uint x, uint y)

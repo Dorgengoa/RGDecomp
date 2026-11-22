@@ -8,12 +8,14 @@
  * violation hooks and the run-control part of the config.  The game-visible config
  * (VBlank line and enable, EIE model) must be equal, else the load is refused. */
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "rg_nk_internal.h"
 #include "ps2k_ss.h"
 
-#define NKSS_MAGIC 0x314B4E4Eu /* "NNK1": not loadable into the HLE ("KSS1") or back */
+#define NKSS_MAGIC 0x334B4E4Eu /* "NNK3" (emufinal: the native loop only, no T0..T3 model; "NNK1" / "NNK2"
+                                 * states are refused with a message): not loadable into the HLE ("KSS1") or back */
 
 typedef struct nkss_hdr {
     uint32_t magic;
@@ -40,6 +42,22 @@ int ps2k_ss_load(const void *buf, size_t n)
     if (n != ps2k_ss_size() || NK.cur || NK.in_handler || !NK.inited)
         return -1;
     memcpy(&h, buf, sizeof h);
+    if ((h.magic & 0xFFFFFFu) == 0x4B4E4Eu && h.magic != NKSS_MAGIC) {
+        static int told;
+        if (!told++)
+            fprintf(stderr, "save state: kernel table \"NNK%c\" from an older build cannot be loaded "
+                            "(this build: NNK3, the native game loop); make a new state (memory-card saves "
+                            "are unaffected)\n", (char)(h.magic >> 24));
+        return -1;
+    }
+    if (h.magic == NKSS_MAGIC && h.bytes != sizeof(nkstate)) {
+        static int told_size;
+        if (!told_size++)
+            fprintf(stderr, "save state: kernel table of %u bytes from another build (this build: %u; "
+                            "an earlier emufinal build had a larger table); make a new state (memory-card saves "
+                            "are unaffected)\n", (unsigned)h.bytes, (unsigned)sizeof(nkstate));
+        return -1;
+    }
     if (h.magic != NKSS_MAGIC || h.bytes != sizeof(nkstate) || !h.fiber_arena || !ps2k_fiber_arena_on())
         return -1;
     const nkstate *s = (const nkstate *)((const uint8_t *)buf + sizeof h);
@@ -52,9 +70,10 @@ int ps2k_ss_load(const void *buf, size_t n)
     ps2k_pacing_fn pacing = NK.pacing;
     void *pacing_user = NK.pacing_user;
     nkobserver obs[PS2K_MAX_OBSERVERS];
-    nkdevice dev[PS2K_MAX_DEVICES];
-    int nobs = NK.nobs, ndev = NK.ndev, next_glue_id = NK.next_glue_id;
+    int nobs = NK.nobs, next_glue_id = NK.next_glue_id;
     memcpy(obs, NK.obs, sizeof obs);
+    nkdevice dev[PS2K_MAX_DEVICES];
+    int ndev = NK.ndev;
     memcpy(dev, NK.dev, sizeof dev);
     ps2k_trace_fn trace_hook = NK.trace_hook;
     void *trace_user = NK.trace_user;
@@ -69,16 +88,16 @@ int ps2k_ss_load(const void *buf, size_t n)
     NK.pacing = pacing;
     NK.pacing_user = pacing_user;
     memcpy(NK.obs, obs, sizeof obs);
-    memcpy(NK.dev, dev, sizeof dev);
     NK.nobs = nobs;
+    memcpy(NK.dev, dev, sizeof dev);
     NK.ndev = ndev;
+    NK.in_device_poll = 0;
     NK.next_glue_id = next_glue_id;
     NK.trace_hook = trace_hook;
     NK.trace_user = trace_user;
     NK.violation = violation;
     NK.cur = NULL;
     NK.in_handler = 0;
-    NK.in_device_poll = 0;
     NK.in_step = 0;
     return sched ? 0 : -1;
 }

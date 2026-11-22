@@ -54,6 +54,7 @@ void gpu_gfx_from_settings(gpu_gfx *g, const struct rg_settings *s)
     if (g->enh.tex_dump && has(s, "graphics.texture_dump_movies") && rg_settings_get_bool(s, "graphics.texture_dump_movies"))
         g->enh.tex_dump = 2;   /* (movie frames dumped too) */
     if (has(s, "graphics.texture_replace")) g->enh.tex_replace = rg_settings_get_bool(s, "graphics.texture_replace");
+    if (has(s, "graphics.pipeline")) g->enh.direct = rg_settings_get_enum(s, "graphics.pipeline") == 1;   /* exact, direct */
     if (has(s, "accessibility.flashing")) g->enh.flash = rg_settings_get_enum(s, "accessibility.flashing");
     if (has(s, "graphics.shadow_res")) g->enh.shadow_res = rg_settings_get_enum(s, "graphics.shadow_res") == 1;
     if (has(s, "graphics.rt_char_shadows")) g->enh.rt_char_shadows = rg_settings_get_enum(s, "graphics.rt_char_shadows");   /* (rtnext) */

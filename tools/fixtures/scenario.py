@@ -128,12 +128,18 @@ ZONE_CARDS = {
 # (chapters 1-13, by fixed id); 'post' = chapter-14 rematches, ghost-ship EX, Alistia, area
 # masters; 'enemies' = one random-encounter group per ZONE_CARDS zone (enemy:GROUP)
 PROVE = ["Mark VIII Salamander", "Mud Whooper", "event:EV02-0150", "Jupis Robot", "Drill Rig", "Libra King",
-         "Sand Kraken", "Albioth", "Valkog", "Gokilla", "enemy:Cactugus"]
+         "Sand Kraken", "Albioth", "Valkog", "Gokilla", "enemy:Cactugus", "travel:UP"]
+# travel:KEYS = planet travel through the Dorgenark's galaxy map (tools/fixtures/travelprove.py,
+# lane travel 2026-11-17): ch06_vedan card on the docked ship's bridge, helm, KEYS on the map
+# (UP = Vedan -> Zerard), "Yes"; PASS = the party arrives on another planet in field control
+TRAVEL = ["travel:UP"]
 
 
 def prove_set(name):
     if name == "default":
         return list(PROVE)
+    if name == "travel":
+        return list(TRAVEL)
     rs = [r for r in rows() if r["kind"] == "boss"]
     if name == "story":
         rs = [r for r in rs if r["chapter"].isdigit() and int(r["chapter"]) <= 13]
@@ -152,7 +158,7 @@ def prove_set(name):
             if g:
                 out.append(f"enemy:{g[0]}")
         return out
-    raise SystemExit(f"scenario: no proving set {name!r} (default, story, post, enemies)")
+    raise SystemExit(f"scenario: no proving set {name!r} (default, story, post, enemies, travel)")
 
 
 def mem_wait(gb=12.0, poll=30, limit=3600):
@@ -728,6 +734,18 @@ def prove_row(r):
             "|".join(r.get("found") or []), r.get("wall_s"), r.get("why", "")]
 
 
+def run_travel(t, exe, out):
+    """A travel:KEYS prove point (tools/fixtures/travelprove.py; its card and runs in OUT)."""
+    import json
+    import travelprove
+    t0 = time.time()
+    travelprove.main(["--exe", str(exe), "--out", str(out), "--keys", t.split(":", 1)[1] or "UP",
+                      "--allow-fixtures"])
+    j = json.loads((out / "travelprove.json").read_text(encoding="utf-8"))
+    return {"verdict": j["verdict"], "control": j.get("control"), "section": 6030,
+            "wall_s": round(time.time() - t0), "why": j.get("why", "")}
+
+
 def cmd_prove(a):
     """Run a proving set serially (one rg-game at a time, free commit > 12 GB before each),
     rewriting OUT/prove.tsv after every target; --resume keeps the PASS rows of an earlier
@@ -755,7 +773,10 @@ def cmd_prove(a):
             continue
         mem_wait(a.min_commit_gb)
         try:
-            r = run(t, a.exe, out / card_name("t", t), quiet=False)
+            if t.startswith("travel:"):
+                r = run_travel(t, a.exe, out / card_name("t", t))
+            else:
+                r = run(t, a.exe, out / card_name("t", t), quiet=False)
         except SystemExit as e:   # make_card / resolve refusals: a tool cause, recorded
             r = {"target": t, "verdict": "FAIL", "why": f"tool: {e}"}
         except Exception as e:   # noqa: BLE001 -- keep the batch going, record the cause
@@ -818,7 +839,7 @@ def main(argv=None):
     pv.add_argument("--exe", default=str(fxlib.exe_path()))
     pv.add_argument("--out")
     pv.add_argument("--only", nargs="*")
-    pv.add_argument("--set", nargs="*", default=["default"], help="default | story | post | enemies (several = in order)")
+    pv.add_argument("--set", nargs="*", default=["default"], help="default | story | post | enemies | travel (several = in order)")
     pv.add_argument("--resume", action="store_true", help="keep the rows of an earlier OUT/prove.tsv")
     pv.add_argument("--retry-fail", action="store_true", help="with --resume: run the FAIL rows again")
     pv.add_argument("--min-commit-gb", type=float, default=12.0)

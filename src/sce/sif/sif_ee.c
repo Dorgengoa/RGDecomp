@@ -13,7 +13,6 @@
 #include "sif_internal.h"
 
 /* ---- boot and kernel wiring --------------------------------------------------- */
-#if RG_IOP_ORACLE /* RG_NATIVE_ONLY: no SIF boot, no SIF0 handler (docs/NATIVE-ONLY.md) */
 static struct {
     int booted;
     int use_kernel;
@@ -127,7 +126,6 @@ void sif_ee_wait_idle(void)
         ps2k_charge(due - now);
     ps2k_poll();
 }
-#endif /* RG_IOP_ORACLE */
 
 /* ---- RG_IOP=native (docs/NATIVE-IOP.md) ---------------------------------------------- *
  * No IOP exists: registers read as a booted IOP (SMFLAG = SIFINIT|CMDINIT|BOOTEND, as the
@@ -177,15 +175,8 @@ uint32_t sif_native_reg_set(uint32_t reg, uint32_t v)
     return old;
 }
 
-#if !RG_IOP_ORACLE
-/* Native-only build: the HW SIF registers src/ps2/hwbus maps (0 accesses on the golden
- * route) answer from the native shadow above instead of the SIF HLE's register file. */
-uint32_t sif_reg_get(uint32_t reg) { return sif_native_reg_get(reg); }
-uint32_t sif_reg_set(uint32_t reg, uint32_t v) { return sif_native_reg_set(reg, v); }
-#endif
 
 /* ---- sifcmd ------------------------------------------------------------------------ */
-#if RG_IOP_ORACLE
 #define MAX_EE_CMD 32
 static struct {
     unsigned int cid;
@@ -199,10 +190,8 @@ void sceSifInitCmd(void)
     RG_IOP_API("sceSifInitCmd");
     if (rg_iop_native())
         return;
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     B.cmd_inited = 1;
-#endif
 }
 
 void sceSifExitCmd(void)
@@ -210,13 +199,11 @@ void sceSifExitCmd(void)
     RG_IOP_API("sceSifExitCmd");
     if (rg_iop_native())
         return;
-#if RG_IOP_ORACLE
     if (B.dmac_handler > 0) {
         ps2k_remove_dmac_handler(DMAC_CH_SIF0, B.dmac_handler);
         B.dmac_handler = 0;
     }
     B.cmd_inited = 0;
-#endif
 }
 
 static void ee_cmd_bridge(uint32_t cid, const void *pkt, uint32_t size, void *user)
@@ -229,14 +216,12 @@ static void ee_cmd_bridge(uint32_t cid, const void *pkt, uint32_t size, void *us
             return;
         }
 }
-#endif
 
 void sceSifAddCmdHandler(unsigned int cid, sceSifCmdHandler handler, void *data)
 {
     RG_IOP_API("sceSifAddCmdHandler");
     if (rg_iop_native())
         return; /* no IOP sends commands */
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     int i;
     for (i = 0; i < g_ncmd; i++)
@@ -251,9 +236,6 @@ void sceSifAddCmdHandler(unsigned int cid, sceSifCmdHandler handler, void *data)
     g_cmd[i].fn = handler;
     g_cmd[i].data = data;
     sif_ee_cmd_set(cid, ee_cmd_bridge, NULL);
-#else
-    (void)cid, (void)handler, (void)data;
-#endif
 }
 
 void sceSifRemoveCmdHandler(unsigned int cid)
@@ -261,16 +243,12 @@ void sceSifRemoveCmdHandler(unsigned int cid)
     RG_IOP_API("sceSifRemoveCmdHandler");
     if (rg_iop_native())
         return;
-#if RG_IOP_ORACLE
     for (int i = 0; i < g_ncmd; i++)
         if (g_cmd[i].cid == cid) {
             g_cmd[i] = g_cmd[--g_ncmd];
             break;
         }
     sif_ee_cmd_set(cid, NULL, NULL);
-#else
-    (void)cid;
-#endif
 }
 
 unsigned int sceSifSendCmd(unsigned int cid, void *packet, int packet_size, void *src_extra, void *dest_extra,
@@ -282,11 +260,9 @@ unsigned int sceSifSendCmd(unsigned int cid, void *packet, int packet_size, void
         (void)packet, (void)packet_size, (void)src_extra, (void)dest_extra, (void)size_extra;
         return 0;
     }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     return sif_ee_send_cmd(cid, packet, (uint32_t)packet_size, src_extra, (uint32_t)(uintptr_t)dest_extra,
                            (uint32_t)size_extra);
-#endif
 }
 
 unsigned int isceSifSendCmd(unsigned int cid, void *packet, int packet_size, void *src_extra, void *dest_extra,
@@ -319,10 +295,8 @@ unsigned int sceSifSetDma(sceSifDmaData *sdd, int len)
         (void)sdd;
         return 1;
     }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     return sif1_dma((const sif_dma_xfer *)sdd, len);
-#endif
 }
 unsigned int isceSifSetDma(sceSifDmaData *sdd, int len) { return sceSifSetDma(sdd, len); }
 
@@ -350,7 +324,6 @@ int sceSifSetReg(unsigned int reg, int value)
 }
 
 /* ---- sifrpc: client ---------------------------------------------------------------- */
-#if RG_IOP_ORACLE
 #define MAX_CLIENTS 64
 static struct {
     sceSifClientData *cd;
@@ -378,7 +351,6 @@ static int cli_slot(sceSifClientData *cd)
     g_cli[g_ncli].ticket = 0;
     return g_ncli++;
 }
-#endif
 
 void sceSifInitRpc(unsigned int mode)
 {
@@ -404,7 +376,6 @@ int sceSifBindRpc(sceSifClientData *cd, unsigned int sid, unsigned int mode)
         cd->serve = &N.serve;
         return 0;
     }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     uint32_t token;
     memset(cd, 0, sizeof *cd);
@@ -422,10 +393,8 @@ int sceSifBindRpc(sceSifClientData *cd, unsigned int sid, unsigned int mode)
     }
     cli_slot(cd);
     return 0;
-#endif
 }
 
-#if RG_IOP_ORACLE
 typedef struct call_wait {
     sceSifEndFunc end;
     void *para;
@@ -468,7 +437,6 @@ int sif_ee_rpc_sync(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize
     }
     return t ? 0 : -1;
 }
-#endif /* RG_IOP_ORACLE */
 
 int sceSifCallRpc(sceSifClientData *cd, unsigned int fno, unsigned int mode, void *send, int ssize, void *recv,
                   int rsize, sceSifEndFunc end, void *endpara)
@@ -489,7 +457,6 @@ int sceSifCallRpc(sceSifClientData *cd, unsigned int fno, unsigned int mode, voi
             end(endpara);
         return 0;
     }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     if (!cd)
         return -1;
@@ -530,7 +497,6 @@ int sceSifCallRpc(sceSifClientData *cd, unsigned int fno, unsigned int mode, voi
             sif_ee_wait_idle();
     }
     return 0;
-#endif
 }
 
 int sceSifCheckStatRpc(sceSifRpcData *rd)
@@ -539,17 +505,14 @@ int sceSifCheckStatRpc(sceSifRpcData *rd)
     (void)rd;
     if (rg_iop_native())
         return 0;
-#if RG_IOP_ORACLE
     sceSifClientData *cd = (sceSifClientData *)rd; /* rpcd is the first member */
     for (int i = 0; i < g_ncli; i++)
         if (g_cli[i].cd == cd)
             return sif_rpc_busy(g_cli[i].ticket);
     return 0;
-#endif
 }
 
 /* ---- sifrpc: EE-side servers -------------------------------------------------------- */
-#if RG_IOP_ORACLE
 typedef struct ee_req {
     sceSifServeData *sd;
     uint32_t fno, size;
@@ -559,7 +522,6 @@ typedef struct ee_req {
 
 static sceSifQueueData * SCE_P32 g_queues;
 static ee_req *g_req_head, *g_req_tail;
-#endif
 
 void sceSifSetRpcQueue(sceSifQueueData *qd, int thread_id)
 {
@@ -569,16 +531,13 @@ void sceSifSetRpcQueue(sceSifQueueData *qd, int thread_id)
         qd->key = thread_id;
         return; /* no IOP calls the EE */
     }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     memset(qd, 0, sizeof *qd);
     qd->key = thread_id;
     qd->next = g_queues;
     g_queues = qd;
-#endif
 }
 
-#if RG_IOP_ORACLE
 static void ee_sink(uint32_t sid, uint32_t fno, const void *data, uint32_t size, void *user)
 {
     (void)sid;
@@ -600,7 +559,6 @@ static void ee_sink(uint32_t sid, uint32_t fno, const void *data, uint32_t size,
     if (sd->base && sd->base->key > 0)
         ps2k_wakeup_thread(sd->base->key, ps2k_in_handler());
 }
-#endif
 
 void sceSifRegisterRpc(sceSifServeData *sd, unsigned int sid, sceSifRpcFunc func, void *buff, sceSifRpcFunc cfunc,
                        void *cbuff, sceSifQueueData *qd)
@@ -611,7 +569,6 @@ void sceSifRegisterRpc(sceSifServeData *sd, unsigned int sid, sceSifRpcFunc func
         (void)sd, (void)func, (void)buff, (void)cfunc, (void)cbuff, (void)qd;
         return;
     }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     memset(sd, 0, sizeof *sd);
     sd->command = sid;
@@ -627,7 +584,6 @@ void sceSifRegisterRpc(sceSifServeData *sd, unsigned int sid, sceSifRpcFunc func
         *pp = sd;
     }
     sif_ee_server_attach(sid, ee_sink, sd);
-#endif
 }
 
 sceSifServeData *sceSifRemoveRpc(sceSifServeData *sd, sceSifQueueData *qd)
@@ -636,7 +592,6 @@ sceSifServeData *sceSifRemoveRpc(sceSifServeData *sd, sceSifQueueData *qd)
     (void)qd;
     if (rg_iop_native())
         return sd;
-#if RG_IOP_ORACLE
     if (qd) {
         for (sceSifServeData * SCE_P32 *pp = &qd->link; *pp; pp = &(*pp)->link)
             if (*pp == sd) {
@@ -646,7 +601,6 @@ sceSifServeData *sceSifRemoveRpc(sceSifServeData *sd, sceSifQueueData *qd)
     }
     sif_ee_server_detach(sd->command);
     return sd;
-#endif
 }
 
 sceSifQueueData *sceSifRemoveRpcQueue(sceSifQueueData *qd)
@@ -654,14 +608,12 @@ sceSifQueueData *sceSifRemoveRpcQueue(sceSifQueueData *qd)
     RG_IOP_API("sceSifRemoveRpcQueue");
     if (rg_iop_native())
         return qd;
-#if RG_IOP_ORACLE
     for (sceSifQueueData * SCE_P32 *pp = &g_queues; *pp; pp = &(*pp)->next)
         if (*pp == qd) {
             *pp = qd->next;
             return qd;
         }
     return NULL;
-#endif
 }
 
 sceSifServeData *sceSifGetNextRequest(sceSifQueueData *qd)
@@ -670,7 +622,6 @@ sceSifServeData *sceSifGetNextRequest(sceSifQueueData *qd)
     (void)qd;
     if (rg_iop_native())
         return NULL;
-#if RG_IOP_ORACLE
     ee_req *prev = NULL;
     for (ee_req *r = g_req_head; r; prev = r, r = r->next) {
         if (r->sd->base != qd)
@@ -692,7 +643,6 @@ sceSifServeData *sceSifGetNextRequest(sceSifQueueData *qd)
     }
     qd->active = 0;
     return NULL;
-#endif
 }
 
 void sceSifExecRequest(sceSifServeData *sd)
@@ -701,10 +651,8 @@ void sceSifExecRequest(sceSifServeData *sd)
     (void)sd;
     if (rg_iop_native())
         return;
-#if RG_IOP_ORACLE
     if (sd->func)
         ((sceSifRpcFunc)sd->func)(sd->fno, sd->buff, sd->size); /* the IOP side ignores EE replies here */
-#endif
 }
 
 void sceSifRpcLoop(sceSifQueueData *qd)
@@ -718,21 +666,15 @@ void sceSifRpcLoop(sceSifQueueData *qd)
 }
 
 /* ---- iopheap --------------------------------------------------------------------------- */
-#if RG_IOP_ORACLE
 static int g_heap_bound;
-#endif
 
 int sceSifInitIopHeap(void)
 {
     RG_IOP_API("sceSifInitIopHeap");
-    if (rg_iop_native())
-        return 0;
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     uint32_t tok;
     g_heap_bound = sif_rpc_bind(0x80000003u, &tok) == 0;
     return g_heap_bound ? 0 : -1;
-#endif
 }
 
 static uint32_t heap_rpc(uint32_t fno, uint32_t a0)
@@ -749,14 +691,12 @@ static uint32_t heap_rpc(uint32_t fno, uint32_t a0)
         default: return 0;
         }
     }
-#if RG_IOP_ORACLE
     if (!g_heap_bound && sceSifInitIopHeap() < 0)
         return 0;
     uint32_t send[4] = {a0, 0, 0, 0}, recv[4] = {0, 0, 0, 0};
     if (sif_ee_rpc_sync(0x80000003u, fno, send, 4, recv, 4) < 0)
         return 0;
     return recv[0];
-#endif
 }
 
 void *sceSifAllocIopHeap(unsigned int size) { RG_IOP_API("sceSifAllocIopHeap"); return (void *)(uintptr_t)heap_rpc(1, size); }
@@ -774,33 +714,18 @@ unsigned int sceSifQueryMaxFreeMemSize(void) { RG_IOP_API("sceSifQueryMaxFreeMem
 unsigned int sceSifQueryTotalFreeMemSize(void) { RG_IOP_API("sceSifQueryTotalFreeMemSize"); return heap_rpc(7, 0); }
 
 /* ---- loadfile / iopcontrol ---------------------------------------------------------------- */
-#if RG_IOP_ORACLE
 static int g_lf_bound;
-#endif
 
 int sceSifLoadFileReset(void)
 {
     RG_IOP_API("sceSifLoadFileReset");
-#if RG_IOP_ORACLE
     g_lf_bound = 0;
-#endif
     return 0;
 }
 
 int sceSifLoadStartModule(const char *path, int argsz, const char *args, int *result)
 {
     RG_IOP_API("sceSifLoadStartModule");
-    if (rg_iop_native()) {
-        /* nothing to load: the game's modules are native services (fileio, pad,
-         * card, sound).  Ids 1.. and start result 0, as the HLE's LOADFILE. */
-        (void)path;
-        (void)argsz;
-        (void)args;
-        if (result)
-            *result = 0;
-        return ++N.modules;
-    }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     if (!g_lf_bound) {
         uint32_t tok;
@@ -827,7 +752,6 @@ int sceSifLoadStartModule(const char *path, int argsz, const char *args, int *re
     if (result)
         *result = rep[1];
     return rep[0];
-#endif
 }
 
 int sceSifLoadModule(const char *path, int argsz, const char *args)
@@ -839,12 +763,6 @@ int sceSifResetIop(const char *arg, int mode)
 {
     RG_IOP_API("sceSifResetIop");
     (void)mode;
-    if (rg_iop_native()) {
-        (void)arg;
-        N.modules = 0;
-        return 1; /* no IOP to reboot */
-    }
-#if RG_IOP_ORACLE
     sif_ee_ensure_boot();
     sif_iop_reboot(arg);
     /* bindings and in-flight calls do not survive an IOP reboot */
@@ -854,7 +772,6 @@ int sceSifResetIop(const char *arg, int mode)
     fio_reset_client();
     sdr_reset();
     return 1;
-#endif
 }
 
 int sceSifRebootIop(const char *img) { RG_IOP_API("sceSifRebootIop"); return sceSifResetIop(img, 0); }
@@ -862,9 +779,6 @@ int sceSifRebootIop(const char *img) { RG_IOP_API("sceSifRebootIop"); return sce
 int sceSifSyncIop(void)
 {
     RG_IOP_API("sceSifSyncIop");
-    if (rg_iop_native())
-        return 1;
-#if RG_IOP_ORACLE
     if (sif_iop_booted())
         return 1;
     /* The game spins `while (!sceSifSyncIop());` with no kernel call: move time to
@@ -873,7 +787,6 @@ int sceSifSyncIop(void)
     if (!B.use_kernel)
         sif_advance(sif_next_due() == UINT64_MAX ? 0 : sif_next_due() - sif_now());
     return sif_iop_booted();
-#endif
 }
 
 int sceSifIsAliveIop(void)

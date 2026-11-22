@@ -5,6 +5,7 @@
 #include "gs_test_util.h"
 #include "vu.h"
 #include "vif.h"
+#include "gs_sink.h"
 
 static const vu_gif_sink_fn k_vu_sink = gs_vu1_gif_sink;
 static const vif_gif_sink_fn k_vif_sink = gs_vif1_gif_sink;

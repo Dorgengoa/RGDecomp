@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* Game memory the walkers read in place; poison mode (nr_mem.h). */
+/* Game memory the renderer reads in place (nr_mem.h). */
 #include "nr_mem.h"
 
 #include <stdlib.h>
@@ -10,13 +10,8 @@
 #include <windows.h>
 #endif
 
-int g_nr_poison_mode;   /* set by nr_poison_mode() (first frame begin); 0 before */
 static volatile long g_epoch = 1;
-static struct {
-    uint64_t rejected, queries, poisoned_qw, hits;
-    uint32_t first_a;
-    char first_who[24];
-} g_ms;
+static struct { uint64_t rejected, queries; } g_ms;
 
 #ifdef _WIN32
 /* per thread: the readable regions seen since the last frame (memory freed in between is
@@ -101,57 +96,9 @@ void nr_game_mem_frame(void)
 #endif
 }
 
-int nr_poison_mode(void)
-{
-    static int m = -1;
-    if (m < 0) {
-        const char *e = getenv("RG_NR_POISON");
-        m = e && e[0] ? atoi(e) : 0;
-        if (m < 0) m = 0;
-        g_nr_poison_mode = m;
-        if (m) fprintf(stderr, "native render: RG_NR_POISON=%d: dead frame packet stacks are poisoned (diagnostic run)\n", m);
-    }
-    return m;
-}
-
-void nr_poison_stack(uint32_t base, uint32_t qwords)
-{
-    static const uint32_t q[4] = { NR_POISON_W0, NR_POISON_W1, NR_POISON_W2, NR_POISON_W3 };
-    uint8_t *p;
-    uint32_t i;
-    if (!nr_poison_mode() || !qwords || !nr_game_ptr(base, qwords * 16u)) return;
-    p = (uint8_t *)(uintptr_t)base;
-    for (i = 0; i < qwords; i++) memcpy(p + i * 16u, q, 16);
-    g_ms.poisoned_qw += qwords;
-}
-
-int nr_poisoned(const uint8_t *p, const char *who, uint32_t a)
-{
-    uint32_t w[4];
-    memcpy(w, p, 16);
-    if (w[0] != NR_POISON_W0 || w[1] != NR_POISON_W1 || w[2] != NR_POISON_W2 || w[3] != NR_POISON_W3) return 0;
-    if (++g_ms.hits <= 16)
-        fprintf(stderr, "nr: POISON: %s read a dead packet at %08X (a pointer into a frame packet stack "
-                        "the game has reset; docs/NATIVE-RENDER.md \"Remembered packets\")\n", who, a);
-    if (g_ms.hits == 1) {
-        g_ms.first_a = a;
-        strncpy(g_ms.first_who, who, sizeof g_ms.first_who - 1);
-    }
-    if (g_nr_poison_mode >= 2) {
-        fprintf(stderr, "nr: POISON: RG_NR_POISON=2: abort\n");
-        fflush(stderr);
-        abort();
-    }
-    return 1;
-}
-
 void nr_mem_stats(FILE *f)
 {
-    if (!f) return;
-    if (g_ms.rejected || g_nr_poison_mode || g_ms.queries)
-        fprintf(f, "native render game memory: %llu walker reads refused (not readable memory), %llu region queries; "
-                   "poison mode %d: %llu qwords poisoned, %llu poisoned reads%s%s%s\n",
-                (unsigned long long)g_ms.rejected, (unsigned long long)g_ms.queries, g_nr_poison_mode,
-                (unsigned long long)g_ms.poisoned_qw, (unsigned long long)g_ms.hits,
-                g_ms.hits ? " (first: " : "", g_ms.hits ? g_ms.first_who : "", g_ms.hits ? ")" : "");
+    if (!f || !(g_ms.rejected || g_ms.queries)) return;
+    fprintf(f, "native render game memory: %llu asset reads refused (not readable memory), %llu region queries\n",
+            (unsigned long long)g_ms.rejected, (unsigned long long)g_ms.queries);
 }

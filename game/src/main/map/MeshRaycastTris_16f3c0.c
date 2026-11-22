@@ -28,7 +28,7 @@ typedef struct {
 /*rgp*/
 /*rgp*/
 
-s32 MeshRaycastTris_16f3c0(Mesh *mesh, Vec4 *p0, Vec4 *p1, Vec4 *out, s32 nearest, s32 mask) { RG_VU0_FRAME;
+s32 MeshRaycastTris_16f3c0(Mesh *mesh, Vec4 *p0, Vec4 *p1, Vec4 *out, s32 nearest, s32 mask) { 
     s32 have;
     s32 n;
     s32 i;

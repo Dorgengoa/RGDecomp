@@ -77,8 +77,8 @@ void MovieOpen_1d5cf0(u8 *self, s32 arg1, s32 arg2, s32 *heaps, s32 arg4, s32 ar
     /* the same allocations as retail, so the scene heaps are laid out identically; the
      * ViBuf / tag / MPEG-work blocks are simply unused now */
     F(u32, 4) = MemStackAllocAligned64_14da10(heaps[0], VoBufDataSize_1d5630() / 16);
-    F(u32, 8) = MemStackAllocAligned64_14da10(heaps[1], ViBufDataSize_1d5620() / 16);
-    F(u32, 0xC) = MemStackAllocAligned64_14da10(heaps[2], ViBufTagSize_1d5610() / 16);
+    F(u32, 8) = MemStackAllocAligned64_14da10(heaps[1], 0x80000 / 16); /* the retail ViBuf data size (0x80000) */
+    F(u32, 0xC) = MemStackAllocAligned64_14da10(heaps[2], 0x1010 / 16); /* the retail ViBuf tag size (0x1010) */
     F(u32, 0x10) = MemStackAllocAligned64_14da10(heaps[3], MpegWorkSize_1d55e0(self, D_004817CC, D_004817D0) / 16 + 4);
     D_004817AC = MemStackAllocAligned64_14da10(heaps[4], MovieReadBufSize_1d55d0() / 16);
     D_004B3364[0] = 0xA0000;

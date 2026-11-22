@@ -69,26 +69,11 @@ add_executable(rg-game EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/src/game/rg_game_ss.c
   ${CMAKE_SOURCE_DIR}/src/game/rg_invsort_tab.c   # item sort ranks (tools/census/invsort_census.py)
   ${CMAKE_SOURCE_DIR}/src/game/rg_froglog_tab.c   # Frog Log order ranks (tools/census/froglog_census.py)
-  ${CMAKE_SOURCE_DIR}/src/game/rg_insnet.c       # online Insectron versus session (lane insnet)
+  ${CMAKE_SOURCE_DIR}/src/game/rg_insnet.c       # online Insectron versus session (lanes insnet, insnet2)
   ${CMAKE_SOURCE_DIR}/src/game/rg_insnet_ui.c    # online versus: the way in through INSMENU (lane insnet)
   ${CMAKE_SOURCE_DIR}/src/game/rg_textentry.c    # Ctrl+C / Ctrl+V in the game's text entry (lane insnet)
+  ${CMAKE_SOURCE_DIR}/src/game/rg_freecam.c      # free camera / photo mode (lane freecam, docs/INPUT.md)
   ${_rg_unbound} ${_rg_game_objs} ${_rg_game_gen})
-# online versus: the game build id both peers must share (game code identity, the same for every
-# arch): the generated manifest and every override, hashed at configure (src/game/rg_insnet.c)
-file(READ ${CMAKE_SOURCE_DIR}/game/MANIFEST.tsv _rg_insnet_id)
-string(REPLACE "\r" "" _rg_insnet_id "${_rg_insnet_id}")   # CRLF / LF checkouts agree
-string(SHA256 _rg_insnet_id "${_rg_insnet_id}")
-file(GLOB_RECURSE _rg_insnet_ovs RELATIVE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/overrides/*.c ${CMAKE_SOURCE_DIR}/overrides/*.cpp)
-list(SORT _rg_insnet_ovs)
-foreach(_f ${_rg_insnet_ovs})
-  file(READ ${CMAKE_SOURCE_DIR}/${_f} _h)
-  string(REPLACE "\r" "" _h "${_h}")
-  string(SHA256 _h "${_h}")
-  string(SHA256 _rg_insnet_id "${_rg_insnet_id}${_f}${_h}")
-endforeach()
-string(SUBSTRING "${_rg_insnet_id}" 0 16 _rg_insnet_id)
-set_source_files_properties(${CMAKE_SOURCE_DIR}/src/game/rg_insnet.c PROPERTIES
-  COMPILE_DEFINITIONS "RG_INSNET_BUILD=0x${_rg_insnet_id}ull")
 target_include_directories(rg-game PRIVATE
   ${CMAKE_SOURCE_DIR}/src/runtime ${CMAKE_SOURCE_DIR}/src/movie
   ${CMAKE_SOURCE_DIR}/src/ps2/overlay ${CMAKE_SOURCE_DIR}/src/trace
@@ -97,7 +82,7 @@ set(_rg_game_libs
   rg_runtime rg_movie_runtime rg_movie_game rg_movie
   rg_ps2_overlay_bind rg_ovl_arena rg_ps2_overlay
   rg_trace rg_trace_core
-  rg_sce_kernel rg_sce_cdvd rg_sce_graphics rg_sce_sif rg_sce_padmc rg_sce_vu0 rg_sce_mpeg
+  rg_sce_kernel rg_sce_cdvd rg_sce_graphics rg_sce_sif rg_sce_vu0   # (emufinal fold) no libpad / libmc / libmpeg
   rg_crt rg_vu0
   rg_ps2_hwbus rg_ps2_spin rg_ps2_kernel rg_ps2_cdvd rg_ps2_dmac rg_ps2_gs rg_ps2_vif rg_ps2_vu
   rg_ps2_sif rg_ps2_iop rg_ps2_iop_hle rg_ps2_padmc rg_ps2_sound rg_ps2_spu
@@ -175,6 +160,25 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(RG_GAME_FORCE_UNRESOLVED)
     target_link_options(rg-game PRIVATE "LINKER:--unresolved-symbols=ignore-all")
   endif()
+elseif(APPLE)
+  # The Windows options above, for a Mach-O link (ld64 / ld64.lld; docs/MACOS.md):
+  #  /MAP                -> -map <target>.map
+  #  /OPT:NOREF          -> nothing (ld64 strips dead code only with -dead_strip)
+  #  /OPT:NOICF          -> -no_deduplicate (ld64 folds identical functions by DEFAULT; the
+  #                         game compares function pointers)
+  #  /DYNAMICBASE:NO + the low image -> -no_pie -pagezero_size (cmake/toolchain-macos-x64.cmake)
+  target_link_options(rg-game PRIVATE "LINKER:-map,$<TARGET_PROPERTY:NAME>.map"
+    "LINKER:-no_deduplicate")
+  #  the data image in retail order: COFF / ELF sort it by the per-address section names; Mach-O
+  #  has one __DATA,__rgdata section, ordered by tools/macos/macho_stage.py's RGDATA.order
+  if(RG_X64_SRC AND EXISTS "${RG_X64_SRC}/RGDATA.order")
+    target_link_options(rg-game PRIVATE "LINKER:-order_file,${RG_X64_SRC}/RGDATA.order")
+  else()
+    message(FATAL_ERROR "macOS: ${RG_X64_SRC}/RGDATA.order missing: run tools/macos/macho_stage.py on the derived tree")
+  endif()
+  if(RG_GAME_FORCE_UNRESOLVED)
+    target_link_options(rg-game PRIVATE "LINKER:-undefined,dynamic_lookup")
+  endif()
 endif()
 
 # Renderer backend: rg_gpu (src/gpu) exists only where a backend is implemented (D3D11 on
@@ -213,4 +217,5 @@ endif()
 target_sources(rg-game PRIVATE ${_rg_game_ovl_objs})
 if(TARGET rg-game-oracle)
   target_sources(rg-game-oracle PRIVATE ${_rg_ovl_arena_objs})
+  target_sources(rg-game-oracle PRIVATE ${PROJECT_SOURCE_DIR}/src/native/render/nr_orc_game.c)   # (lane orc) the oracle adapter's game table
 endif()

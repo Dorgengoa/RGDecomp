@@ -64,9 +64,9 @@ extern void sceGsPutDispEnv(DispEnv *);
 extern void sceGsPutDrawEnv(void *);
 /*rgp*/
 
-#define GS_PMODE    (((u64)rg_gs_reg_r64(RG_GS_PMODE)))
-#define GS_DISPFB1  (((u64)rg_gs_reg_r64(RG_GS_DISPFB1)))
-#define GS_DISPLAY1 (((u64)rg_gs_reg_r64(RG_GS_DISPLAY1)))
+#define GS_PMODE    (((u64)HW_R64(0x12000000u)))
+#define GS_DISPFB1  (((u64)HW_R64(0x12000070u)))
+#define GS_DISPLAY1 (((u64)HW_R64(0x12000080u)))
 
 void GsDbufPutEnv_144150(Obj *o)
 {
@@ -86,8 +86,8 @@ void GsDbufPutEnv_144150(Obj *o)
     sceGsPutDrawEnv(db->draw);
     sceDmaSync_10a2e0(ch, 0);
     if (db->interlace != 0) {
-    rg_gs_reg_w64(RG_GS_PMODE, 0x7F23);
-    rg_gs_reg_w64(RG_GS_DISPFB1, (u64)env.dispfb.FBP | ((u64)env.dispfb.FBW << 9) | ((u64)env.dispfb.PSM << 15) | ((u64)0x800 << 32));
+    HW_W64(0x12000000u, 0x7F23);
+    HW_W64(0x12000070u, (u64)env.dispfb.FBP | ((u64)env.dispfb.FBW << 9) | ((u64)env.dispfb.PSM << 15) | ((u64)0x800 << 32));
     d.DX = env.display.DX;
     d.DY = env.display.DY;
     d.MAGH = env.display.MAGH;
@@ -96,8 +96,8 @@ void GsDbufPutEnv_144150(Obj *o)
     d.DW = env.display.DW;
     d.DH = env.display.DH - 1;
     d.p1 = env.display.p1;
-    rg_gs_reg_w64(RG_GS_DISPLAY1, *(u64 *)&d);
+    HW_W64(0x12000080u, *(u64 *)&d);
     } else {
-        rg_gs_reg_w64(RG_GS_PMODE, 0xFF22);
+        HW_W64(0x12000000u, 0xFF22);
     }
 }

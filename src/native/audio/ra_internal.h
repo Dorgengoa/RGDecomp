@@ -253,9 +253,6 @@ void ra_synth_track_changed(int track);
 ra_voice *ra_voice_at(int hv);
 
 /* ra_host.c (HOST: environment, logs, WAV, runtime glue) */
-int ra_host_env_mode(void);
-int ra_host_env_pcm_native(void);
-int ra_host_env_movie_native(void);
 int ra_host_env_break(void);
 void ra_host_cmdlog(uint64_t frame, char kind, int id, const int *w, int n, int result);
 int ra_host_cmdlog_on(void);

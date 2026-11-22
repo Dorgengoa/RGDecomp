@@ -12,11 +12,24 @@ rebuilds everything from your own disc image.
 
 | | Download | Steps |
 | --- | --- | --- |
-| Windows 10/11 | `release/RogueGalaxyPC-1112b-win32.zip` | Unzip, put your `.iso` in the folder, run `Setup.exe` once, then `rg-game.exe`. See [QUICKSTART.md](QUICKSTART.md). |
-| Linux x86-64 (Vulkan, X11 or Wayland) | `release/RogueGalaxyPC-1112b-linux-x86_64.zip` | Unzip, put your `.iso` in the folder, run `./rg-setup` once, then `./rg-game`. See [QUICKSTART-linux.md](QUICKSTART-linux.md). |
+| Windows 10/11 | `release/RogueGalaxyPC-1122a-win32.zip` | Unzip, put your `.iso` in the folder, run `Setup.exe` once, then `rg-game.exe`. See [QUICKSTART.md](QUICKSTART.md). |
+| Windows 10/11, 64-bit build (needed for the ray-tracing options) | `release/RogueGalaxyPC-1122a-win64.zip` | The same game and steps as the 32-bit zip. |
+| Linux x86-64 (Vulkan, X11 or Wayland) | `release/RogueGalaxyPC-1122a-linux-x86_64.zip` | Unzip, put your `.iso` in the folder, run `./rg-setup` once, then `./rg-game`. See [QUICKSTART-linux.md](QUICKSTART-linux.md). |
 
-Build 1112b (2026-11-12). Automated tests reach every story boss on both platforms; please
+Build 1122a (2026-11-22). Automated tests reach every story boss on both platforms; please
 report bugs with the steps that led there.
+
+## New in this build
+
+- **Planet travel fixed:** travelling between planets from the ship's galaxy map works again
+  (earlier builds stopped on a dark loading screen).
+- **No PS2 hardware model left:** the game draws, plays sound and saves entirely through the
+  port's own code, with the same picture, speed and memory-card saves as before.
+- **Online Battle rebuilt:** a turn-based match between two PCs; each player loads their own
+  save and picks their team on their own screen, then only the moves travel.
+- **Lighter rendering:** the game's drawing goes straight to the renderer (about a third less
+  GPU time in towns and battles); a missing boss body and boss shadow are drawn now.
+- **64-bit Windows download** beside the 32-bit one.
 
 ## Features
 
@@ -31,7 +44,8 @@ report bugs with the steps that led there.
 - **Options:** text speed, battle speed-up, UI scale, colour-blind modes and reduced
   flashing; inventory sorting.
 - **Insectron:** copy and paste Insectron passwords.
-- **Online Battle:** Insectron 2-Player Battle over LAN, a VPN or a forwarded port (TCP 7490).
+- **Online Battle:** Insectron 2-Player Battle against another PC over LAN, a VPN or a
+  forwarded port (TCP 7490); Windows, Linux, 32-bit and 64-bit builds can play each other.
 - **Saves:** stored as files with automatic backups; import from a PCSX2 memory card.
 - **Settings menu:** F1 (or hold Back + Start). An "Original" preset restores the PS2 look
   and behaviour.
@@ -40,6 +54,8 @@ report bugs with the steps that led there.
 
 - Windows SmartScreen warns about the unsigned executables: choose "More info", then "Run
   anyway".
+- The first time you host an Online Battle, Windows asks whether `rg-game.exe` may accept
+  connections: allow it ("Private networks" is enough at home).
 - If the game crashes on Windows, please attach `rg-game-crash.txt` and `rg-game-crash.dmp`
   (next to the game) to your report.
 

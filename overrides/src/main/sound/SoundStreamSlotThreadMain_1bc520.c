@@ -8,11 +8,11 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
+#include "port/rg_loop.h" /* rg-override: C2 task (emufinal fix r2) */
 #include "port/native_threads.h" /* rg-override */
 #include "port/native_audio.h"   /* rg-override */
-extern void ExitDeleteThread(void);
 /*rgp*/
-extern void WaitSema(s32);
 extern s32 D_0047E214;
 extern s32 D_00481500;
 extern s32 D_0048150C;
@@ -49,15 +49,15 @@ void SoundStreamSlotThreadMain_1bc520(void)
     s32 s;
 
     while ((s = rg_SlotWait(0)) >= 0) {
-        WaitSema(s);
+        rg_sync_wait(s);
         rg_SlotStep(0);
     }
-    ExitDeleteThread();
+    rg_task_delete(rg_task_self()); /* rg-override: C2 task (emufinal fix r2) */
 }
 
 /* rg-override: frame driver conversion (old priority P-5 = 15).  Driven only with
  * RG_AUDIO=native (the body's sound calls reach no IOP RPC there). */
-static int rg_SlotAllowed(void) { return rg_audio_mode() == RG_AUDIO_NATIVE; }
+static int rg_SlotAllowed(void) { return 1; } /* (emufinal av) one audio mode: native */
 static const rg_thread_conv rg_SlotConv = {
     (void *)SoundStreamSlotThreadMain_1bc520, "SoundStreamSlotThreadMain_1bc520", rg_SlotWait, rg_SlotStep,
     0, 1 /* ExitDeleteThread */, rg_SlotAllowed, 15

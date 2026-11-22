@@ -95,6 +95,7 @@ uint64_t bth_vblank_count(void) { return ps2k_vblank_count(); }
 uint64_t bth_now(void) { return ps2k_now(); }
 
 void bth_gs_set_field(int f) { g_gs->csr_field = (uint32_t)f & 1u; }
+int bth_gs_field(void) { return g_gs ? (int)(g_gs->csr_field & 1u) : 0; }   /* stubs.c nr_vsync_field */
 /* T0: count BUSCLK (MODE.CUE), so its COUNT moves with virtual time */
 void bth_t0_start(void) { ps2k_hw_write32(0x10000010u, 0x80u); }
 uint32_t bth_t0_count(void) { return ps2k_hw_read32(0x10000000u); }

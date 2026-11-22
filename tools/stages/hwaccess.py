@@ -28,9 +28,10 @@ is cut by asmexclude anyway), outside asm:
      must stay.  LEAVE_RULES documents the reviewed sites that stay.
   5. (after 1-4) HW_R*/HW_W* on a register a native service owns -> a direct
      call into the service (NATIVE_REGS: native_read / native_write): T0
-     -> rg_logic_t0_*, GS privileged -> rg_gs_reg_r64/w64(RG_GS_<REG>),
-     VIF1_FBRST -> rg_vif1_fbrst_w32.  The game code then names no PS2
-     address (PLAN.md D9; tools/native/addr_census.py).
+     -> rg_logic_t0_*.  GS privileged registers and VIF1_FBRST have no
+     native service (emurt gsin: the display is port/rg_disp.h, the field
+     parity nr_vsync_field): they stay HW_R64 / HW_W64 / HW_W32 (the oracle
+     bus); no compiled game file has one (tools/native/hw_census.py).
   4. MAIN reads of overlay memory by literal address (*(T *)A, A inside an
      overlay's data/bss) -> (*(T *)((unsigned char *)sym + off)), a direct
      reference to the overlay symbol's arena label (declared in the prefix),
@@ -209,9 +210,8 @@ WIDTH = {
 # include/port/hwaccess.h declares the calls, docs/HWBUS.md "Native register sites"):
 #   T0_COUNT / T0_MODE     the game's frame clock -> native logic time
 #                          (src/native/threads/rg_logic_time.c, NATIVE-CPU.md section 8)
-#   GS privileged regs     the renderer's display / CSR state by register id
-#                          (src/native/render/nr_hw.c; the oracle twin: src/ps2/hwbus)
-#   VIF1_FBRST             the stall cancel (nr_hw.c)
+#   (GS privileged registers and VIF1_FBRST: no native service since emurt gsin; the
+#   generic accessors, GS_REGS below names them for the census only)
 RG_T0_COUNT, RG_T0_MODE, RG_VIF1_FBRST = 0x10000000, 0x10000010, 0x10003C10
 GS_REGS = {0x12000000: "PMODE", 0x12000010: "SMODE1", 0x12000020: "SMODE2",
            0x12000030: "SRFSH", 0x12000040: "SYNCH1", 0x12000050: "SYNCH2",
@@ -224,8 +224,6 @@ GS_REGS = {0x12000000: "PMODE", 0x12000010: "SMODE1", 0x12000020: "SMODE2",
 def native_read(w: int, addr: int):
     if w == 32 and addr == RG_T0_COUNT:
         return "rg_logic_t0_count()"
-    if w == 64 and addr in GS_REGS:
-        return f"rg_gs_reg_r64(RG_GS_{GS_REGS[addr]})"
     return None
 
 
@@ -234,10 +232,6 @@ def native_write(w: int, addr: int, val: str):
         return f"rg_logic_t0_set_count({val})"
     if w == 32 and addr == RG_T0_MODE:
         return f"rg_logic_t0_set_mode({val})"
-    if w == 32 and addr == RG_VIF1_FBRST:
-        return f"rg_vif1_fbrst_w32({val})"
-    if w == 64 and addr in GS_REGS:
-        return f"rg_gs_reg_w64(RG_GS_{GS_REGS[addr]}, {val})"
     return None
 
 

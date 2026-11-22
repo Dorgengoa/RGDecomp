@@ -24,12 +24,10 @@ extern void rg_insnet_ui_answer(int id, int yes);
 extern int rg_insnet_ui_want(void);
 extern const char *rg_insnet_ui_entry_initial(void);
 extern void rg_insnet_ui_entry_done(const char *text, int ok);
-extern void rg_insnet_ui_relaunch(void);
-extern int rg_insnet_lost_notice(void);
-extern int rg_insnet_session(void);
-extern void rg_insnet_session_left(void);
+extern void rg_insnet_ui_go(void);
 extern int rg_insnet_ui_entry_pending(void);
-extern void rg_insnet_ui_entry_setup(void *entry);
+extern void rg_addrpad_open(void *entry);
+extern int rg_addrpad_frame(void *entry);
 extern int rg_insnet_ui_dialog_id(void);
 extern int rg_insnet_ui_ctx(void);
 extern void rg_insnet_ui_cancel(void);
@@ -37,9 +35,11 @@ extern int rg_insnet_ui_blocks_menu(void);
 extern void rg_insnet_ui_set_top_row(int row);
 extern int rg_insnet_ui_top_row(void);
 extern int rg_insnet_ui_take_ctrl_done(void);
+extern void rg_insnet_ui_top_labels(int show);
 void insmenu_InsectVsConfirmDialogSetMessage_4ee810(s32 id)
 {
     const char *rg_t = id >= 0x7000 ? rg_insnet_ui_text(id) : 0;   /* rg-override */
+    rg_insnet_ui_top_labels(0);   /* rg-override: the Online row's labels would draw over the dialog */
     if (rg_t) {
         UiSetTextString_28f510((int)(__SIZE_TYPE__)insmenu_D_004FA180, 8, (int)(__SIZE_TYPE__)rg_t, 0);
         return;

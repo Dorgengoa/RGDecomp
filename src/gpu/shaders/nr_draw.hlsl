@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 // Native model pipeline (docs/NATIVE-RENDER.md): the dominant VU1 model
-// program's per-vertex math (src/native/render/nr_vu1.c is the reference)
+// program's per-vertex math (src/native/render/nr_meshvs.c is the CPU twin)
 // as a vertex shader over the mesh's raw quantised attributes, and a pixel
 // shader with a hardware-sampled decoded texture, the GS texture function,
 // fog and alpha test.  Blending, depth and culling are fixed-function state.
@@ -11,7 +11,7 @@ cbuffer NrCB : register(b0)
 };
 cbuffer NrBones : register(b1)  // bound for skinned meshes only
 {
-    float4 B[256];      // VU1 qwords 768..1023: bone matrix rows
+    float4 B[256];      // VU1 qwords 688..943 (nr_const.h NR_BONE_ROW0, cut3d5): bone matrix rows
 };
 #ifdef NR_RT
 // Ray-traced shadows (docs/RAYTRACING.md; Vulkan only, entries *_rt of nr_vulkan.cmake, SM 6.5):
@@ -64,7 +64,19 @@ cbuffer NrRT : register(b2)
     float4 RTGS;        // (rtgi2) the sky on a bounce miss / the far fade ($RG_RT_GI_SKY): rgb light units + w x the GS fog colour (open places only)
     float4 RTGC;        // (rtgi2) characters ($RG_RT_GI_CHR): x bits (1 they block bounce rays, 2 their hit gives its colour (else 0),
                         // 4 a moving receiver's bounce history clamped to its quad's current samples +- y, 8 no spatial history taps on
-                        // moving receivers), y the clamp margin (light units), z bounce rays per moving-receiver pixel
+                        // moving receivers), y the clamp margin (light units), z bounce rays per moving-receiver pixel,
+                        // w (rt13b, $RG_RT_GI_YOUNG) the young-history denoise: bit 0 a pixel whose history is under 4 presents
+                        // traces its own ray in quad mode and averages its quad's same-surface rays; bits 1-3 K: such a pixel
+                        // traces 1 + K / (length + 1) rays; bits 4-7 S: its history's spatial taps reach 1 + S x (1 - length / 4)
+                        // times as far, 8 taps at full weight; bit 8 (256) a young pixel's bounce is the weighted mean of
+                        // the young pixels of its wave on the same surface (world distance, normal), faded out by the history's
+                        // length; bit 9 (512) that window is 16 presents (else 4); the own ray (bit 0) is for the first 2
+                        // presents only; (rt13c) bit 10 (1024) the history's a-trous pass after a cut (CS_rtgif) and a young
+                        // pixel's new sample at a quarter of its usual weight ramped back to full over the window (the filtered
+                        // history leads), the window then the history's longest length (RTGJ.z); bit 12 (4096, host only) every
+                        // present inside the window (cost measurement); bit 11 (2048) the
+                        // cut's own present shows no bounce where a pixel has no history yet (its sample still goes to the
+                        // history); bits 16-21 presents since the last camera cut (host) (0: rtgi2 / rtnext unchanged)
 };
 cbuffer NrRTPrev : register(b3)   // (rt9) the previous present's bones of a skinned character receiver (RTMV.y)
 {
@@ -107,6 +119,26 @@ RasterizerOrderedTexture2D<float> g_zrov : register(u2);
 // (2026-10-30)"): no ordered view, so no barrier between draws and early depth rejection
 // (the output never exceeds the interpolated depth: SV_DepthLessEqual)
 #define PS_ZCTL asuint(R[23].w)
+#endif
+
+#ifdef NR_DIRECT
+// graphics.pipeline = direct (lane direct 2026-11-13, docs/NATIVE-RENDER.md "Direct pipeline"): immediate
+// primitives through the conventional pipeline only.  The GS blend ((A - B) * C >> 7) + D becomes
+// S (op) Cd * k: the source term S = Cs * (csa + csb * F), F = C / 128 (As or FIX; up to 255 / 128),
+// computed here; k a fixed-function factor of the output merger (0, 1, F or 1 - F through SV_Target1,
+// or the stored alpha).  Alpha test by discard (AFAIL modes: a second draw of the failing pixels).
+// Not reproduced: dithering, COLCLAMP wrap, the destination alpha test, bit-level FBMSK.
+// Row 1.x (immediate draws only):
+#define DR_SM(f) (((f) >> 4) & 7u)   // S: 0 Cs, 1 Cs * F, 2 Cs * (1 - F), 3 Cs * (1 + F), 4 zero, 5 Cs * 2, 6 F (grey)
+#define DR_FAILPASS 0x100u           // this draw covers the pixels failing the alpha test
+#define DR_PABE 0x200u               // PABE: As < 0x80 = no blend (S = Cs, factor output = bit 10)
+#define DR_PABE1 0x400u
+#define DR_F16 0x800u                // a 16-bit frame: the stored alpha is its bit (0x80 / 0)
+#define DR_SCAN 0x1000u              // SCANMSK on: bit 13 = the prohibited line parity (row 2.z: the scale)
+#define DR_SCANODD 0x2000u
+#define DR_LO 0x4000u                // only the pixels with F <= 1 (the others: the second draw)
+#define DR_HI 0x8000u                // the factor output is F - 1 (F > 1: S - Cd * (F - 1))
+#define DR_HIONLY 0x10000u           // only the pixels with F > 1
 #endif
 
 #ifdef NR_CROV
@@ -166,7 +198,9 @@ uint nr_to_stored(uint psm, uint4 c)
 #define NRV_LIGHT 128u
 #define NRV_REFRACT 1024u
 #define NRV_IM 2048u
-#define NRV_REFLECT 4096u   // kind 0x43F100 (nr_vu1.c reflect_uv)        // immediate primitives (VS_im; docs/NATIVE-RENDER.md "Immediate packets")
+#define NRV_PROJ 16384u     // (cut3d3) projected texture (head 0x440970): UV = (R[12..15] x p).xy / .z, Z scale as NRV_ZSCALE
+#define NRV_UVWIDE 8192u    // (cut3d3) the mesh's UVs are stored minus 32768 (nr_mesh.h uvwide)
+#define NRV_REFLECT 4096u   // kind 0x43F100 (nr_meshvs.c reflect_uv)        // immediate primitives (VS_im; docs/NATIVE-RENDER.md "Immediate packets")
 #define VARIANT asuint(R[22].x)
 
 // R[23] (as uint), filled by gpu_core: PS state
@@ -197,15 +231,6 @@ uint nr_to_stored(uint psm, uint4 c)
                              // snapshot of the frame at this pixel; where its alpha > 0, a box of R[22].z pixels
 #define PS_ATEST asuint(R[23].y)   // bits 0-2 ATST, 8-15 AREF, 16-17 TFX, 24-31 FIX
 #define PS_FOGCOL asuint(R[23].z)
-
-struct VSIn {
-    int4 pos : POSITION;
-    int4 nrm : NORMAL;
-    int2 uv : TEXCOORD0;      // int16 UV (nr_vtx.u/v): V2-8 unsigned or V2-16 signed
-    uint4 col : COLOR;
-    uint4 bi : BLENDINDICES;
-    uint4 bw : BLENDWEIGHT;
-};
 
 struct VSOut {
 #if defined(NR_ZDSV) && !defined(NR_ZDSV_PLAIN)
@@ -242,255 +267,7 @@ struct VSOut {
 #endif
 };
 
-float3 bone_mul(uint row, float4 p)       // VU: acc = r0 x + r1 y + r2 z + r3 w
-{
-    return B[row].xyz * p.x + B[row + 1].xyz * p.y + B[row + 2].xyz * p.z + B[row + 3].xyz * p.w;
-}
-float3 bone_mul3(uint row, float3 n)
-{
-    return B[row].xyz * n.x + B[row + 1].xyz * n.y + B[row + 2].xyz * n.z;
-}
-
-// the output pieces' screen transform of a homogeneous screen position clip (= qw68..71 x p):
-// position, Z, fog and the near-plane terms (VS_nr, and GS_nr for the clipper's new vertices)
-void nr_place(float4 clip, inout VSOut o)
-{
-    uint var = VARIANT;
-    float w = clip.w;
-    float q = 1.0 / w;
-    float z = clip.z * q;
-    if (var & (NRV_ZSCALE | NRV_REFRACT)) z = min(z * R[10].x, R[10].y);
-    // the GS sees ftoi4 coordinates: x, y truncated to 1/16 pixel, Z to an
-    // integer (XYZF2 PACKED takes bits 4-27); doing the same keeps native
-    // geometry on the emulated path's grid (coplanar decals, shadows)
-    z = floor(clamp(z, 0.0, R[10].z));       // the depth format's range (Z24: 2^24 - 1)
-    float sx = floor(clip.x * q * 16.0) * (1.0 / 16.0);
-    float sy = floor(clip.y * q * 16.0) * (1.0 / 16.0);
-    if (!(abs(sx) < 1e6) || !(abs(sy) < 1e6) || w <= 0.0) { sx = clip.x * q; sy = clip.y * q; }
-    float fog = clamp(R[9].x + R[9].w * w, R[9].z, R[9].y);
-    // GS window -> render target NDC (gpu_core: R[11] = OFX - 0.5, OFY - 0.5, kx, ky),
-    // kept in clip space (times w) so the rasterizer clips and interpolates uv
-    // perspective-correctly
-    o.pos.x = (sx - R[11].x) * w * R[11].z - w;
-    o.pos.y = w - (sy - R[11].y) * w * R[11].w;
-    o.pos.z = z * (1.0 / 4294967296.0) * w;  // the targets hold Z / 2^32 (docs/GPU.md)
-    // a vertex behind the eye (w <= 0, its triangle crosses the near plane): Z = clip.z / w is
-    // meaningless there and the clamp above pinned it to 0 or the maximum, which bent the depth
-    // of the whole triangle (interpolated in clip space) and its near-plane clip point; the
-    // unclamped clip-space value keeps Z = clip.z / w exact across the visible part, as the VU
-    // clipper's new vertices have it (docs/NATIVE-RENDER.md "Near-plane depth", 2026-10-31)
-    if (!(w > 0.0)) {
-        float zl = clip.z;
-        if (var & (NRV_ZSCALE | NRV_REFRACT)) zl *= R[10].x;
-        o.pos.z = zl * (1.0 / 4294967296.0);
-    }
-    o.pos.w = w;
-    o.nearf = w > 0.0 ? 0.0 : 1.0;
-    o.nearl = R[10].w != 0.0 ? (R[10].w * w - clip.z) * (1.0 / 16777216.0) : 1.0;
-    o.fog = floor(fog);
-    o.fogp = o.fog;
-    o.hs = clip;
-}
-
-VSOut VS_nr(VSIn v)
-{
-    VSOut o = (VSOut)0;
-    uint var = VARIANT;
-    // decode (0x4392C0 / 0x4393B0): itof15 * scale
-    float3 p = (float3)v.pos.xyz * (1.0 / 32768.0) * R[4].xyz;
-    // (missnrm3) 16 bits per lane: the int8 normal is the high byte, nrm.w / pos.w hold low bytes
-    // (x | y, z); zero for every decoded mesh (nr_mesh.c), so n = nrm / 32768 * scale exactly as
-    // before; RG_NR_MISSNRM=3 meshes carry leftover normals there (nr_scene.c lnrm_marker)
-    int3 nl = int3(v.nrm.w & 255, v.pos.w & 255, (v.pos.w >> 8) & 255);
-    float3 n = (float3)(v.nrm.xyz * 256 + nl) * (1.0 / 8388608.0) * R[5].xyz;
-#ifdef NR_RT
-    const float3 p0 = p;   // (rt9: posed again with the previous bones below)
-#endif
-    if (var & NRV_SKIN) {
-        float3 ap = 0, an = 0;
-        [unroll] for (int k = 0; k < 4; k++) {
-            float w = (float)v.bw[k] * asfloat(0x3B808081u);   // the decode pieces' LOI
-            if (w != 0.0) {
-                ap += bone_mul(v.bi[k], float4(p * w, w));
-                an += bone_mul3(v.bi[k], n * w);
-            }
-        }
-        p = ap;
-        n = an;
-    }
-    // kind (0x43E980 UV scroll, 0x43EA30 environment map)
-    float2 uv = (float2)v.uv.xy * (1.0 / 32768.0) * R[6].xy;
-    if (var & NRV_UVSCROLL) uv += R[6].zw;
-    if (var & NRV_ENVMAP) {
-        uv.x = (R[12].x * n.x + R[12].z * n.y + R[13].x * n.z + 1.0) * 0.5;
-        uv.y = (R[12].y * n.x + R[12].w * n.y + R[13].y * n.z + 1.0) * 0.5;
-    }
-    if (var & NRV_REFLECT) {
-        // kind 0x43F100: reflection of the eye -> vertex direction (world space) about N
-        float3 wv = R[12].xyz * p.x + R[13].xyz * p.y + R[14].xyz * p.z + R[15].xyz - R[16].xyz;
-        float3 nn = R[17].xyz * n.x + R[18].xyz * n.y + R[19].xyz * n.z;
-        float l = length(wv);
-        wv *= l > 0.0 ? 1.0 / l : 0.0;
-        float d = 2.0 * dot(wv, nn);
-        uv = (float2(wv.x - d * nn.x, wv.z - d * nn.z) + 1.0) * 0.5;
-    }
-    // colour (0x43A620 constant, 0x43AEC0 vertex colour, 0x43A700 lights)
-    float4 c;
-    if (var & NRV_LIGHT) {
-        float4 d = max(R[14] * n.x + R[15] * n.y + R[16] * n.z, 0.0);
-        c.rgb = R[21].rgb + R[17].rgb * d.x + R[18].rgb * d.y + R[19].rgb * d.z + R[20].rgb * d.w;
-        c.a = R[21].a;
-        if (var & NRV_VCOL) {
-            // 0x43B120: lights x vertex colour / 128, or (87.y & 0x100, R[22].z) lights + vertex colour
-            float4 vc = (float4)v.col * (256.0 / 32768.0);
-            c.rgb = (asuint(R[22].z) & 0x100u) ? c.rgb + vc.rgb * 128.0 : c.rgb * vc.rgb;
-            c.a *= vc.a;
-        }
-    } else if (var & NRV_VCOL) {
-        c = R[7] * ((float4)v.col * (256.0 / 32768.0));
-    } else {
-        c = R[7];
-    }
-    float2 uvs = 0;
-    if (var & NRV_REFRACT) {
-        // kind 0x43ECD0 (nr_vu1.c nr_vu1_vertex): the clip matrix R[12..15] (VU qw72-75),
-        // around the object origin, scaled by R[16].z (82.z), offset by R[16].xy;
-        // output 0x43E380: RGB 128
-        float3 cc = R[12].xyw * p.x + R[13].xyw * p.y + R[14].xyw * p.z + R[15].xyw;
-        float2 o2 = float2(R[15].x, -R[15].y) / R[15].w;
-        float2 s2 = float2(cc.x, -cc.y) / cc.z;
-        uvs = ((s2 - o2) * R[16].z + R[16].xy + o2 + 1.0) * 0.5;
-        c.rgb = 128.0;
-    }
-    c = min(c, R[8]);
-    // output (0x1900 pieces): screen = qw68..71 * p
-    float4 clip = R[0] * p.x + R[1] * p.y + R[2] * p.z + R[3];
-    nr_place(clip, o);
-#ifdef NR_RT
-    o.wp = RTW[0].xyz * p.x + RTW[1].xyz * p.y + RTW[2].xyz * p.z + RTW[3].xyz;
-    {
-        float de = length(o.wp - RTE.xyz);
-        o.wn = float4(RTW[0].xyz * n.x + RTW[1].xyz * n.y + RTW[2].xyz * n.z, de > 0.0 ? clip.w / de : 0.0);
-    }
-    o.wq = o.wp;
-    if (RTMV.x > 0.5) {
-        // (rt9) a moving receiver (a character part): the same vertex at the previous present's pose
-        float3 pq = p;
-        if ((var & NRV_SKIN) && RTMV.y > 0.5) {
-            pq = 0;
-            [unroll] for (int k = 0; k < 4; k++) {
-                float w = (float)v.bw[k] * asfloat(0x3B808081u);
-                if (w != 0.0) {
-                    const uint row = v.bi[k];
-                    pq += PB[row].xyz * (p0.x * w) + PB[row + 1].xyz * (p0.y * w) + PB[row + 2].xyz * (p0.z * w) + PB[row + 3].xyz * w;
-                }
-            }
-        }
-        o.wq = RTWP[0].xyz * pq.x + RTWP[1].xyz * pq.y + RTWP[2].xyz * pq.z + RTWP[3].xyz;
-    }
-#endif
-    o.col = floor(c);                         // VU ftoi0
-    o.colp = o.col;
-    o.uv = uv;
-    o.uvs = uvs;
-    o.stq = float3(0.0, 0.0, 1.0);
-    return o;
-}
-
-// The VU clipper (0x2620 piece 0x4371D0, docs/NATIVE-RENDER.md "VU clipper (2026-10-31)"), for
-// meshes with qw81.x bit 1 (R[25].z != 0): a triangle with a vertex outside the clip volume
-// |x * g.x|, |y * g.y|, |z| <= |w| (qw72-75's clip space, guard scale qw105.xy; R[24..25] map the
-// homogeneous screen position to it) is not drawn by the main packet (the output pieces' ADC):
-// the clipper cuts it with the planes +z -z +x -x +y -y (Sutherland-Hodgman, the attributes
-// linear in clip space) and kicks the polygon as a fan from its first vertex.  The GS
-// interpolates colour and fog linearly in screen space between those new vertices, so a
-// triangle reaching far past the screen or the eye shades differently from the same triangle
-// rasterized whole (the dim Vedan 8-A light pool).  Fully outside one plane: not drawn.
-float4 nr_gclip(float4 hs)
-{
-    return float4(R[24].x * hs.x + R[24].y * hs.w, R[24].z * hs.y + R[24].w * hs.w,
-                  R[25].x * hs.z + R[25].y * hs.w, hs.w);
-}
-uint nr_cflags(float4 c)   // VU CLIP: +x -x +y -y +z -z against |w|
-{
-    float aw = abs(c.w);
-    return (c.x > aw ? 1u : 0u) | (c.x < -aw ? 2u : 0u) | (c.y > aw ? 4u : 0u) | (c.y < -aw ? 8u : 0u) |
-           (c.z > aw ? 16u : 0u) | (c.z < -aw ? 32u : 0u);
-}
-float nr_pdist(float4 c, uint k)   // signed distance to plane k (0 +z, 1 -z, 2 +x, 3 -x, 4 +y, 5 -y): > 0 outside
-{
-    float v = k < 2u ? c.z : (k < 4u ? c.x : c.y);
-    return (k & 1u) ? -v - c.w : v - c.w;
-}
-#define NR_CMAX 9
-[maxvertexcount(21)]
-void GS_nr(triangle VSOut v[3], inout TriangleStream<VSOut> ts)
-{
-    // (vertices passed through are placed again from hs: Vulkan's Y flip (-fvk-invert-y) applies
-    // to the last stage before the rasterizer, here; the same values as VS_nr's)
-    float4 c0 = nr_gclip(v[0].hs), c1 = nr_gclip(v[1].hs), c2 = nr_gclip(v[2].hs);
-    uint f0 = nr_cflags(c0), f1 = nr_cflags(c1), f2 = nr_cflags(c2);
-    if (R[25].z == 0.0 || (f0 | f1 | f2) == 0u) {
-        [unroll] for (int i0 = 0; i0 < 3; i0++) { VSOut o = v[i0]; nr_place(v[i0].hs, o); ts.Append(o); }
-        return;
-    }
-    if ((f0 & f1 & f2) != 0u) return;   // outside one plane: rejected
-    // the polygon: homogeneous screen position, colour, uv, refraction uv
-    float4 ph[NR_CMAX], pc[NR_CMAX];
-    float2 pu[NR_CMAX], ps[NR_CMAX];
-    float4 qh[NR_CMAX], qc[NR_CMAX];
-    float2 qu[NR_CMAX], qs[NR_CMAX];
-    [unroll] for (int z0 = 0; z0 < NR_CMAX; z0++) {
-        ph[z0] = 0; pc[z0] = 0; pu[z0] = 0; ps[z0] = 0; qh[z0] = 0; qc[z0] = 0; qu[z0] = 0; qs[z0] = 0;
-    }
-    [unroll] for (int i = 0; i < 3; i++) { ph[i] = v[i].hs; pc[i] = v[i].col; pu[i] = v[i].uv; ps[i] = v[i].uvs; }
-#ifdef NR_RT
-    float3 pw[NR_CMAX], qw[NR_CMAX], pv[NR_CMAX], qv[NR_CMAX];   // (rt9 pv / qv: the previous position)
-    float4 pn[NR_CMAX], qn[NR_CMAX];   // (rt6) the vertex normal + fog scale
-    [unroll] for (int z1 = 0; z1 < NR_CMAX; z1++) { pw[z1] = 0; qw[z1] = 0; pn[z1] = 0; qn[z1] = 0; pv[z1] = 0; qv[z1] = 0; }
-    [unroll] for (int i1 = 0; i1 < 3; i1++) { pw[i1] = v[i1].wp; pn[i1] = v[i1].wn; pv[i1] = v[i1].wq; }
-#define NR_RT_GS(x) x
-#else
-#define NR_RT_GS(x)
-#endif
-    uint n = 3u;
-    [loop] for (uint k = 0u; k < 6u; k++) {
-        uint m = 0u;
-        [loop] for (uint j = 0u; j < n; j++) {
-            uint j2 = j + 1u == n ? 0u : j + 1u;
-            float4 a = nr_gclip(ph[j]), b = nr_gclip(ph[j2]);
-            float da = nr_pdist(a, k), db = nr_pdist(b, k);
-            // the VU's flags (CLIP against |w|) decide; the cut point is signed (w as is)
-            uint fa = nr_cflags(a), fb = nr_cflags(b), bit = (k < 2u ? 16u : (k < 4u ? 1u : 4u)) << (k & 1u);
-            bool ina = (fa & bit) == 0u, inb = (fb & bit) == 0u;
-            if (ina && m < NR_CMAX) { qh[m] = ph[j]; qc[m] = pc[j]; qu[m] = pu[j]; qs[m] = ps[j]; NR_RT_GS(qw[m] = pw[j]; qn[m] = pn[j]; qv[m] = pv[j];) m++; }
-            if (ina != inb && m < NR_CMAX) {
-                float t = da / (da - db);
-                qh[m] = lerp(ph[j], ph[j2], t); qc[m] = lerp(pc[j], pc[j2], t);
-                qu[m] = lerp(pu[j], pu[j2], t); qs[m] = lerp(ps[j], ps[j2], t);
-                NR_RT_GS(qw[m] = lerp(pw[j], pw[j2], t); qn[m] = lerp(pn[j], pn[j2], t); qv[m] = lerp(pv[j], pv[j2], t);)
-                m++;
-            }
-        }
-        n = m;
-        [loop] for (uint j3 = 0u; j3 < n; j3++) { ph[j3] = qh[j3]; pc[j3] = qc[j3]; pu[j3] = qu[j3]; ps[j3] = qs[j3]; NR_RT_GS(pw[j3] = qw[j3]; pn[j3] = qn[j3]; pv[j3] = qv[j3];) }
-        if (n < 3u) return;
-    }
-    VSOut f0v = v[0];
-    f0v.uv = pu[0]; f0v.uvs = ps[0]; f0v.col = floor(pc[0]); f0v.colp = f0v.col; NR_RT_GS(f0v.wp = pw[0]; f0v.wn = pn[0]; f0v.wq = pv[0];)
-    nr_place(ph[0], f0v);
-    VSOut prev = f0v;
-    prev.uv = pu[1]; prev.uvs = ps[1]; prev.col = floor(pc[1]); prev.colp = prev.col; NR_RT_GS(prev.wp = pw[1]; prev.wn = pn[1]; prev.wq = pv[1];)
-    nr_place(ph[1], prev);
-    [loop] for (uint t2 = 2u; t2 < n; t2++) {
-        VSOut cur = v[0];
-        cur.uv = pu[t2]; cur.uvs = ps[t2]; cur.col = floor(pc[t2]); cur.colp = cur.col; NR_RT_GS(cur.wp = pw[t2]; cur.wn = pn[t2]; cur.wq = pv[t2];)
-        nr_place(ph[t2], cur);
-        ts.Append(f0v); ts.Append(prev); ts.Append(cur);
-        ts.RestartStrip();
-        prev = cur;
-    }
-}
+#include "nr_mesh.hlsli"   // the mesh stage (VS_nr, GS_nr; tools/native/shader_split.py)
 
 struct PSOut {
 #ifdef __spirv__
@@ -1517,10 +1294,19 @@ bool nr_rt_gi_hist(float3 wp0, out float3 m, out float len)
     if (RTGJ.y > 0.0 && !(RT_mv && ((uint)RTGC.x & 8u) != 0u)) {
         // four spatial taps on a rotated cross (a quarter of the bilinear group's weight each)
         const float an = 2.39996323 * fmod(RTH.z, 64.0);
-        const float2 e0 = float2(cos(an), sin(an)) * RTGJ.y;
-        [unroll] for (uint k = 0u; k < 4u; k++) {
-            const float2 e = k == 0u ? e0 : k == 1u ? float2(-e0.y, e0.x) : k == 2u ? -e0 : float2(e0.y, -e0.x);
-            nr_rt_gi_tap((int2)floor(pp + 0.5 + e), 0.25, dp, tol, W, H, st, ws, a, al);
+        // (rt13b, RT_GI_YOUNG bits 4-7) a young history (the bilinear group under 4 presents): reach x (1 + S (1 - len / 4)),
+        // a second cross at half the reach turned 45 degrees, every tap at the group's full weight
+        const uint ys = ((uint)RTGC.w >> 16) < 16u ? ((uint)RTGC.w >> 4) & 15u : 0u;   // (within 16 presents of a cut)
+        const float lb = ws > 1e-4 ? al / ws : 0.0;
+        const bool yg = ys != 0u && lb < 3.5 && !RT_mv;
+        const float2 e0 = float2(cos(an), sin(an)) * RTGJ.y * (yg ? 1.0 + (float)ys * (1.0 - lb * 0.25) : 1.0);
+        const float tw = yg ? 1.0 : 0.25;
+        [unroll] for (uint k = 0u; k < 8u; k++) {
+            if (k >= 4u && !yg) break;
+            const float2 e1 = k < 4u ? e0 : float2(e0.x - e0.y, e0.x + e0.y) * 0.35355339;
+            const uint k4 = k & 3u;
+            const float2 e = k4 == 0u ? e1 : k4 == 1u ? float2(-e1.y, e1.x) : k4 == 2u ? -e1 : float2(e1.y, -e1.x);
+            nr_rt_gi_tap((int2)floor(pp + 0.5 + e), tw, dp, tol, W, H, st, ws, a, al);
         }
     }
     if (ws < 0.05) return false;
@@ -1790,6 +1576,16 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
     const bool reuse = ((uint)RTGI.w & 16u) != 0u && hok && hl >= 4.0 && !RT_mv && (((pq.x >> 3u) + (pq.y >> 3u) + (uint)RTH.z) & 1u) != 0u;
     const bool want = on && !reuse;
     bool self = want;
+    // (rt13b, $RG_RT_GI_YOUNG) a young history: none, or under 4 presents (a camera cut, a disocclusion)
+    // (only within the window after a camera cut, RTGC.w bits 10-15 = presents since it, host rt_cut_test: in steady play
+    // the pixels without a history are mostly fragments the depth test drops afterwards -- treating them costs ~1 ms at 3x)
+    const uint yb = (uint)RTGC.w & 0xFFFFu, ysc = (uint)RTGC.w >> 16;
+    const float hle = hok ? hl : 0.0;
+    // (bit 9: the wave filter fades out over 16 presents, else 4; (rt13c) bit 10: the history's longest length RTGJ.z, so a
+    // pixel leaves the window with the weight it would have had anyway -- no step)
+    const float ywin = (yb & 1024u) != 0u ? clamp(RTGJ.z, 1.0, 62.0) : (yb & 512u) != 0u ? 16.0 : 4.0;
+    const bool young = yb != 0u && want && hle < ywin - 0.5 && (float)ysc < ywin && !RT_mv;
+    const bool young4 = young && hle < 3.5;   // (the extra rays: the first 4 presents)
     // (rtnext) half resolution: the deferred pass's sample (none: trace here), and this quad's request for the next one
     const bool hr = ((uint)RTGI.w & 64u) != 0u && !RT_mv;
     float3 hsr = float3(0.0, 0.0, 0.0);
@@ -1821,7 +1617,7 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
         const bool tw = QuadReadLaneAt(need, qt);
         const float3 wt = QuadReadLaneAt(wp, qt), nt = QuadReadLaneAt(n, qt), dw = wp - wt;
         const float tl = 0.004 * dv + 0.5;
-        self = need && (ql == qt || !tw || dot(dw, dw) > tl * tl || dot(nt, n) < 0.9);
+        self = need && (ql == qt || !tw || dot(dw, dw) > tl * tl || dot(nt, n) < 0.9 || (young && hle < 1.5 && (yb & 1u) != 0u));
     }
     float3 s = float3(0.0, 0.0, 0.0);
     if (self) {
@@ -1832,7 +1628,8 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
         const float4 h0 = nr_rt_gi_ray(o, d);
         s = h0.rgb + sky * h0.w;
         // (measurement: more rays, R2 steps from the pixel's sample; rtgi2: RTGC.z rays on a moving receiver)
-        const uint nk = (uint)clamp(RT_mv && RTGC.z > 0.0 ? RTGC.z : RTGJ.w, 1.0, 64.0);
+        uint nk = (uint)clamp(RT_mv && RTGC.z > 0.0 ? RTGC.z : RTGJ.w, 1.0, 64.0);
+        if (young4) nk = max(nk, 1u + ((yb >> 1) & 7u) / (uint)(hle + 1.0));   // (rt13b) young: 1 + K / (length + 1) rays
         [loop] for (uint k = 1u; k < nk; k++) {
             const float v1 = frac(u1 + 0.7548777 * (float)k), v2 = frac(u2 + 0.5698403 * (float)k);
             const float z2 = 2.0 * v1 - 1.0, ph2 = 6.2831853 * v2, rr2 = sqrt(max(1.0 - z2 * z2, 0.0));
@@ -1849,6 +1646,52 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
     if (quad) {
         const float3 sq = QuadReadLaneAt(s, qt);
         if (need && !self) s = sq;
+        if ((yb & 1u) != 0u) {
+            // (rt13b) young pixels traced their own rays: the mean over the quad's pixels that did too, on the same surface
+            const float tl = 0.004 * dv + 0.5;
+            float3 sm = s;
+            float cn = 1.0;
+            const uint yo = young && hle < 1.5 && self ? 1u : 0u;
+            [unroll] for (uint k = 0u; k < 3u; k++) {
+                const float3 so = k == 0u ? QuadReadAcrossX(s) : k == 1u ? QuadReadAcrossY(s) : QuadReadAcrossDiagonal(s);
+                const float3 po = k == 0u ? QuadReadAcrossX(wp) : k == 1u ? QuadReadAcrossY(wp) : QuadReadAcrossDiagonal(wp);
+                const float3 no = k == 0u ? QuadReadAcrossX(n) : k == 1u ? QuadReadAcrossY(n) : QuadReadAcrossDiagonal(n);
+                const uint oo = k == 0u ? QuadReadAcrossX(yo) : k == 1u ? QuadReadAcrossY(yo) : QuadReadAcrossDiagonal(yo);
+                const float3 dw = po - wp;
+                if (oo != 0u && dot(dw, dw) <= tl * tl && dot(no, n) >= 0.9) { sm += so; cn += 1.0; }
+            }
+            if (yo != 0u && (yb & 1024u) == 0u) s = sm / cn;   // (rt13c: with the a-trous pass each pixel keeps its own ray -- a quad mean is a 2 x 2 block)
+        }
+    }
+    if ((yb & 256u) != 0u && WaveActiveAnyTrue(young)) {
+        // (rt13b) the wave's young pixels on this surface (the wave is a compact block of quads of this draw): weight
+        // (1 - d^2 / R^2) x normal agreement, R = 4 x the quad's same-surface reach; a spatial filter at no ray cost
+        const float rr = 4.0 * (0.004 * dv + 0.5), r2 = rr * rr;
+        const bool yw = young;
+        float3 sw = float3(0.0, 0.0, 0.0);
+        float ww = 0.0;
+        // (only the young lanes are visited: a wave-uniform ballot, lowest set bit first -- a steady wave with a few
+        // disoccluded pixels pays for those few)
+        const uint4 bm = WaveActiveBallot(yw);
+        [unroll] for (uint h = 0u; h < 2u; h++) {
+          uint mk = h == 0u ? bm.x : bm.y;
+          [loop] while (mk != 0u) {
+            const uint l = firstbitlow(mk) + 32u * h;
+            mk &= mk - 1u;
+            const float3 pl = WaveReadLaneAt(wp, l), nl3 = WaveReadLaneAt(n, l), sl = WaveReadLaneAt(s, l);
+            const float3 dw = pl - wp;
+            const float d2 = dot(dw, dw), nd = dot(nl3, n);
+            if (d2 < r2 && nd > 0.9) {
+                const float w = (1.0 - d2 / r2) * (nd - 0.9) * 10.0;
+                sw += w * sl;
+                ww += w;
+            }
+          }
+        }
+        // (faded by the history's length: 1 with none, 0 at the window's end -- no step when a pixel leaves it)
+        if (yw && ww > 1e-3) s = lerp(s, sw / ww, saturate(1.0 - hle / ywin));
+    }
+    if (quad) {
     } else if (hr) {
     } else {
         // every pixel traced: the mean over the quad's pixels on the same surface (four directions)
@@ -1876,7 +1719,12 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
     } else if (hok) {
         // (new sample weight: 1 / length, at least 1 / the longest length -- RTGJ.z 1: no history, the reference --
         // and a moving receiver's least weight RTN.w)
-        m = lerp(hm, s, max(max(1.0 / (hl + 1.0), 1.0 / max(RTGJ.z, 1.0)), RT_mv ? RTN.w : 0.0));
+        // (rt13c, RT_GI_YOUNG 1024) a young pixel after a cut: its history is the a-trous pass's -- the new (quad-shared,
+        // blocky) sample at a quarter of its weight, ramped back (quadratically) to the full weight over the window (a 16-present
+        // window with a step at its end showed as grain coming back: hf 0.48 -> 0.57, block2 1.07 -> 1.23 at 9,140)
+        const float yr = saturate(hle / ywin);
+        const float wn = (young && (yb & 1024u) != 0u ? 0.25 + 0.75 * yr * yr : 1.0) / (hl + 1.0);
+        m = lerp(hm, s, max(max(wn, 1.0 / max(RTGJ.z, 1.0)), RT_mv ? RTN.w : 0.0));
         len = min(hl + 1.0, RTGJ.z);
     }
     uint W, H;
@@ -1888,11 +1736,61 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
         g_rth[uint2(pxi.x * st + 2u, pxi.y)] = nr_rt_gi_pack(m, r3);
         g_rth[uint2(pxi.x * st + 3u, pxi.y)] = ((uint)len << 10) | (f32tof16(length(wp - RTE.xyz)) << 16);
     }
+    if (young && !hok && (yb & 2048u) != 0u) return float3(0.0, 0.0, 0.0);   // (rt13c) the cut's present: fade in from the next
     return m;
 }
 // (rtnext) the half-resolution GI pass (one thread per 2 x 2 cell, nr_vulkan.cpp rt_gi_hr_pass after a present's receivers,
 // with the rows of one of its map receivers): the cell's request traced as its tracer lane would have (the same direction),
 // the sample written for the next present (no request: none), the request cleared
+// (rt13c) one a-trous iteration over the GI history after a camera cut (nr_vulkan.cpp rt_gi_atrous, presents 0-15 after it):
+// g_rthp (u8) the source history, g_rth (u7) the destination; RTGC.w the step (pixels), RTGC.z the window (the history's
+// longest length, presents), RTA.z the words per pixel, RTH.z the present.  A pixel whose history is under the window takes the 5 x 5 B-spline mean of its neighbours at the step, each
+// weighted by eye-distance match (the history's own tolerance) and bounce-luminance similarity (edge-stopping), blended in by
+// 1 - length / window; other pixels pass through (only the bounce words are written)
+[numthreads(8, 8, 1)]
+void CS_rtgif(uint3 id : SV_DispatchThreadID)
+{
+    uint W, H;
+    g_rthp.GetDimensions(W, H);
+    const uint st = (uint)max(RTA.z, 1.0);
+    W /= st;
+    if (id.x >= W || id.y >= H || st < 4u) return;
+    const uint2 b = uint2(id.x * st, id.y);
+    const uint c2 = g_rthp[b + uint2(2u, 0u)], c3 = g_rthp[b + uint2(3u, 0u)];
+    g_rth[b + uint2(3u, 0u)] = c3;
+    const float len = (float)((c3 >> 10) & 63u), yw = max(RTGC.z, 1.0);
+    if ((c3 & 0xFC00u) == 0u || len >= yw - 0.5) { g_rth[b + uint2(2u, 0u)] = c2; return; }
+    const float ed = f16tof32(c3 >> 16), tol = ed * 0.02 + 2.0;
+    const float3 cc = nr_rt_gi_unpack(c2);
+    const float lc = dot(cc, float3(0.299, 0.587, 0.114));
+    const int stp = (int)max(RTGC.w, 1.0);
+    float3 a = float3(0.0, 0.0, 0.0);
+    float ws = 0.0;
+    [unroll] for (int j = -2; j <= 2; j++)
+        [unroll] for (int i = -2; i <= 2; i++) {
+            const int2 q = int2((int)id.x + i * stp, (int)id.y + j * stp);
+            if (q.x < 0 || q.y < 0 || q.x >= (int)W || q.y >= (int)H) continue;
+            const uint2 qb = uint2((uint)q.x * st, (uint)q.y);
+            const uint q3 = g_rthp[qb + uint2(3u, 0u)];
+            if ((q3 & 0xFC00u) == 0u) continue;
+            const float dd = abs(f16tof32(q3 >> 16) - ed);
+            if (!(dd < tol)) continue;
+            const float3 qc = nr_rt_gi_unpack(g_rthp[qb + uint2(2u, 0u)]);
+            const float lq = dot(qc, float3(0.299, 0.587, 0.114));
+            // (luminance edge-stopping relaxed while the history is short: its own value is noise then)
+            const float sl = 4.0 + (0.5 + 2.0 * (1.0 - len / yw)) * max(lc, lq);
+            const float ki = abs(i) == 0 ? 0.375 : abs(i) == 1 ? 0.25 : 0.0625;
+            const float kj = abs(j) == 0 ? 0.375 : abs(j) == 1 ? 0.25 : 0.0625;
+            const float w = ki * kj * (1.0 - dd / tol) * exp(-abs(lq - lc) / sl);
+            a += w * qc;
+            ws += w;
+        }
+    const float3 f = ws > 1e-4 ? a / ws : cc;
+    const float3 o = lerp(cc, f, saturate(1.0 - len / yw));
+    const uint hk = (uint)RTH.z * 5u + (uint)stp;
+    const float3 r3 = float3(nr_rt_hash(id.xy, hk + 17u), nr_rt_hash(id.xy, hk + 18u), nr_rt_hash(id.xy, hk + 19u));
+    g_rth[b + uint2(2u, 0u)] = nr_rt_gi_pack(o, r3);
+}
 [numthreads(8, 8, 1)]
 void CS_rtgi(uint3 id : SV_DispatchThreadID)
 {
@@ -2146,6 +2044,8 @@ PSOut PS_nr(VSOut i)
         else if (atst == 7u) ok = c.a != aref;
 #ifdef NR_CROV
         apass = ok;
+#elif defined(NR_DIRECT)
+        if (ok == ((asuint(R[1].x) & DR_FAILPASS) != 0u)) discard;   // (the failing pixels' draw: the test inverted)
 #else
         if (!ok) discard;                    // AFAIL KEEP (the only mode the census sees)
 #endif
@@ -2260,6 +2160,35 @@ PSOut PS_nr(VSOut i)
 #else
         g_crov[rp] = oc.r | (oc.g << 8) | (oc.b << 16) | (oc.a << 24);
 #endif
+    }
+#endif
+#ifdef NR_DIRECT
+    {
+        uint dfl = asuint(R[1].x), sm = DR_SM(dfl);
+        if (dfl & DR_SCAN) {
+            uint py = (uint)floor(i.pos.y / max(R[2].z, 1.0));
+            if (((py & 1u) != 0u) == ((dfl & DR_SCANODD) != 0u)) discard;
+        }
+        float Fg = ((fl & PF_FIXF) ? (float)(at >> 24) : c.a) / 128.0;
+        float3 S = c.rgb;
+        float f1 = min(Fg, 1.0);
+        if ((dfl & DR_LO) && Fg > 1.0) discard;
+        if ((dfl & DR_HIONLY) && Fg <= 1.0) discard;
+        if (dfl & DR_HI) f1 = saturate(Fg - 1.0);
+        if ((dfl & DR_PABE) && c.a < 128.0) {
+            f1 = (dfl & DR_PABE1) ? 1.0 : 0.0;
+        } else if (sm == 1u) S = c.rgb * Fg;
+        else if (sm == 2u) S = c.rgb * max(1.0 - Fg, 0.0);
+        else if (sm == 3u) S = c.rgb * (1.0 + Fg);
+        else if (sm == 4u) S = 0.0.xxx;
+        else if (sm == 5u) S = c.rgb * 2.0;
+        else if (sm == 6u) S = (min(Fg, 1.0) * 255.0).xxx;
+        float da = c.a;
+        if ((fl & PF_FBA) && da < 128.0) da += 128.0;
+        if (dfl & DR_F16) da = da >= 128.0 ? 128.0 : 0.0;
+        o.c0 = float4(min(S, 255.0), da) / 255.0;
+        o.c1 = f1.xxxx;
+        return o;
     }
 #endif
     float F = (fl & PF_FIXF) ? (float)(at >> 24) : c.a;

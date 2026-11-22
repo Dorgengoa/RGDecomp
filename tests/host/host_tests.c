@@ -4,7 +4,7 @@
  * Unit tests: pad_report, input_mapping, input_config, input_script,
  *             script_determinism, scaling, png_roundtrip, png_corrupt_control,
  *             pacing, audio_reg, audio_device, audio_focus, wide_fit, wide_present, wide_present_control,
- *             wide_policy, wide_any, wide_host, wide_layout, wide_menu, ui_scale, wide_strips, wide_sides, wide_card,
+ *             wide_policy, wide_any, wide_host, wide_layout, wide_menu, ui_scale, wide_strips, wide_sides, wide_card, wide_scene,
  *             menu_position, menu_3d.
  * Helpers used by the CTest scripts:
  *   script_dump <script> <out.bin>   input.py PINE blob (u32 count, u16 words)
@@ -1189,6 +1189,7 @@ static void wide_policy(void)
 #line 1176
 static uint8_t g_lpkt[0x140];
 static uint64_t g_lbuf[64] __attribute__((aligned(16)));
+#include "layout_journal.h"   /* (emufinal api2d) the layout runs on journals: lj_layout */
 static int lpkt_build(int x0, int x1, int ztest, int scx0, int scx1)
 {
     memset(g_lpkt, 0, sizeof g_lpkt);
@@ -1247,18 +1248,18 @@ static void wide_layout(void)
     CHECK(fabsf(rg_layout_map(500, RG_ANCHOR_RIGHT, 0, 512, 0.75f) - 503) < 1e-4f);
     CHECK(fabsf(rg_layout_map(77, RG_ANCHOR_NONE, 0, 512, 0.75f) - 77) < 1e-4f);
     int q = lpkt_build(20, 60, 0, 10, 99);
-    CHECK_EQ(rg_layout_scan_gif((uint8_t *)g_lbuf + 16, q - 1, NULL, 0), 5);
+    CHECK_EQ(lj_xrefs((uint8_t *)g_lbuf, (uint8_t *)g_lbuf + 16 * q), 5);
     /* inactive (4:3): nothing written */
     rg_layout_set_frame(1.0f, 1);
     rg_layout_task_begin(NULL);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 20);
     CHECK_EQ(lpkt_x(1), 60);
     /* 16:9: a left element shrinks toward the left edge, both vertex forms + scissor */
     rg_layout_set_frame(0.75f, 2);
     rg_layout_task_begin(NULL);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 15);
     CHECK_EQ(lpkt_x(1), 45);
@@ -1268,25 +1269,25 @@ static void wide_layout(void)
     CHECK_EQ((int)((g_lbuf[8] >> 16) & 0x7FF), 74);
     /* right / centre anchors */
     lpkt_build(440, 500, 0, 0, 511);
-    rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+    rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 458);
     CHECK_EQ(lpkt_x(1), 503);
     CHECK_EQ((int)((g_lbuf[8] >> 16) & 0x7FF), 511);  /* full-width scissor untouched */
     lpkt_build(200, 312, 0, 0, 511);
-    rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+    rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 214);
     CHECK_EQ(lpkt_x(1), 298);
     /* full screen, Z test and suppressed packets are left alone */
     lpkt_build(0, 512, 0, 0, 511);
-    rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+    rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 0);
     CHECK_EQ(lpkt_x(1), 512);
     lpkt_build(20, 60, 1, 0, 511);
-    rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+    rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 20);
     lpkt_build(20, 60, 0, 0, 511);
     rg_layout_suppress(1);
-    rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+    rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
     rg_layout_suppress(0);
     CHECK_EQ(lpkt_x(0), 20);
     /* two overlapping packets of one task share one anchor: a window across the
@@ -1308,8 +1309,8 @@ static void wide_layout(void)
         memcpy(pk1 + 0xF4, &cc, sizeof cc);
         lpkt_build(110, 150, 0, 0, 511);
         rg_layout_task_begin(NULL);
-        rg_layout_packet(pk1, NULL);
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(pk1, NULL);
+        lj_layout(g_lpkt, NULL);
         rg_layout_task_end();
         CHECK_EQ(lpkt_x(0), 147);   /* 256 + (110 - 256) * 0.75 = 146.5 (left would be 82.5) */
     }
@@ -1319,14 +1320,14 @@ static void wide_layout(void)
      * as the line grows; without the extent the short line is left-anchored */
     rg_layout_set_frame(0.75f, 13);
     lpkt_build(57, 76, 0, 0, 511);
-    rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+    rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
     CHECK_EQ(lpkt_x(0), 43);                    /* 57 * 0.75 = 42.75: left */
     rg_layout_set_frame(1.0f, 14);
     for (int fr = 0; fr < 4; fr++) {
         rg_layout_set_frame(0.75f, 15 + fr);
         lpkt_build(57, 76 + 60 * fr, 0, 0, 511);
         rg_layout_elem_begin(57.0f, 466.0f);
-        rg_layout_task_begin(NULL); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+        rg_layout_task_begin(NULL); lj_layout(g_lpkt, NULL); rg_layout_task_end();
         rg_layout_elem_end();
         CHECK_EQ(lpkt_x(0), 107);               /* 256 + (57 - 256) * 0.75 = 106.75: centre */
     }
@@ -1344,10 +1345,10 @@ static void wide_layout(void)
             for (int fr = 0; fr < 3; fr++) {
                 rg_layout_set_frame(0.75f, 21 + 10 * mode + fr);
                 lpkt_build(100, 400, 0, 0, 511);
-                rg_layout_task_begin(&hud_task); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+                rg_layout_task_begin(&hud_task); lj_layout(g_lpkt, NULL); rg_layout_task_end();
                 lpkt_build(110, 150, 0, 0, 511);
                 if (mode != 1) rg_layout_follow_begin(&hud_task);
-                rg_layout_task_begin(&menu_task); rg_layout_packet(g_lpkt, NULL); rg_layout_task_end();
+                rg_layout_task_begin(&menu_task); lj_layout(g_lpkt, NULL); rg_layout_task_end();
                 rg_layout_follow_end();
                 fx[mode] = lpkt_x(0);
             }
@@ -1405,25 +1406,25 @@ static void wide_menu(void)
     /* a field HUD task: a left element stays left-anchored */
     rg_layout_task_begin(&hud_fn);
     lpkt_cover(20, 60, 100, 120, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     CHECK(lcov_x(0) == 15 && lcov_x(1) == 45);
     /* a 32-bit full-screen packet (a scene capture / fade) in a task: not a menu */
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(0, 512, 0, 448, 0x00);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 0 && lcov_x(1) == 512);
     /* the menu background (PSMT8, covering): squeezed about the centre with the menu */
     lpkt_cover(0, 512, 0, 448, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 64 && lcov_x(1) == 448);
     /* the menu's panel in the left third: centre-anchored with its background */
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 79 && lcov_x(1) == 109);   /* 256 + (20 - 256) * 0.75 = 79 */
     /* the scene capture drawn after it still covers the canvas */
     lpkt_cover(0, 512, 0, 448, 0x00);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 0 && lcov_x(1) == 512);
     rg_layout_task_end();
     rg_layout_set_frame(0.75f, 32);
@@ -1433,25 +1434,25 @@ static void wide_menu(void)
      * HUD task keeps its anchor */
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 79);
     rg_layout_task_end();
     rg_layout_task_begin(&hud_fn);
     lpkt_cover(20, 60, 100, 120, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 15);
     rg_layout_task_end();
     /* the menu closed: two drawn frames without its background -> an ordinary task */
     rg_layout_set_frame(0.75f, 33);
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     rg_layout_set_frame(0.75f, 34);
     CHECK(!rg_layout_menu_screen());
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     CHECK(lcov_x(0) == 15);
     /* menu sprites off the 4:3 screen (GIF tag PRE: PRIM sprite): one slid out entirely
@@ -1460,7 +1461,7 @@ static void wide_menu(void)
     rg_layout_set_frame(0.75f, 36);
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(0, 512, 0, 448, 0x13);              /* the menu's background: a menu task */
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     for (int c = 0; c < 2; c++) {
         int sx0 = c == 0 ? -100 : -40, sx1 = c == 0 ? -20 : 40;
         lpkt_cover(sx0, sx1, 100, 120, 0x13);
@@ -1481,7 +1482,7 @@ static void wide_menu(void)
         t[3] = (uint32_t)(q - 1) | 0x50000000u;
         uint8_t *cur = (uint8_t *)g_lbuf + 16 * q;
         LPKT_PUT(0xF4, cur);
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         int xa = ((int)(g_lbuf[2 * 4] & 0xFFFF) - L + 8) / 16, xb = ((int)(g_lbuf[2 * 6] & 0xFFFF) - L + 8) / 16;
         if (c == 0) {
             CHECK(xa == xb);                                   /* hidden */
@@ -1521,7 +1522,7 @@ static int msprite_xu(int sx0, int sx1, int u1, int *xb)
     t[3] = (uint32_t)(q - 1) | 0x50000000u;
     uint8_t *cur = (uint8_t *)g_lbuf + 16 * q;
     LPKT_PUT(0xF4, cur);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     *xb = ((int)(g_lbuf[2 * 6] & 0xFFFF) - L + 8) / 16;
     return ((int)(g_lbuf[2 * 4] & 0xFFFF) - L + 8) / 16;
 }
@@ -1545,10 +1546,10 @@ static void menu_position(void)
         rg_layout_set_frame(0.75f, 41 + pass);
         rg_layout_task_begin(&menu_fn);
         lpkt_cover(0, 512, 0, 448, 0x13);          /* the menu background: a menu task */
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         int b0 = lcov_x(0), b1 = lcov_x(1);
         lpkt_cover(20, 60, 100, 120, 0x14);        /* a panel */
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         int p0 = lcov_x(0);
         rg_layout_task_end();
         if (pass == 0 || pass == 3) {
@@ -1561,7 +1562,7 @@ static void menu_position(void)
         /* a help sheet / results task registered as centred */
         rg_layout_task_begin(&ctr_fn);
         lpkt_cover(0, 512, 0, 448, 0x13);
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         CHECK(lcov_x(0) == 64 && lcov_x(1) == 448);
         rg_layout_task_end();
     }
@@ -1571,7 +1572,7 @@ static void menu_position(void)
     rg_layout_set_frame(0.75f, 50);
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(0, 512, 0, 448, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     xa = msprite_x(520, 560, &xb);
     CHECK(xa == xb);
     rg_layout_wide_begin();
@@ -1593,7 +1594,7 @@ static void menu_position(void)
     rg_layout_set_frame(0.75f, 51);
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(0, 512, 0, 448, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     xa = msprite_xu(0, 256, 2, &xb);
     CHECK(xa == 0 && xb == 256);
     xa = msprite_xu(256, 512, 2, &xb);
@@ -1646,7 +1647,7 @@ static void menu_3d(void)
         rg_layout_set_frame(0.75f, 61 + pass);
         rg_layout_task_begin(&menu_fn);
         lpkt_cover(0, 512, 0, 448, 0x13);          /* the menu background: a menu task */
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         vpk_fill();
         rg_layout_view_packet(g_vpk);
         float vdx = rg_layout_view_dx();               /* the composite's box shift */
@@ -1671,7 +1672,7 @@ static void menu_3d(void)
         rg_layout_task_end();
         rg_layout_task_begin(&ctr_fn);
         lpkt_cover(0, 512, 0, 448, 0x13);
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         vpk_fill();
         rg_layout_view_packet(g_vpk);
         CHECK(vpk_same());
@@ -1682,7 +1683,7 @@ static void menu_3d(void)
     rg_layout_set_frame(1.0f, 70);
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(0, 512, 0, 448, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     vpk_fill();
     rg_layout_view_packet(g_vpk);
     CHECK(vpk_same());
@@ -1777,7 +1778,7 @@ static void ui_scale(void)
         CHECK(!rg_layout_active());               /* no X squeeze: the WIDE sites unchanged */
         rg_layout_task_begin(&hud_fn);
         lpkt_cover(20, 60, 400, 420, 0x13);
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         rg_layout_task_end();
         CHECK_EQ(lcov_x(0), 25);
         CHECK_EQ(lcov_x(1), 75);
@@ -1788,10 +1789,10 @@ static void ui_scale(void)
     rg_layout_set_frame(1.0f, 43);
     rg_layout_task_begin(&menu_fn);
     lpkt_cover(0, 512, 0, 448, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 0 && lcov_x(1) == 512 && lcov_y(1) == 448);
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 20 && lcov_x(1) == 60 && lcov_y(0) == 100);
     rg_layout_task_end();
     /* 16:9 + 125%: the squeeze times the UI scale in X */
@@ -1800,7 +1801,7 @@ static void ui_scale(void)
     CHECK(rg_layout_active());
     rg_layout_task_begin(&hud_fn);
     lpkt_cover(20, 60, 400, 420, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     CHECK_EQ(lcov_x(0), 19);                      /* 20 * 0.9375 = 18.75 */
     CHECK_EQ(lcov_x(1), 56);                      /* 60 * 0.9375 = 56.25 */
@@ -1810,7 +1811,7 @@ static void ui_scale(void)
     rg_layout_set_frame(1.0f, 46);
     rg_layout_task_begin(&hud_fn);
     lpkt_cover(20, 60, 400, 420, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     CHECK(lcov_x(0) == 20 && lcov_y(0) == 400);
     rg_layout_set_frame(1.0f, 47);
@@ -1826,7 +1827,7 @@ static void wide_strips(void)
     rg_layout_set_frame(0.75f, 41);
     rg_layout_task_begin(&menu_fn);
     int q = spkt_build(0);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK_EQ(((int)(g_sbuf[2 * 6] & 0xFFFF) - L + 8) / 16, 64);     /* background about the centre */
     CHECK_EQ(((int)(g_sbuf[2 * 8] & 0xFFFF) - L + 8) / 16, 448);
     CHECK_EQ(g_sbuf[2 * 10] & 0xFFFF, g_sbuf[2 * 12] & 0xFFFF);       /* off-screen sprite hidden */
@@ -1852,16 +1853,16 @@ static void wide_strips(void)
     CHECK_EQ(g_sbuf[2 * (spkt_qw() - 1) + 1], 0x01ull);
     /* a second layer of the same drawing function over the same rows: no strips */
     q = spkt_build(0);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK_EQ(spkt_qw(), q);
     /* another function's layer replaces them */
     q = spkt_build(0);
-    rg_layout_packet(g_lpkt, &other_fn);
+    lj_layout(g_lpkt, &other_fn);
     CHECK_EQ(spkt_qw(), q + 162);
     /* a later layer of the first function reaching further out (x -64: squeezed edge 16
      * instead of 64) is extended from its own edge, on the left only */
     q = spkt_build(-64);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK_EQ(spkt_qw(), q + 1 + 16 * 5 + 1);
     rg_layout_task_end();
     /* dedicated menu task: on its first frame a packet drawn before its background keeps
@@ -1876,14 +1877,14 @@ static void wide_strips(void)
             continue;
         rg_layout_task_begin(&ded_fn);
         lpkt_cover(20, 60, 100, 120, 0x14);
-        rg_layout_packet(g_lpkt, NULL);
+        lj_layout(g_lpkt, NULL);
         if (fr == 0)
             CHECK_EQ(lcov_x(0), 15);                /* first ever frame: own anchor */
         if (fr == 5)
             CHECK_EQ(lcov_x(0), 79);                /* reopened: the menu from its first packet */
         if (bgnow) {
             lpkt_cover(0, 512, 0, 448, 0x13);
-            rg_layout_packet(g_lpkt, NULL);
+            lj_layout(g_lpkt, NULL);
         }
         rg_layout_task_end();
     }
@@ -1916,7 +1917,7 @@ static void wide_card(void)
     rg_layout_task_begin(&card_fn);
     rg_layout_card_bg_begin(0.5f);
     lpkt_cover(-200, 568, -200, 568, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_card_bg_end();
     rg_layout_task_end();
     rg_aspect_step_settings(&c, s, 1, 0, 0, 0, &f);
@@ -1926,7 +1927,7 @@ static void wide_card(void)
     rg_layout_task_begin(&card_fn);
     rg_layout_card_bg_begin(1.0f);
     lpkt_cover(-200, 568, -200, 568, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_card_bg_end();
     rg_layout_task_end();
     CHECK(rg_layout_card_screen());
@@ -1939,10 +1940,10 @@ static void wide_card(void)
     rg_layout_task_begin(&card_fn);
     rg_layout_card_bg_begin(1.0f);
     lpkt_cover(-200, 568, -200, 568, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_card_bg_end();
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK(lcov_x(0) == 79 && lcov_x(1) == 109);
     rg_layout_task_end();
     /* fading out (a cancel): still wide while it is drawn at all */
@@ -1950,7 +1951,7 @@ static void wide_card(void)
     rg_layout_task_begin(&card_fn);
     rg_layout_card_bg_begin(0.4f);
     lpkt_cover(-200, 568, -200, 568, 0x13);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_card_bg_end();
     rg_layout_task_end();
     CHECK(rg_layout_card_screen());
@@ -1964,7 +1965,7 @@ static void wide_card(void)
     rg_aspect_set_current(&f);
     rg_layout_task_begin(&card_fn);
     lpkt_cover(20, 60, 100, 120, 0x14);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     rg_layout_task_end();
     rg_aspect_step_settings(&c, s, 1, 0, 0, 0, &f);
     CHECK(f.game_wide == 0 && f.content_num == 4);
@@ -1974,6 +1975,89 @@ static void wide_card(void)
     rg_layout_set_detect(0);
     rg_layout_set_frame(1.0f, 60);
     rg_settings_destroy(s);
+}
+
+/* Insectron versus screens (lane inswide 2026-11-13, docs/WIDESCREEN.md "Insectron versus
+ * screens"): a scene menu task (rg_layout_menu_scene_task: the INSMENU menus over the stadium,
+ * no background of their own) is laid out as one 4:3 menu block from its first packet (left
+ * position: a panel at 200..300 goes to 150..225, not about its own centre to 214..289; a bar
+ * running past the 4:3 right edge reaches the canvas edge); RG_LAYOUT_SCENE_MENU=0: per-element
+ * as before.  The loading screen's packets (rg_layout_loading_begin / _end, outside any task)
+ * are a centred menu: its covering indexed picture is squeezed to 64..448, not left over the
+ * canvas; RG_LAYOUT_LOADING_WIDE=0: left as before. */
+static void wide_scene(void)
+{
+    static int scn_fn, hud_fn;
+    int xa, xb;
+    host_putenv("RG_LAYOUT_SCENE_MENU=");
+    host_putenv("RG_LAYOUT_LOADING_WIDE=");
+    rg_layout_set_detect(0);
+    rg_layout_set_frame(1.0f, 70);
+    rg_layout_set_detect(1);
+    rg_layout_set_menu_position(1, 0.0f);
+    rg_layout_menu_scene_task(&scn_fn);
+    rg_layout_set_frame(0.75f, 71);
+    rg_layout_task_begin(&scn_fn);
+    lpkt_cover(200, 300, 100, 120, 0x14);          /* a panel, no background drawn */
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 150 && lcov_x(1) == 225);
+    xa = msprite_xu(300, 530, 2, &xb);             /* a header bar bleeding off the right edge */
+    CHECK(xa == 225 && xb == 512);
+    lpkt_cover(0, 512, 402, 430, 0x13);            /* an edge-to-edge band: keeps covering */
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 0 && lcov_x(1) == 512);
+    rg_layout_task_end();
+    /* another task: per-element (its own rectangle in the middle third: about the centre) */
+    rg_layout_task_begin(&hud_fn);
+    lpkt_cover(200, 300, 100, 120, 0x14);
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 214 && lcov_x(1) == 289);
+    rg_layout_task_end();
+    /* the switch off: the scene task is per-element too */
+    host_putenv("RG_LAYOUT_SCENE_MENU=0");
+    rg_layout_set_frame(0.75f, 72);
+    rg_layout_task_begin(&scn_fn);
+    lpkt_cover(200, 300, 100, 120, 0x14);
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 214 && lcov_x(1) == 289);
+    rg_layout_task_end();
+    host_putenv("RG_LAYOUT_SCENE_MENU=");
+    /* a whole-screen widget's end cap off the 4:3 screen (the INSECT header bar's 528..544)
+     * stays past the canvas edge; RG_LAYOUT_ELEM_OFFSCREEN=0: squeezed about the centre (460) */
+    host_putenv("RG_LAYOUT_ELEM_OFFSCREEN=");
+    rg_layout_task_begin(&hud_fn);
+    rg_layout_elem_begin(-32.0f, 544.0f);
+    lpkt_cover(528, 544, 10, 26, 0x14);
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 528 && lcov_x(1) == 544);
+    lpkt_cover(40, 84, 8, 44, 0x14);               /* a piece on the screen: centred with it */
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 94);
+    host_putenv("RG_LAYOUT_ELEM_OFFSCREEN=0");
+    lpkt_cover(528, 544, 10, 26, 0x14);
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 460 && lcov_x(1) == 472);
+    host_putenv("RG_LAYOUT_ELEM_OFFSCREEN=");
+    rg_layout_elem_end();
+    rg_layout_task_end();
+    /* the loading screen (no task): a covering indexed picture, centred whatever the position */
+    rg_layout_set_frame(0.75f, 73);
+    rg_layout_loading_begin();
+    lpkt_cover(0, 512, 0, 448, 0x13);
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 64 && lcov_x(1) == 448);
+    rg_layout_loading_end();
+    host_putenv("RG_LAYOUT_LOADING_WIDE=0");
+    rg_layout_set_frame(0.75f, 74);
+    rg_layout_loading_begin();
+    lpkt_cover(0, 512, 0, 448, 0x13);
+    lj_layout(g_lpkt, NULL);
+    CHECK(lcov_x(0) == 0 && lcov_x(1) == 512);     /* left over the canvas (stretched) */
+    rg_layout_loading_end();
+    host_putenv("RG_LAYOUT_LOADING_WIDE=");
+    rg_layout_set_menu_position(1, 0.0f);
+    rg_layout_set_detect(0);
+    rg_layout_set_frame(1.0f, 80);
 }
 
 /* Menu sides (2026-10-31, docs/WIDESCREEN.md "Menu sides"): a menu's shading layer (one
@@ -1991,7 +2075,7 @@ static void wide_sides(void)
     rg_layout_task_begin(&menu_fn);
     int q = spkt_build(0);
     g_sbuf[2 * 7] = (100 * 16) | ((uint64_t)(448 * 16) << 16);      /* u 0..100 over 512 px */
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK_EQ(((int)(g_sbuf[2 * 6] & 0xFFFF) - L + 8) / 16, 0);       /* left over the canvas */
     CHECK_EQ(((int)(g_sbuf[2 * 8] & 0xFFFF) - L + 8) / 16, 512);
     CHECK_EQ(g_sbuf[2 * 10] & 0xFFFF, g_sbuf[2 * 12] & 0xFFFF);       /* small one still hidden */
@@ -2001,7 +2085,7 @@ static void wide_sides(void)
     rg_layout_set_frame(0.5625f, 62);
     rg_layout_task_begin(&menu_fn);
     q = spkt_build(0);
-    rg_layout_packet(g_lpkt, NULL);
+    lj_layout(g_lpkt, NULL);
     CHECK_EQ(((int)(g_sbuf[2 * 6] & 0xFFFF) - L + 8) / 16, 112);
     /* PRIM + 2 sides x (16 bands x 5 + one extra sprite at the turn) + the colour */
     CHECK_EQ(spkt_qw(), q + 1 + 2 * (16 * 5 + 4) + 1);
@@ -2046,7 +2130,7 @@ static void wide_sides(void)
         LPKT_PUT(0xF4, cur);
         q = r;
     }
-    rg_layout_packet(g_lpkt, &menu_fn);
+    lj_layout(g_lpkt, &menu_fn);
     /* tile 6 (x 495..559, across the edge): whole, 256 + (495 - 256) * 0.5625 = 390.4 */
     CHECK_EQ(((int)(g_sbuf[2 * (4 + 12 * 4 + 1)] & 0xFFFF) - L + 8) / 16, 390);
     CHECK_EQ(((int)(g_sbuf[2 * (4 + 13 * 4 + 3)] & 0xFFFF) - L + 8) / 16, 426);
@@ -2084,7 +2168,7 @@ static void wide_sides(void)
         uint8_t *cur = (uint8_t *)g_sbuf + 16 * r;
         LPKT_PUT(0xF4, cur);
         q = r;
-        rg_layout_packet(g_lpkt, &menu_fn);
+        lj_layout(g_lpkt, &menu_fn);
         /* PRIM + 3 positions x 2 passes x (RGBAQ + UV, XYZ, UV, XYZ) + colour restored */
         CHECK_EQ(spkt_qw(), q + 1 + 3 * 2 * 5 + 1);
         int ok = 1;
@@ -2562,6 +2646,7 @@ static const test k_tests[] = {
     { "wide_strips", wide_strips },
     { "wide_sides", wide_sides },
     { "wide_card", wide_card },
+    { "wide_scene", wide_scene },
     { "menu_position", menu_position },
     { "menu_3d", menu_3d },
 };

@@ -1,25 +1,21 @@
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 /* VU0 code as mwcc intrinsics (no inline-assembly blocks): vf0 = (0,0,0,1) bound under
  * vu0_mmi_reg_binding. The empty `if (o) { o = launder(o); }` before the last store emits no
  * code but keeps a basic-block boundary, reproducing the original scheduling. */
 #pragma vu0_mmi_reg_binding on
 typedef rg_u128 __attribute__((aligned(4))) rgvb_vz177430_t; /* rg:vu0bind vf0 */
-#define vz177430 RG_VU0_BIND_VF(0, rgvb_vz177430_t)
+/* #define vz177430 RG_VU0_BIND_VF(0, rgvb_vz177430_t)  (rg:vu0plain: a local of each function) */
 
 
 /* d = (0,0,0,1) */
 #define SPL177430(p, T) if (p) { p = (T *)(s32)(u32)p; }
 
-static inline void UnitVector_177430(rg_vu0_state *rg_vu0_p_, void *d)
+static inline void UnitVector_177430(void *d)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
-    *(rg_u128 *)d = vz177430;
+    *(rg_u128 *)d = RGV_VF0;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 extern "C" u8 D_00470090[];
@@ -68,7 +64,7 @@ public:
 };
 
 O177430::O177430()
-{ RG_VU0_FRAME;
+{ 
     O177430 *o = this;
     P177430 *p;
 
@@ -86,13 +82,13 @@ O177430::O177430()
     p->f10 = p->f20;
     p->f24 = 25.0f;
     p->f28 = 0;
-    UnitVector_177430(&rg_vu0, o->vD0);
-    UnitVector_177430(&rg_vu0, o->vE0);
-    UnitVector_177430(&rg_vu0, o->vF0);
-    UnitVector_177430(&rg_vu0, (u8 *)o + 0x50);
-    UnitVector_177430(&rg_vu0, (u8 *)o + 0x60);
+    UnitVector_177430(o->vD0);
+    UnitVector_177430(o->vE0);
+    UnitVector_177430(o->vF0);
+    UnitVector_177430((u8 *)o + 0x50);
+    UnitVector_177430((u8 *)o + 0x60);
     SPL177430(o, O177430)
-    UnitVector_177430(&rg_vu0, o->v120);
+    UnitVector_177430(o->v120);
     *(f32 *)((u8 *)o + 0x68) = 1.0f;
     o->fF8 = 1.0f;
     *(s32 *)((u8 *)o + 0x70) = 0;

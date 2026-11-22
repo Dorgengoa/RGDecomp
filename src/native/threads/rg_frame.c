@@ -148,6 +148,16 @@ static void note_flow(int id, ps2k_entry_fn entry)
 /* StartThread hook (kernel): park a convertible thread for the driver */
 static void start_hook(int id, ps2k_entry_fn entry, void *arg)
 {
+    if (rg_threads_mode() == RG_THREADS_SERVICE) {
+        /* slice 1 (RG_THREADS=service, the oracle twin): the tick becomes an HLE service step as it starts (emurt
+         * kern: was SysTickThreadStart_1c3470's own call, with the step registration's wait / step) */
+        for (int i = 0; i < g_nconv; i++)
+            if (g_conv[i]->entry == (void *)entry && !strcmp(g_conv[i]->name, "SysTickThreadMain_1c33f0")) {
+                rg_threads_service(id, g_conv[i]->wait, g_conv[i]->step, 1, g_conv[i]->name);
+                break;
+            }
+        return;
+    }
     if (!rg_frame_native())
         return;
     const rg_thread_conv *c = NULL;

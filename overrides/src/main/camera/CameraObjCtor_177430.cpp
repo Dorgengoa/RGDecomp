@@ -1,9 +1,16 @@
-/* rg-override: replaces game/src/main/camera/CameraObjCtor_177430.cpp sha256 eba8ed77567046c1ee26f18b7282accd74936bf5bef0b4fc64d9d3a912deba92
+/* rg-override: replaces game/src/main/camera/CameraObjCtor_177430.cpp sha256 fd266647672892e0a4f22363f1b51d9eaa385f10624f282b736115065eaad219
  * why: the one real C++ constructor (PLAN transform 3 exception).  De-virtualised
  * classes have no implicit vptr stores, so the ctor becomes the C-linkage game
  * symbol its callers use, with the two vptr stores spelled out (docs/DEVIRT.md). */
+/* (emufinal fold) plain vector math: tools/vu0/vu0plain.py's translation of this override's former VU0-model
+ * text (RG_VU0_PLAIN folded, docs/NATIVE-CPU.md section 10); edit it as ordinary C. */
 #include "types.h"
-#include "vu0inline.h"
+/* vu0inline.h helpers (port replacement), as plain code: */
+/* d = (0,0,0,1) */
+static inline void Vu0UnitVector_f(void *d)
+{
+    rgv_st(d, RGV_VF0);                                         /* sqc2 vf0, 0(d) */
+}
 
 extern "C" u8 D_00470090[];
 extern "C" u8 D_00470340[];
@@ -50,7 +57,7 @@ public:
 };
 
 extern "C" void CameraObjCtor_177430(O177430 *o)
-{ RG_VU0_FRAME;
+{ 
     P177430 *p;
 
     /* what mwcc's O177430::O177430() did implicitly: the inlined base ctor
@@ -75,12 +82,12 @@ extern "C" void CameraObjCtor_177430(O177430 *o)
     p->f10 = p->f20;
     p->f24 = 25.0f;
     p->f28 = 0;
-    Vu0UnitVector(o->vD0);
-    Vu0UnitVector(o->vE0);
-    Vu0UnitVector(o->vF0);
-    Vu0UnitVector((u8 *)o + 0x50);
-    Vu0UnitVector((u8 *)o + 0x60);
-    Vu0UnitVector(o->v120);
+    Vu0UnitVector_f(o->vD0);
+    Vu0UnitVector_f(o->vE0);
+    Vu0UnitVector_f(o->vF0);
+    Vu0UnitVector_f((u8 *)o + 0x50);
+    Vu0UnitVector_f((u8 *)o + 0x60);
+    Vu0UnitVector_f(o->v120);
     *(f32 *)((u8 *)o + 0x68) = 1.0f;
     o->fF8 = 1.0f;
     *(s32 *)((u8 *)o + 0x70) = 0;

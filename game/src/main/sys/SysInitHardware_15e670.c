@@ -30,7 +30,7 @@ void SysInitHardware_15e670(void)
     sceGsResetPath();
     sceGsSyncV(0);
     sceGsResetGraph_108110(0, 1, 2, 1);
-    rg_gs_reg_w64(RG_GS_PMODE, ((u64)rg_gs_reg_r64(RG_GS_PMODE)) & ~3LL);
+    HW_W64(0x12000000u, ((u64)HW_R64(0x12000000u)) & ~3LL);
     GsClearDoubleBuffers_15e600();
     LoadIopModules_15e240();
     PadOpenPorts_1c6bf0();

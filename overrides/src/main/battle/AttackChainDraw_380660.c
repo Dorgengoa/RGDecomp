@@ -6,6 +6,7 @@
 #line 1
 #pragma optimization_level 3
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 1 (src/settings/rg_aspect.h) */
 extern float rg_aspect_d(void);
 extern float rg_hud_xscale(void);
@@ -215,19 +216,19 @@ void AttackChainDraw_380660(Obj *o)
     if (t1 != 0 && t2 != 0) {
         DrawListAddTexLoad_1418c0(h, 0x32D, 1.0f);
         g = ((s32)DrawListBeginPrim_141b00(h));
-        GsPktSetTextured_13e400(g, 1);
-        GsPktSetOriginMode_13e2f0(g, 0);
-        GsPktSetUseUV_13e3e0(g, 1);
-        GsPktSetAlphaBlend_13e500(g, 1);
-        GsPktSetBlendMode_13e4f0(g, 1);
-        GsPktEnableAlphaTest_13e4d0(g, 1);
-        GsPktSetZWriteMask_13e430(g, 0);
-        GsPktEnableZTest_13e460(g, 0);
-        GsPktSetTexFilter_13e3d0(g, 1);
-        GsPktOpenPrim_13f730(g, 0);
-        GsPktSetRGBAQ_13ee40(g, 0, 0, 0, 0x80);
-        GsPktSetXYZf_13f060(g, 0.0f, 0.0f, -1.0f);
-        GsPktClose_13f5b0(g);
+        rg2d_textured(g, 1);
+        rg2d_origin_mode(g, 0);
+        rg2d_use_uv(g, 1);
+        rg2d_blend_on(g, 1);
+        rg2d_blend_mode(g, 1);
+        rg2d_atest_on(g, 1);
+        rg2d_zwrite_mask(g, 0);
+        rg2d_ztest_on(RG2D_H(g), 0);
+        rg2d_filter(g, 1);
+        rg2d_prims(g, RG2D_POINT);
+        rg2d_rgbaq(g, 0, 0, 0, 0x80);
+        rg2d_xyf(g, 0.0f, 0.0f, -1.0f);
+        rg2d_flush(g);
         k16 = 16.0f * sc;
         k8 = 8.0f * sc;
         cols = *(Cols *)D_004540D0;
@@ -263,16 +264,16 @@ void AttackChainDraw_380660(Obj *o)
                             fb[1] = D_0047D288 * tt;
                             fb[2] = D_0047D7E0 * tt;
                             fb[3] = D_0047D5D0 * tt;
-                            GsPktSetBlendMode_13e4f0(g, 1);
+                            rg2d_blend_mode(g, 1);
                             u = tt * tt;
                             u = 1.0f - u;
                             s1 = 32.0f + 16.0f * u;
                             s2 = 32.0f + 96.0f * u;
-                            GsPktOpenPrim_13f730(g, 6);
-                            GsPktSetTexture_13ec00(g, t1);
+                            rg2d_prims(g, RG2D_SPRITE);
+                            rg2d_texture_node(g, t1);
                             GsDrawSpriteCenteredAlpha_383480(g, &D_00463BB0[kind], p->mC, p->m10, s1, s1, tt);
                             GsDrawSpriteCenteredAlpha_383480(g, &D_00463CC0, p->mC, p->m10, s2, s2, tt);
-                            GsPktClose_13f5b0(g);
+                            rg2d_flush(g);
                             j = 0;
                             m = 4.0f + (f32)(8.0f * u);
                             tt = k16 + sc * m;
@@ -280,25 +281,25 @@ void AttackChainDraw_380660(Obj *o)
                             for (; j < 4; j++) {
                                 sz = 24.0f * fa[j];
                                 cols.c[1].w = 128.0f * fb[j];
-                                GsPktOpenPrim_13f730(g, 6);
-                                GsPktSetTexture_13ec00(g, t1);
+                                rg2d_prims(g, RG2D_SPRITE);
+                                rg2d_texture_node(g, t1);
                                 GsDrawSpriteCentered_3834d0(g, &D_00463C70, &cols.c[1], p->mC - tt, p->m10 - u, sz, sz);
                                 GsDrawSpriteCentered_3834d0(g, &D_00463C80, &cols.c[1], p->mC + tt, p->m10 - u, sz, sz);
                                 GsDrawSpriteCentered_3834d0(g, &D_00463C90, &cols.c[1], p->mC - tt, p->m10 + u, sz, sz);
                                 GsDrawSpriteCentered_3834d0(g, &D_00463CA0, &cols.c[1], p->mC + tt, p->m10 + u, sz, sz);
-                                GsPktClose_13f5b0(g);
-                                GsPktSetBlendMode_13e4f0(g, 2);
+                                rg2d_flush(g);
+                                rg2d_blend_mode(g, 2);
                             }
-                            GsPktSetBlendMode_13e4f0(g, 1);
+                            rg2d_blend_mode(g, 1);
                         }
                     }
                     if (d <= 20.0f) {
                         V4 *pt;
                         V4 c __attribute__((aligned(16)));
                         tt = 1.0f - d / 20.0f;
-                        GsPktSetBlendMode_13e4f0(g, 2);
-                        GsPktOpenPrim_13f730(g, 6);
-                        GsPktSetTexture_13ec00(g, t1);
+                        rg2d_blend_mode(g, 2);
+                        rg2d_prims(g, RG2D_SPRITE);
+                        rg2d_texture_node(g, t1);
                         pt = p->pts;
                         u = 1.0f - tt * tt;
                         for (j = 0; j < 32; j++, pt++) {
@@ -306,8 +307,8 @@ void AttackChainDraw_380660(Obj *o)
                             c.w = 128.0f * sqrtf(tt);
                             GsDrawSpriteCentered_3834d0(g, &D_00463CD0, &c, p->mC + sc * (pt->x + pt->z * u), p->m10 + D_0047D7EC * (pt->y + pt->w * u), 8.0f, 8.0f);
                         }
-                        GsPktClose_13f5b0(g);
-                        GsPktSetBlendMode_13e4f0(g, 1);
+                        rg2d_flush(g);
+                        rg2d_blend_mode(g, 1);
                     }
                     continue;
                 }
@@ -326,20 +327,20 @@ void AttackChainDraw_380660(Obj *o)
                 }
                 if (((short)AttackChainGetPhase_382eb0(o)) >= 4) {
                     cols.c[0].w = 64.0f;
-                    GsPktOpenPrim_13f730(g, 6);
-                    GsPktSetTexture_13ec00(g, t1);
+                    rg2d_prims(g, RG2D_SPRITE);
+                    rg2d_texture_node(g, t1);
                     GsDrawSpriteCentered_3834d0(g, &D_00463C70, &cols.c[0], p->mC - k16, p->m10 - D_0047D7E8, 24.0f, 24.0f);
                     GsDrawSpriteCentered_3834d0(g, &D_00463C80, &cols.c[0], p->mC + k16, p->m10 - D_0047D7E8, 24.0f, 24.0f);
                     GsDrawSpriteCentered_3834d0(g, &D_00463C90, &cols.c[0], p->mC - k16, p->m10 + D_0047D7E8, 24.0f, 24.0f);
                     GsDrawSpriteCentered_3834d0(g, &D_00463CA0, &cols.c[0], p->mC + k16, p->m10 + D_0047D7E8, 24.0f, 24.0f);
                     GsDrawSpriteCenteredAlpha_383480(g, &D_00463BB0[kind], p->mC, p->m10, 32.0f, 32.0f, 0.5f);
-                    GsPktClose_13f5b0(g);
+                    rg2d_flush(g);
                     res = 1;
                 } else {
                     res = 4;
                     if (dd >= 30.0f) {
-                        GsPktOpenPrim_13f730(g, 6);
-                        GsPktSetTexture_13ec00(g, t1);
+                        rg2d_prims(g, RG2D_SPRITE);
+                        rg2d_texture_node(g, t1);
                         j = 0;
                         m = (2.0f * (dd - 30.0f)) / 15.0f;
                         sz = 128.0f * al;
@@ -361,7 +362,7 @@ void AttackChainDraw_380660(Obj *o)
                             GsDrawSpriteCentered_3834d0(g, &D_00463C50, &cols.c[0], p->mC - tt, p->m10 + u, r, r);
                             GsDrawSpriteCentered_3834d0(g, &D_00463C60, &cols.c[0], p->mC + tt, p->m10 + u, r, r);
                         }
-                        GsPktClose_13f5b0(g);
+                        rg2d_flush(g);
                         continue;
                     }
                         a2 = 128.0f * al;
@@ -369,8 +370,8 @@ void AttackChainDraw_380660(Obj *o)
                         cols.c[0].w = a2;
                         near = dd <= 8.0f;
                         sel = &cols.c[(u8)near];
-                        GsPktOpenPrim_13f730(g, 6);
-                        GsPktSetTexture_13ec00(g, t1);
+                        rg2d_prims(g, RG2D_SPRITE);
+                        rg2d_texture_node(g, t1);
                         GsDrawSpriteCentered_3834d0(g, &D_00463C70, sel, p->mC - k16, p->m10 - D_0047D7E8, 24.0f, 24.0f);
                         GsDrawSpriteCentered_3834d0(g, &D_00463C80, sel, p->mC + k16, p->m10 - D_0047D7E8, 24.0f, 24.0f);
                         GsDrawSpriteCentered_3834d0(g, &D_00463C90, sel, p->mC - k16, p->m10 + D_0047D7E8, 24.0f, 24.0f);
@@ -386,7 +387,7 @@ void AttackChainDraw_380660(Obj *o)
                             GsDrawSpriteCentered_3834d0(g, &D_00463C90, &cols.c[1], p->mC - ox, p->m10 + oy, 24.0f, 24.0f);
                             GsDrawSpriteCentered_3834d0(g, &D_00463CA0, &cols.c[1], p->mC + ox, p->m10 + oy, 24.0f, 24.0f);
                         }
-                        GsPktClose_13f5b0(g);
+                        rg2d_flush(g);
                         if (dd <= 45.0f && dd <= 8.0f) {
                             cols.c[1].w = a2;
                             DrawRotatedQuad_383c70(g, &D_00463CB0, t1, &cols.c[1], p->mC, p->m10 - D_0047D7F4, 58.0f, 20.0f, 0.0f);
@@ -400,15 +401,15 @@ void AttackChainDraw_380660(Obj *o)
                                     tb[1] = D_0047D7C4 * r;
                                     tb[2] = D_0047D5D0 * r;
                                     tb[3] = D_0047D7CC * r;
-                                    GsPktSetBlendMode_13e4f0(g, 1);
+                                    rg2d_blend_mode(g, 1);
                                     j = 0;
                                     img = &D_00463BB0[kind];
                                     for (; j < 4; j++) {
                                         cols.c[1].w = al * (128.0f * tb[j]);
                                         DrawRotatedQuadAlpha_383c20(g, img, t1, p->mC, p->m10, 32.0f * ta[j], 32.0f * ta[j], al * tb[j], 0.0f);
-                                        GsPktSetBlendMode_13e4f0(g, 2);
+                                        rg2d_blend_mode(g, 2);
                                     }
-                                    GsPktSetBlendMode_13e4f0(g, 1);
+                                    rg2d_blend_mode(g, 1);
                                 }
                             }
                         }
@@ -424,12 +425,12 @@ void AttackChainDraw_380660(Obj *o)
                     } else {
                         off = 0.0f;
                     }
-                    GsPktSetBlendMode_13e4f0(g, 2);
+                    rg2d_blend_mode(g, 2);
                     img = &D_00463BB0[kind + 4];
                     for (; n >= 0; n--) {
                         e = dd + 0.125f * (f32)n;
                         if (n == 0) {
-                            GsPktSetBlendMode_13e4f0(g, 1);
+                            rg2d_blend_mode(g, 1);
                         }
                         if (e <= 0.0f) {
                             continue;
@@ -457,7 +458,7 @@ void AttackChainDraw_380660(Obj *o)
                         DrawRotatedQuadAlpha_383c20(g, img, t1, p->mC + sc * x, p->m10 + D_0047D7EC * y, sz, sz, u,
                                      off + 2.0f * (D_0047D804 * a2));
                     }
-                    GsPktSetBlendMode_13e4f0(g, 1);
+                    rg2d_blend_mode(g, 1);
                 }
                 if (res == 1) {
                     break;
@@ -465,8 +466,8 @@ void AttackChainDraw_380660(Obj *o)
             }
         }
         x = 32.0f;
-        GsPktOpenPrim_13f730(g, 6);
-        GsPktSetTexture_13ec00(g, t1);
+        rg2d_prims(g, RG2D_SPRITE);
+        rg2d_texture_node(g, t1);
         for (i2 = 0, p2 = o->m0; i2 < o->m4; i2++, p2++) {
             kind = -1;
             if (p2->m8 == 0x20) {
@@ -501,16 +502,16 @@ void AttackChainDraw_380660(Obj *o)
             }
             x += 28.0f;
         }
-        GsPktClose_13f5b0(g);
-        GsPktOpenPrim_13f730(g, 6);
-        GsPktSetTexture_13ec00(g, t2);
+        rg2d_flush(g);
+        rg2d_prims(g, RG2D_SPRITE);
+        rg2d_texture_node(g, t2);
         if (((short)AttackChainGetPhase_382eb0(o)) != 1) {
             GsDrawSpriteAnchorBL_383860(g, &D_00463CF0, &D_0047FB80, 512.0f - 62.0f * sc, 380.0f, 128.0f, 26.0f);
         }
         if (((short)AttackChainGetPhase_382eb0(o)) != 1) {
             GsDrawSpriteAnchorBLAlpha_383810(g, &D_00463D00, 96.0f * sc, 380.0f, 128.0f, 26.0f, 1.0f);
         }
-        GsPktClose_13f5b0(g);
+        rg2d_flush(g);
         DrawListEndPrim_141a20(h);
     }
     t3 = ((s32)NameTableFindByName_159fb0(w, D_00463E00, 0x32B));
@@ -519,21 +520,21 @@ void AttackChainDraw_380660(Obj *o)
     }
     DrawListAddTexLoad_1418c0(h, 0x32B, 1.0f);
     g2 = ((s32)DrawListBeginPrim_141b00(h));
-    GsPktSetTextured_13e400(g2, 1);
-    GsPktSetOriginMode_13e2f0(g2, 0);
-    GsPktSetUseUV_13e3e0(g2, 1);
-    GsPktSetAlphaBlend_13e500(g2, 1);
-    GsPktSetBlendMode_13e4f0(g2, 1);
-    GsPktEnableAlphaTest_13e4d0(g2, 1);
-    GsPktSetZWriteMask_13e430(g2, 0);
-    GsPktEnableZTest_13e460(g2, 0);
-    GsPktSetTexFilter_13e3d0(g2, 1);
-    GsPktOpenPrim_13f730(g2, 0);
-    GsPktSetRGBAQ_13ee40(g2, 0, 0, 0, 0x80);
-    GsPktSetXYZf_13f060(g2, 0.0f, 0.0f, -1.0f);
-    GsPktClose_13f5b0(g2);
-    GsPktOpenPrim_13f730(g2, 6);
-    GsPktSetTexture_13ec00(g2, t3);
+    rg2d_textured(g2, 1);
+    rg2d_origin_mode(g2, 0);
+    rg2d_use_uv(g2, 1);
+    rg2d_blend_on(g2, 1);
+    rg2d_blend_mode(g2, 1);
+    rg2d_atest_on(g2, 1);
+    rg2d_zwrite_mask(g2, 0);
+    rg2d_ztest_on(RG2D_H(g2), 0);
+    rg2d_filter(g2, 1);
+    rg2d_prims(g2, RG2D_POINT);
+    rg2d_rgbaq(g2, 0, 0, 0, 0x80);
+    rg2d_xyf(g2, 0.0f, 0.0f, -1.0f);
+    rg2d_flush(g2);
+    rg2d_prims(g2, RG2D_SPRITE);
+    rg2d_texture_node(g2, t3);
     if (((short)AttackChainGetPhase_382eb0(o)) != 1) {
         cnt = o->mA;
         fr = 0.0f;
@@ -630,6 +631,6 @@ void AttackChainDraw_380660(Obj *o)
             GsDrawSpriteCenteredAlpha_383480(g2, &D_00463D10, cx, 56.0f + cy, t * (f32)D_00463D10.v[2], t * (f32)D_00463D10.v[3], 1.0f);
         }
     }
-    GsPktClose_13f5b0(g2);
+    rg2d_flush(g2);
     DrawListEndPrim_141a20(h);
 }

@@ -96,8 +96,7 @@ endfunction()
 macro(rg_x64_finalize)
   # port libraries whose SDK structs live in game memory (SCE_P32 / CRT_P32 members:
   # src/sce/*, src/crt): the same LOUD flags as the game objects (rg_x64_game)
-  foreach(d src/sce/kernel src/sce/sif src/sce/graphics src/sce/padmc src/sce/cdvd src/sce/vu0
-            src/sce/mpeg src/crt)
+  foreach(d src/sce/kernel src/sce/sif src/sce/graphics src/sce/cdvd src/sce/vu0 src/crt)   # (emufinal fold)
     if(EXISTS ${CMAKE_SOURCE_DIR}/${d}/CMakeLists.txt)
       get_property(_t DIRECTORY ${CMAKE_SOURCE_DIR}/${d} PROPERTY BUILDSYSTEM_TARGETS)
       foreach(t ${_t})
@@ -112,7 +111,7 @@ macro(rg_x64_finalize)
   # VU0 libraries outside the game objects: the same float-sqrt rounding as the game
   # objects (port/x64.h: sqrtf / __builtin_sqrtf round to nearest as the i686 CRT's
   # x87 sqrtf does, port/sqrtf_rn.h; docs/X64-PLAN.md section 0.7)
-  foreach(d src/native/vu0 src/sce/vu0)
+  foreach(d src/native/math src/sce/vu0)
     if(EXISTS ${CMAKE_SOURCE_DIR}/${d}/CMakeLists.txt)
       get_property(_t DIRECTORY ${CMAKE_SOURCE_DIR}/${d} PROPERTY BUILDSYSTEM_TARGETS)
       foreach(t ${_t})
@@ -149,6 +148,16 @@ macro(rg_x64_finalize)
       if(NOT t MATCHES "^rg-game")
         target_link_options(${t} PRIVATE "LINKER:/MAP")
       endif()
+    elseif(APPLE)
+      # macOS: the exe's own malloc family + operator new on a low arena, registered as a
+      # malloc zone, + the start-up check (docs/MACOS.md "Low memory")
+      target_sources(${t} PRIVATE ${CMAKE_SOURCE_DIR}/src/x64/lowmem_macos.c
+                                  ${CMAKE_SOURCE_DIR}/src/x64/lowmem_macos_new.cpp)
+      # the link gate (ld64.lld links 4-byte pointer words into a PIE silently): non-PIE,
+      # small __PAGEZERO, image below 2 GB
+      add_custom_command(TARGET ${t} POST_BUILD
+        COMMAND ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/macos/machocheck.py $<TARGET_FILE:${t}>
+        VERBATIM)
     else()
       # Linux: the glibc heap pinned low + the start-up check (docs/LINUX.md "x64 Linux")
       target_sources(${t} PRIVATE ${CMAKE_SOURCE_DIR}/src/x64/lowmem_linux.c)

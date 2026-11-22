@@ -78,6 +78,9 @@ typedef struct sceGsLoadImage {
     sceGifTagRaw giftag1;
 } __attribute__((aligned(16))) sceGsLoadImage;        /* 0x60 */
 
+#if !RG_GRAPHICS_NATIVE
+/* (emufinal finish flist r4) The native-only build (RG_GRAPHICS_NATIVE, src/sce/graphics only) has no SDK surface
+ * for these: libgraph.c keeps them as its own file-local helpers behind port/rg_disp.h. */
 sceGsGParam *sceGsGetGParam(void);
 /* mode 0: GS reset + IMR 0xFF00 + SetGsCrt; 1: CSR.FLUSH only; 5: SetGsCrt only */
 int sceGsResetGraph(short mode, short inter, short omode, short ffmode);
@@ -91,16 +94,25 @@ int sceGsSetDefClear(sceGsClear *cp, short ztest, short x, short y, short w, sho
 short sceGszbufaddr(short psm, short w, short h);
 void sceGsSetDefDBuff(sceGsDBuff *db, short psm, short w, short h, short ztest, short zpsm, short clear);
 int sceGsSwapDBuff(sceGsDBuff *db, int id);
+#endif
+#if !RG_GRAPHICS_NATIVE
 /* Blocks the calling thread until the next VBLANK_START; returns CSR.FIELD
  * when interlaced, else 1. */
 int sceGsSyncV(int mode);
+#endif
 /* mode 0: wait for PATH1/2/3 idle (immediate here), 0; else a busy mask */
+#if !RG_GRAPHICS_NATIVE   /* (finish flist r4: natively libgraph.c's own helpers, below too) */
 int sceGsSyncPath(int mode, uint16_t timeout);
+#endif
+#if !RG_GRAPHICS_NATIVE
 /* installs func on INTC VBLANK_START (AddIntcHandler(2, func, -1)); returns the old one */
 int sceGsSyncVCallback(int (*func)(int));
+#endif
+#if !RG_GRAPHICS_NATIVE
 int sceGsSetDefStoreImage(sceGsStoreImage *sp, short sbp, short sbw, short spsm,
                           short x, short y, short w, short h); /* 7 */
 int sceGsExecStoreImage(sceGsStoreImage *sp, void *dstaddr);  /* 0 / -1 */
+#endif
 /* Native store (docs/NATIVE-RENDER.md "Lens-flare depth probe"): when set, a
  * local->host read is served by it (the renderer reads the GS buffer
  * rectangle as the transfer would deliver it, fifo_bytes bytes, padding
@@ -109,9 +121,11 @@ int sceGsExecStoreImage(sceGsStoreImage *sp, void *dstaddr);  /* 0 / -1 */
 extern int (*rg_gs_store_hook)(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, void *dst, int bytes,
                                int fifo_bytes);
 /* Not in the census (the game does not call them); SDK semantics. */
+#if !RG_GRAPHICS_NATIVE
 int sceGsSetDefLoadImage(sceGsLoadImage *lp, short dbp, short dbw, short dpsm,
                          short x, short y, short w, short h);
 int sceGsExecLoadImage(sceGsLoadImage *lp, const void *srcaddr);
+#endif
 
 /* ---- platform glue ---- */
 /* DELIBERATELY WRONG (test control): sceGsSyncV returns without waiting. */

@@ -8,13 +8,11 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
+#include "port/rg_loop.h" /* rg-override: C2 kernel boundary */
 #include "port/native_threads.h" /* rg-override */
 
-s32 DisableIntr_120660(void);
-void EnableIntr_1206b0(void);
 /*rgp*/
-void SignalSema(s32);
-void WaitSema(s32);
 /*rgp*/
 extern s32 D_0047E020;
 extern s32 D_0047E024;
@@ -135,11 +133,11 @@ static void rg_FileReqComplete(void)
         if (r < *(s32 *)(p + 0x114)) {
             *(s32 *)(p + 0x110) = r;
         }
-        t = DisableIntr_120660();
+        t = rg_loop_mask();
         *(s32 *)(p + 4) = 1;
         *(s32 *)(p + 8) = 1;
         if (t != 0) {
-            EnableIntr_1206b0();
+            rg_loop_unmask();
         }
     }
     rg_fr_norder = 0;
@@ -249,7 +247,7 @@ static void rg_FileReqBody(int drv)
             rg_FileReqComplete();
     }
     while (!D_00481204) {
-        t = DisableIntr_120660();
+        t = rg_loop_mask();
         p = D_00495FD0;
         for (i = 0; i < 0x20; i++) {
             p = D_00495FD0 + ((D_004811E8 + i) % 32) * 0x128;
@@ -262,7 +260,7 @@ static void rg_FileReqBody(int drv)
             }
         }
         if (t != 0) {
-            EnableIntr_1206b0();
+            rg_loop_unmask();
         }
         if (i == 0x20) {
             break;
@@ -276,17 +274,17 @@ static void rg_FileReqBody(int drv)
             if (r < *(s32 *)(p + 0x114)) {
                 *(s32 *)(p + 0x110) = r;
             }
-            t = DisableIntr_120660();
+            t = rg_loop_mask();
             *(s32 *)(p + 4) = 1;
             *(s32 *)(p + 8) = 1;
             if (t != 0) {
-                EnableIntr_1206b0();
+                rg_loop_unmask();
             }
         }
     }
     if (D_00481204 != 0) {
         D_00481204 = 0;
-        SignalSema(D_0047E024);
+        rg_sync_signal(D_0047E024);
     }
 }
 
@@ -308,7 +306,7 @@ void FileReqThread_182c30(void)
     s32 s;
 
     while ((s = rg_FileReqWait(0)) >= 0) {
-        WaitSema(s);
+        rg_sync_wait(s);
         rg_FileReqBody(0);
     }
     D_004811FC = 1;

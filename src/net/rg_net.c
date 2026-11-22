@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* rg_net: sockets, message framing and the lock-step pad stream (rg_net.h). */
+/* rg_net: sockets, message framing and the message (de)serialisers (rg_net.h). */
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -150,7 +150,7 @@ static rg_net_sock *wrap(rg_os_sock fd, int listener)
     return s;
 }
 
-rg_net_sock *rg_net_sock_listen(int port, char *err, size_t cap)
+static rg_net_sock *listen_on(int port, int local, char *err, size_t cap)
 {
     if (rg_net_sock_init()) {
         seterr(err, cap, "%sWSAStartup failed", "", 0);
@@ -161,7 +161,7 @@ rg_net_sock *rg_net_sock_listen(int port, char *err, size_t cap)
         return NULL;
     }
     /* dual-stack IPv6 socket first (accepts IPv4 too), plain IPv4 as the fallback */
-    rg_os_sock fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    rg_os_sock fd = local ? RG_BADSOCK : socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);   /* local: IPv4 127.0.0.1 */
     int ok = 0;
     if (fd != RG_BADSOCK) {
         int zero = 0, one = 1;
@@ -192,7 +192,7 @@ rg_net_sock *rg_net_sock_listen(int port, char *err, size_t cap)
         struct sockaddr_in a;
         memset(&a, 0, sizeof a);
         a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_addr.s_addr = htonl(local ? INADDR_LOOPBACK : INADDR_ANY);
         a.sin_port = htons((unsigned short)port);
         if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 1) != 0) {
             seterr(err, cap, "%scannot listen on port %ld (in use?)", "", port);
@@ -204,6 +204,9 @@ rg_net_sock *rg_net_sock_listen(int port, char *err, size_t cap)
     set_nonblock(fd);
     return wrap(fd, 1);
 }
+
+rg_net_sock *rg_net_sock_listen(int port, char *err, size_t cap) { return listen_on(port, 0, err, cap); }
+rg_net_sock *rg_net_sock_listen_local(int port, char *err, size_t cap) { return listen_on(port, 1, err, cap); }
 
 static int wait_fd(rg_os_sock fd, int for_write, int timeout_ms)
 {
@@ -402,30 +405,6 @@ void rg_net_connect_cancel(rg_net_connecting *c)
     free(c);
 }
 
-rg_net_sock *rg_net_sock_adopt(uint64_t handle)
-{
-    if (rg_net_sock_init()) return NULL;
-    rg_os_sock fd = (rg_os_sock)handle;
-    int type = 0;
-    socklen_t sl = sizeof type;
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, (char *)&type, &sl) != 0 || type != SOCK_STREAM) return NULL;
-    no_inherit(fd);
-    set_nonblock(fd);
-    return wrap(fd, 0);
-}
-
-uint64_t rg_net_sock_handle_for_child(rg_net_sock *s)
-{
-    if (!s) return 0;
-#ifdef _WIN32
-    if (!SetHandleInformation((HANDLE)s->fd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) return 0;
-#else
-    int f = fcntl(s->fd, F_GETFD, 0);
-    if (f < 0 || fcntl(s->fd, F_SETFD, f & ~FD_CLOEXEC) != 0) return 0;
-#endif
-    return (uint64_t)s->fd;
-}
-
 void rg_net_sock_close(rg_net_sock *s)
 {
     if (!s) return;
@@ -505,15 +484,6 @@ const uint8_t *rg_net_sock_rx(rg_net_sock *s, size_t *n)
 {
     *n = s ? s->rx_n : 0;
     return s ? s->rx : NULL;
-}
-
-int rg_net_sock_inject(rg_net_sock *s, const void *p, size_t n)
-{
-    if (!s || s->listener || n > RG_RX_CAP - s->rx_n) return -1;
-    memmove(s->rx + n, s->rx, s->rx_n);
-    memcpy(s->rx, p, n);
-    s->rx_n += n;
-    return 0;
 }
 
 void rg_net_sock_consume(rg_net_sock *s, size_t n)
@@ -609,18 +579,17 @@ int rg_net_check_len(uint16_t type, uint32_t len, char *err, size_t cap)
     uint32_t want = 0xFFFFFFFFu, max = 0;
     switch (type) {
     case RG_MSG_HELLO: want = RG_NET_HELLO_BYTES; break;
-    case RG_MSG_SETTINGS: max = 8192; break;
-    case RG_MSG_SAVE: max = RG_NET_MAX_BODY; break;
+    case RG_MSG_TEAM: want = RG_NET_TEAM_BYTES; break;
     case RG_MSG_READY: want = 8; break;
-    case RG_MSG_INPUT: want = RG_NET_INPUT_BYTES; break;
-    case RG_MSG_HASH: want = RG_NET_HASH_BYTES; break;
+    case RG_MSG_CMD: max = RG_NET_CMD_HEAD + RG_NET_TAPE_MAX * 5 + RG_NET_STATE_BYTES; break;
+    case RG_MSG_MATCH: want = RG_NET_MATCH_BYTES; break;
     case RG_MSG_BYE: want = 4; break;
     case RG_MSG_PING: want = 0; break;
     default:
         seterr(err, cap, "%sunknown message type %ld", "", type);
         return -1;
     }
-    if (want != 0xFFFFFFFFu ? len != want : len > max) {
+    if (want != 0xFFFFFFFFu ? len != want : (len > max || len < RG_NET_CMD_HEAD + RG_NET_STATE_BYTES)) {
         seterr(err, cap, "%sbad message length %ld", "", (long)len);
         return -1;
     }
@@ -666,7 +635,7 @@ void rg_net_hello_pack(const rg_net_hello *h, uint8_t o[RG_NET_HELLO_BYTES])
     memcpy(o, h->magic, 8);
     put32(o + 8, h->protocol);
     put32(o + 12, h->role);
-    put64(o + 16, h->build);
+    put64(o + 16, h->rules);
     put64(o + 24, h->data);
     memcpy(o + 32, h->name, 16);
 }
@@ -676,7 +645,7 @@ int rg_net_hello_unpack(const uint8_t in[RG_NET_HELLO_BYTES], rg_net_hello *h, c
     memcpy(h->magic, in, 8);
     h->protocol = get32(in + 8);
     h->role = get32(in + 12);
-    h->build = get64(in + 16);
+    h->rules = get64(in + 16);
     h->data = get64(in + 24);
     memcpy(h->name, in + 32, 16);
     if (memcmp(h->magic, "RGINSNET", 8)) {
@@ -693,69 +662,202 @@ int rg_net_hello_unpack(const uint8_t in[RG_NET_HELLO_BYTES], rg_net_hello *h, c
     return 0;
 }
 
-void rg_net_input_pack(const rg_net_input *in, uint8_t o[RG_NET_INPUT_BYTES])
+void rg_net_match_pack(const rg_net_matchmsg *m, uint8_t o[RG_NET_MATCH_BYTES])
 {
-    put32(o, in->first);
-    put32(o + 4, in->last);
-    o[8] = (uint8_t)in->buttons;
-    o[9] = (uint8_t)(in->buttons >> 8);
-    o[10] = in->lx;
-    o[11] = in->ly;
-    o[12] = in->rx;
-    o[13] = in->ry;
+    put32(o, m->match);
+    put32(o + 4, m->what);
+    put32(o + 8, m->value);
 }
 
-int rg_net_input_unpack(const uint8_t in[RG_NET_INPUT_BYTES], rg_net_input *o, char *err, size_t cap)
+int rg_net_match_unpack(const uint8_t in[RG_NET_MATCH_BYTES], rg_net_matchmsg *m, char *err, size_t cap)
 {
-    o->first = get32(in);
-    o->last = get32(in + 4);
-    o->buttons = (uint16_t)(in[8] | in[9] << 8);
-    o->lx = in[10];
-    o->ly = in[11];
-    o->rx = in[12];
-    o->ry = in[13];
-    if (o->last < o->first || o->last - o->first >= RG_NET_MAX_SPAN) {
-        seterr(err, cap, "%sbad input range (%ld fields)", "", (long)(o->last - o->first));
+    m->match = get32(in);
+    m->what = get32(in + 4);
+    m->value = get32(in + 8);
+    if (m->what < RG_MATCH_VICTORY || m->what > RG_MATCH_REMATCH || m->value > 1 || !m->match) {
+        seterr(err, cap, "%sbad decision message (%ld)", "", (long)m->what);
         return -1;
     }
     return 0;
 }
 
-void rg_net_hash_pack(const rg_net_hashmsg *h, uint8_t o[RG_NET_HASH_BYTES])
+void rg_net_team_pack(const rg_net_team *t, uint8_t o[RG_NET_TEAM_BYTES])
 {
-    put32(o, h->field);
-    put64(o + 4, h->hash);
+    memset(o, 0, RG_NET_TEAM_BYTES);
+    put32(o, t->match);
+    o[4] = t->count;
+    o[5] = t->king;
+    o[6] = t->extra;
+    o[7] = t->used;
+    memcpy(o + 8, t->cells, 5);
+    memcpy(o + 16, t->rec, sizeof t->rec);
 }
 
-void rg_net_hash_unpack(const uint8_t in[RG_NET_HASH_BYTES], rg_net_hashmsg *h)
+int rg_net_team_unpack(const uint8_t in[RG_NET_TEAM_BYTES], rg_net_team *t, char *err, size_t cap)
 {
-    h->field = get32(in);
-    h->hash = get64(in + 4);
+    memset(t, 0, sizeof *t);
+    t->match = get32(in);
+    t->count = in[4];
+    t->king = in[5];
+    t->extra = in[6];
+    t->used = in[7];
+    memcpy(t->cells, in + 8, 5);
+    memcpy(t->rec, in + 16, sizeof t->rec);
+    if (!t->match || t->count != 5 || !t->used || (t->used >> 5) ||
+        (t->king != 0xFF && (t->king >= 5 || !((t->used >> t->king) & 1))) || t->extra > 4) {
+        seterr(err, cap, "%sbad team message (%ld members)", "", (long)t->count);
+        return -1;
+    }
+    for (int i = 0; i < 5; i++) {
+        if (!((t->used >> i) & 1)) continue;
+        /* column 0..4 (+ the back-row bit); the record's level 1..6 */
+        if ((t->cells[i] & 0x7F) > 4) goto bad;
+        if (t->rec[i][0x18] < 1 || t->rec[i][0x18] > 6) goto bad;
+    }
+    return 0;
+bad:
+    seterr(err, cap, "%sbad team member data", "", 0);
+    return -1;
 }
 
-/* ---------------------------------------------------------------- lock-step */
-void rg_net_stream_init(rg_net_stream *s, int64_t start)
+static void put16(uint8_t *p, int16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)((uint16_t)v >> 8); }
+static int16_t get16(const uint8_t *p) { return (int16_t)(p[0] | p[1] << 8); }
+
+void rg_net_state_pack(const rg_net_state *s, uint8_t o[RG_NET_STATE_BYTES])
+{
+    put16(o, s->turn);
+    o[2] = s->side;
+    o[3] = 0;
+    for (int i = 0; i < 10; i++) {
+        uint8_t *q = o + 4 + i * RG_NET_PIECE_BYTES;
+        const rg_net_piece_state *p = &s->p[i];
+        memcpy(q, p->status, 8);
+        put16(q + 8, p->hp);
+        put16(q + 10, p->maxhp);
+        put16(q + 12, p->str);
+        put16(q + 14, p->def);
+        q[16] = (uint8_t)p->x;
+        q[17] = (uint8_t)p->y;
+        q[18] = (uint8_t)p->charges;
+        q[19] = 0;
+    }
+}
+
+void rg_net_state_unpack(const uint8_t in[RG_NET_STATE_BYTES], rg_net_state *s)
 {
     memset(s, 0, sizeof *s);
-    s->horizon = start - 1;
-    for (int i = 0; i < RG_NET_RING; i++) s->ring[i].lx = s->ring[i].ly = s->ring[i].rx = s->ring[i].ry = 0x80;
+    s->turn = get16(in);
+    s->side = in[2];
+    for (int i = 0; i < 10; i++) {
+        const uint8_t *q = in + 4 + i * RG_NET_PIECE_BYTES;
+        rg_net_piece_state *p = &s->p[i];
+        memcpy(p->status, q, 8);
+        p->hp = get16(q + 8);
+        p->maxhp = get16(q + 10);
+        p->str = get16(q + 12);
+        p->def = get16(q + 14);
+        p->x = (int8_t)q[16];
+        p->y = (int8_t)q[17];
+        p->charges = (int8_t)q[18];
+    }
 }
 
-int rg_net_stream_add(rg_net_stream *s, uint32_t first, uint32_t last, const rg_net_pad *p, char *err, size_t cap)
+int rg_net_state_diff(const rg_net_state *a, const rg_net_state *b, char *out, size_t cap)
 {
-    if ((int64_t)first != s->horizon + 1 || last < first || last - first >= RG_NET_MAX_SPAN) {
-        seterr(err, cap, "%sinput out of order (field %ld)", "", (long)first);
-        return -1;
+    if (a->turn != b->turn) return snprintf(out, cap, "turn %d / %d", a->turn, b->turn), 1;
+    if (a->side != b->side) return snprintf(out, cap, "side to move %d / %d", a->side, b->side), 1;
+    for (int i = 0; i < 10; i++) {
+        const rg_net_piece_state *p = &a->p[i], *q = &b->p[i];
+        int pl = i / 5 + 1, k = i % 5;
+        if (memcmp(p->status, q->status, 8)) {
+            int j = 0;
+            while (j < 8 && p->status[j] == q->status[j]) j++;
+            return snprintf(out, cap, "Player %d piece %d status byte %d %02X / %02X", pl, k, j, p->status[j], q->status[j]), 1;
+        }
+        if (p->hp != q->hp) return snprintf(out, cap, "Player %d piece %d hp %d / %d", pl, k, p->hp, q->hp), 1;
+        if (p->maxhp != q->maxhp) return snprintf(out, cap, "Player %d piece %d max hp %d / %d", pl, k, p->maxhp, q->maxhp), 1;
+        if (p->str != q->str) return snprintf(out, cap, "Player %d piece %d str %d / %d", pl, k, p->str, q->str), 1;
+        if (p->def != q->def) return snprintf(out, cap, "Player %d piece %d def %d / %d", pl, k, p->def, q->def), 1;
+        if (p->x != q->x || p->y != q->y)
+            return snprintf(out, cap, "Player %d piece %d cell %d,%d / %d,%d", pl, k, p->x, p->y, q->x, q->y), 1;
+        if (p->charges != q->charges)
+            return snprintf(out, cap, "Player %d piece %d charges %d / %d", pl, k, p->charges, q->charges), 1;
     }
-    for (uint64_t f = first; f <= last; f++) s->ring[f % RG_NET_RING] = *p;
-    s->horizon = last;
+    if (cap) out[0] = 0;
     return 0;
 }
 
-int rg_net_stream_get(const rg_net_stream *s, uint32_t field, rg_net_pad *out)
+uint32_t rg_net_cmd_bytes(unsigned ntape) { return RG_NET_CMD_HEAD + ntape * 5u + RG_NET_STATE_BYTES; }
+
+uint32_t rg_net_cmd_pack(const rg_net_cmd *c, uint8_t *o, size_t cap)
 {
-    if ((int64_t)field > s->horizon) return 0;
-    if (s->horizon - (int64_t)field >= RG_NET_RING) return -1;
-    *out = s->ring[field % RG_NET_RING];
-    return 1;
+    if (c->ntape > RG_NET_TAPE_MAX) return 0;
+    uint32_t n = rg_net_cmd_bytes(c->ntape);
+    if (cap < n) return 0;
+    memset(o, 0, RG_NET_CMD_HEAD);
+    put32(o, c->match);
+    put32(o + 4, c->seq);
+    put16(o + 8, c->turn);
+    o[10] = c->kind;
+    o[11] = c->side;
+    o[12] = (uint8_t)c->piece;
+    o[13] = (uint8_t)c->mx;
+    o[14] = (uint8_t)c->my;
+    o[15] = (uint8_t)c->target_side;
+    o[16] = (uint8_t)c->target;
+    o[17] = (uint8_t)c->cx;
+    o[18] = (uint8_t)c->cy;
+    o[19] = (uint8_t)c->gx;
+    o[20] = (uint8_t)c->gy;
+    o[21] = (uint8_t)c->special;
+    o[22] = c->ntape;
+    uint8_t *q = o + RG_NET_CMD_HEAD;
+    for (unsigned i = 0; i < c->ntape; i++, q += 5) {
+        q[0] = c->tape_site[i];
+        put32(q + 1, c->tape[i]);
+    }
+    rg_net_state_pack(&c->after, q);
+    return n;
+}
+
+static int cell_ok(int8_t x, int8_t y) { return (x == -1 && y == -1) || (x >= 0 && x < 5 && y >= 0 && y < 7); }
+
+int rg_net_cmd_unpack(const uint8_t *in, uint32_t len, rg_net_cmd *c, char *err, size_t cap)
+{
+    memset(c, 0, sizeof *c);
+    if (len < RG_NET_CMD_HEAD + RG_NET_STATE_BYTES) goto bad;
+    c->match = get32(in);
+    c->seq = get32(in + 4);
+    c->turn = get16(in + 8);
+    c->kind = in[10];
+    c->side = in[11];
+    c->piece = (int8_t)in[12];
+    c->mx = (int8_t)in[13];
+    c->my = (int8_t)in[14];
+    c->target_side = (int8_t)in[15];
+    c->target = (int8_t)in[16];
+    c->cx = (int8_t)in[17];
+    c->cy = (int8_t)in[18];
+    c->gx = (int8_t)in[19];
+    c->gy = (int8_t)in[20];
+    c->special = (int8_t)in[21];
+    c->ntape = in[22];
+    if (c->ntape > RG_NET_TAPE_MAX || len != rg_net_cmd_bytes(c->ntape)) goto bad;
+    if (c->kind < RG_CMD_ATTACK || c->kind > RG_CMD_GIVEUP || c->side > 1 || !c->match || !c->seq) goto bad;
+    if (c->piece < -1 || c->piece > 4 || c->target < -1 || c->target > 4 || c->target_side < -1 || c->target_side > 1 ||
+        c->special < -1 || c->special > 31)
+        goto bad;
+    if (!cell_ok(c->mx, c->my) || !cell_ok(c->cx, c->cy) || !cell_ok(c->gx, c->gy)) goto bad;
+    if ((c->kind == RG_CMD_ATTACK || c->kind == RG_CMD_SPECIAL || c->kind == RG_CMD_WAIT) && c->piece < 0) goto bad;
+    const uint8_t *q = in + RG_NET_CMD_HEAD;
+    for (unsigned i = 0; i < c->ntape; i++, q += 5) {
+        c->tape_site[i] = q[0];
+        c->tape[i] = get32(q + 1);
+        if (!q[0] || q[0] >= RG_ROLL_SITES_) goto bad;
+    }
+    rg_net_state_unpack(q, &c->after);
+    return 0;
+bad:
+    seterr(err, cap, "%sbad command message", "", 0);
+    return -1;
 }

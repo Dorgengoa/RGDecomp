@@ -5,6 +5,7 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 1 (src/settings/rg_aspect.h) */
 extern float rg_aspect_d(void);
 extern float rg_hud_xscale(void);
@@ -98,17 +99,17 @@ static void rg_wide_TargetSlotDraw_320b00(Obj *o) {
         }
         DrawListAddTexLoad_1418c0(sys, 0x32B, 1.0f);
         g = ((s32)DrawListBeginPrim_141b00(sys));
-        GsPktSetOriginMode_13e2f0(g, 1);
-        GsPktSetTextured_13e400(g, 1);
-        GsPktSetZWriteMask_13e430(g, 1);
-        GsPktSetAlphaBlend_13e500(g, 1);
-        GsPktEnableAlphaTest_13e4d0(g, 1);
-        GsPktEnableZTest_13e460(g, 0);
-        GsPktSetUseUV_13e3e0(g, 1);
-        GsPktSetGouraud_13e3b0(g, 0);
+        rg2d_origin_mode(g, 1);
+        rg2d_textured(g, 1);
+        rg2d_zwrite_mask(g, 1);
+        rg2d_blend_on(g, 1);
+        rg2d_atest_on(g, 1);
+        rg2d_ztest_on(RG2D_H(g), 0);
+        rg2d_use_uv(g, 1);
+        rg2d_gouraud(g, 0);
         t = ((s32)NameTableFindByName_159fb0(h, D_004623E0, 0x32B));
-        GsPktOpenPrim_13f730(g, 6);
-        GsPktSetTexture_13ec00(g, t);
+        rg2d_prims(g, RG2D_SPRITE);
+        rg2d_texture_node(g, t);
         A = *(Tbl *)D_00452660;
         B = *(Tbl *)D_004526A0;
         r = 5.0f + (o->f3C + 120.0f * o->f38);
@@ -142,25 +143,25 @@ static void rg_wide_TargetSlotDraw_320b00(Obj *o) {
             }
             p = &o->f60[i];
             k = (s32)(D_0047D7EC * (f32)*p);
-            GsPktSetRGBAQVec_13edd0(g, B.r[i]);
-            GsPktSetUV_13ed60(g, A.r[0][0], A.r[0][1]);
-            GsPktSetXYZ_13ef10(g, a.x + (s32)(sc * (f32)(*p - 160)), k + (a.y - yo), 0);
-            GsPktSetUV_13ed60(g, A.r[0][0] + A.r[0][2], A.r[0][1] + A.r[0][3]);
-            GsPktSetXYZ_13ef10(g, a.x + (s32)(sc * (f32)(*p + 160)), k + (a.y + yo), 0);
-            GsPktSetUV_13ed60(g, A.r[1][0], A.r[1][1]);
-            GsPktSetXYZ_13ef10(g, b.x + (s32)(sc * (f32)-(*p + 160)), k + (a.y - yo), 0);
-            GsPktSetUV_13ed60(g, A.r[1][0] + A.r[1][2], A.r[1][1] + A.r[1][3]);
-            GsPktSetXYZ_13ef10(g, b.x + (s32)(sc * (f32)(160 - *p)), k + (a.y + yo), 0);
-            GsPktSetUV_13ed60(g, A.r[2][0], A.r[2][1]);
-            GsPktSetXYZ_13ef10(g, a.x + (s32)(sc * (f32)(*p - 160)), (b.y - yo) - k, 0);
-            GsPktSetUV_13ed60(g, A.r[2][0] + A.r[2][2], A.r[2][1] + A.r[2][3]);
-            GsPktSetXYZ_13ef10(g, a.x + (s32)(sc * (f32)(*p + 160)), (b.y + yo) - k, 0);
-            GsPktSetUV_13ed60(g, A.r[3][0], A.r[3][1]);
-            GsPktSetXYZ_13ef10(g, b.x + (s32)(sc * (f32)-(*p + 160)), (b.y - yo) - k, 0);
-            GsPktSetUV_13ed60(g, A.r[3][0] + A.r[3][2], A.r[3][1] + A.r[3][3]);
-            GsPktSetXYZ_13ef10(g, b.x + (s32)(sc * (f32)(160 - *p)), (b.y + yo) - k, 0);
+            rg2d_rgbaq_v(g, (const float *)(B.r[i]));
+            rg2d_uv(g, A.r[0][0], A.r[0][1]);
+            rg2d_xy16(g, a.x + (s32)(sc * (f32)(*p - 160)), k + (a.y - yo), 0);
+            rg2d_uv(g, A.r[0][0] + A.r[0][2], A.r[0][1] + A.r[0][3]);
+            rg2d_xy16(g, a.x + (s32)(sc * (f32)(*p + 160)), k + (a.y + yo), 0);
+            rg2d_uv(g, A.r[1][0], A.r[1][1]);
+            rg2d_xy16(g, b.x + (s32)(sc * (f32)-(*p + 160)), k + (a.y - yo), 0);
+            rg2d_uv(g, A.r[1][0] + A.r[1][2], A.r[1][1] + A.r[1][3]);
+            rg2d_xy16(g, b.x + (s32)(sc * (f32)(160 - *p)), k + (a.y + yo), 0);
+            rg2d_uv(g, A.r[2][0], A.r[2][1]);
+            rg2d_xy16(g, a.x + (s32)(sc * (f32)(*p - 160)), (b.y - yo) - k, 0);
+            rg2d_uv(g, A.r[2][0] + A.r[2][2], A.r[2][1] + A.r[2][3]);
+            rg2d_xy16(g, a.x + (s32)(sc * (f32)(*p + 160)), (b.y + yo) - k, 0);
+            rg2d_uv(g, A.r[3][0], A.r[3][1]);
+            rg2d_xy16(g, b.x + (s32)(sc * (f32)-(*p + 160)), (b.y - yo) - k, 0);
+            rg2d_uv(g, A.r[3][0] + A.r[3][2], A.r[3][1] + A.r[3][3]);
+            rg2d_xy16(g, b.x + (s32)(sc * (f32)(160 - *p)), (b.y + yo) - k, 0);
         }
-        GsPktClose_13f5b0(g);
+        rg2d_flush(g);
         DrawListEndPrim_141a20(sys);
     }
 }

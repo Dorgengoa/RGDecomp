@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* The native renderer's worker (nr_gs.h "worker"; docs/NATIVE-RENDER.md "Checkpoint 10"):
- * a single-producer ring of calls a worker thread runs in order.  The GS worker of the
- * emulated path (src/ps2/gs/gs_async.c) without the GS model behind it: no GIF data, no
- * path scan, no events (the GIF input raises SIGNAL / FINISH on the EE thread); the records,
- * IMAGE data and presentation are calls. */
-#include "nr_gs.h"
+/* The native renderer's worker (nr_q.h; docs/NATIVE-RENDER.md "Checkpoint 10"): a single-producer ring of calls one
+ * worker thread runs in order -- the device's calls, the immediate draws' records (nr_imm.c), uploads and presentation.
+ * Nothing but calls: no data stream is parsed here. */
+#include "nr_q.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -20,7 +19,7 @@ typedef CONDITION_VARIABLE nq_cond;
 #define MTX_UNLOCK(m) ReleaseSRWLockExclusive(m)
 #define COND_INIT(c) InitializeConditionVariable(c)
 #define COND_WAIT(c, m) SleepConditionVariableSRW(c, m, INFINITE, 0)
-#define COND_SIGNAL(c) WakeAllConditionVariable(c)
+#define COND_WAKE(c) WakeAllConditionVariable(c)
 #else
 #include <pthread.h>
 typedef pthread_mutex_t nq_mutex;
@@ -30,7 +29,7 @@ typedef pthread_cond_t nq_cond;
 #define MTX_UNLOCK(m) pthread_mutex_unlock(m)
 #define COND_INIT(c) pthread_cond_init(c, NULL)
 #define COND_WAIT(c, m) pthread_cond_wait(c, m)
-#define COND_SIGNAL(c) pthread_cond_broadcast(c)
+#define COND_WAKE(c) pthread_cond_broadcast(c)
 #endif
 
 enum { NQ_RING = 64u << 20 };
@@ -88,6 +87,79 @@ static double now_ms(void)
 #endif
 }
 
+/* (perf lane) $RG_Q_TRACE=FILE (measurement): QueryPerformanceCounter stamps of the producer's waits, the worker's
+ * idle waits, calls and ticks into a ring, written to FILE at exit (tools: lanes/perf/tools/qtrace.py) */
+enum { QT_MARK0 = 1, QT_MARK1, QT_DRAIN0, QT_DRAIN1, QT_SPACE0, QT_SPACE1, QT_IDLE0, QT_IDLE1, QT_CALL0, QT_CALL1,
+       QT_TICK0, QT_TICK1, QT_CYC };
+typedef struct { uint64_t t, p; uint32_t ev, a; } nq_tev;
+static nq_tev *g_qt;
+static volatile long g_qtn;
+static long g_qtcap;
+static char g_qtpath[512];
+static uint64_t qt_now(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)c.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+static void qt(uint32_t ev, uint64_t p, uint32_t a)
+{
+    long i;
+    if (!g_qt) return;
+    i = __atomic_fetch_add(&g_qtn, 1, __ATOMIC_RELAXED);
+    if (i >= g_qtcap) return;
+    g_qt[i].t = qt_now(); g_qt[i].p = p; g_qt[i].ev = ev; g_qt[i].a = a;
+}
+static uint64_t qt_cyc(void)
+{
+#ifdef _WIN32
+    ULONG64 c = 0;
+    if (g_qt) QueryThreadCycleTime(GetCurrentThread(), &c);
+    return (uint64_t)c;
+#else
+    return 0;
+#endif
+}
+void nr_q_trace(uint32_t ev, uint64_t p) { qt(ev, p, 0); }   /* (perf lane trace: spans from C++) */
+static void qt_dump(void)
+{
+    FILE *f;
+    long n;
+    uint64_t hdr[4];
+    if (!g_qt || !g_qtpath[0]) return;
+    n = g_qtn < g_qtcap ? g_qtn : g_qtcap;
+    f = fopen(g_qtpath, "wb");
+    g_qtpath[0] = 0;
+    if (!f) return;
+#ifdef _WIN32
+    { LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); hdr[0] = (uint64_t)fr.QuadPart; }
+#else
+    hdr[0] = 1000000000ull;
+#endif
+    hdr[1] = (uint64_t)(uintptr_t)&nr_q_call;   /* (the map's address of nr_q_call: the image's slide) */
+    hdr[2] = (uint64_t)n;
+    hdr[3] = 0x31545100u;   /* ("QT1") */
+    fwrite(hdr, sizeof hdr, 1, f);
+    fwrite(g_qt, sizeof(nq_tev), (size_t)n, f);
+    fclose(f);
+}
+static void qt_init(void)
+{
+    const char *e = getenv("RG_Q_TRACE");
+    if (!e || !*e) return;
+    g_qtcap = 4L << 20;
+    g_qt = (nq_tev *)malloc((size_t)g_qtcap * sizeof(nq_tev));
+    if (!g_qt) return;
+    strncpy(g_qtpath, e, sizeof g_qtpath - 1);
+    atexit(qt_dump);
+}
+
 static uint64_t ld64(nq_u64 *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 static void st64(nq_u64 *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 static int ldi(volatile int *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
@@ -97,15 +169,28 @@ static void wake_producer(void)
 {
     if (ldi(&Q.producer_waiting)) {
         MTX_LOCK(&Q.m);
-        COND_SIGNAL(&Q.c_space);
+        COND_WAKE(&Q.c_space);
         MTX_UNLOCK(&Q.m);
     }
+}
+/* (apicut3) the record executor's open batch (nr_imm.c "batches across records"): H.keep is the call that
+ * may leave one open (nr_imm_worker_call); before any other call it is drawn (H.flush, on the thread that
+ * runs the call), a drain draws it on the producer's thread once the worker is idle, and a tick sets it
+ * aside (H.tick(1) / H.tick(0)).  Where it is drawn therefore depends on the order of the calls and the
+ * producer's drains only, never on how far the worker has caught up. */
+static struct { nr_q_fn keep; void (*flush)(void); void (*tick)(int begin); } H;
+void nr_q_set_batch_hooks(nr_q_fn keep, void (*flush)(void), void (*tick)(int begin))
+{
+    nr_q_drain();
+    H.keep = keep;
+    H.tick = tick;
+    __atomic_store_n(&H.flush, flush, __ATOMIC_SEQ_CST);
 }
 static void wake_worker(void)
 {
     if (ldi(&Q.worker_sleeping)) {
         MTX_LOCK(&Q.m);
-        COND_SIGNAL(&Q.c_work);
+        COND_WAKE(&Q.c_work);
         MTX_UNLOCK(&Q.m);
 #ifdef _WIN32
         if (Q.ev_work) SetEvent(Q.ev_work);
@@ -123,7 +208,11 @@ static void run_tick(void)
         wake_producer();
         return;
     }
+    if (H.tick) H.tick(1);
+    qt(QT_TICK0, 0, 0);
     r = Q.tick_fn(Q.tick_user);
+    qt(QT_TICK1, 0, 0);
+    if (H.tick) H.tick(0);
     Q.ticks++;
     Q.tick_due = r < 0.0 ? 1e300 : now_ms() + r;
     sti(&Q.tick_running, 0);
@@ -133,11 +222,13 @@ static int tick_now(void) { return Q.tick_fn && (ldi(&Q.tick_kick) || now_ms() >
 static void producer_wait_tail(uint64_t want)
 {
     if (ld64(&Q.tail) >= want) return;
+    qt(QT_SPACE0, want, 0);
     MTX_LOCK(&Q.m);
     sti(&Q.producer_waiting, 1);
     while (ld64(&Q.tail) < want) COND_WAIT(&Q.c_space, &Q.m);
     sti(&Q.producer_waiting, 0);
     MTX_UNLOCK(&Q.m);
+    qt(QT_SPACE1, want, 0);
 }
 /* (drain) no tick in progress */
 static void producer_wait_tick(void)
@@ -181,9 +272,13 @@ static void *worker(void *arg)
                     SetWaitableTimer(Q.tmr, &due, 0, NULL, NULL, FALSE);
                     hs[0] = Q.ev_work;
                     hs[1] = Q.tmr;
+                    qt(QT_IDLE0, 0, 1);
                     WaitForMultipleObjects(2, hs, FALSE, 50);
+                    qt(QT_IDLE1, 0, 1);
                 } else if (w > 0.0) {
+                    qt(QT_IDLE0, 0, 2);
                     WaitForSingleObject(Q.ev_work, 50);
+                    qt(QT_IDLE1, 0, 2);
                 }
                 sti(&Q.worker_sleeping, 0);
             }
@@ -225,7 +320,9 @@ static void *worker(void *arg)
             int done;
             MTX_LOCK(&Q.m);
             sti(&Q.worker_sleeping, 1);
+            qt(QT_IDLE0, 0, 0);
             while ((h = ld64(&Q.head)) == t && !Q.stop) COND_WAIT(&Q.c_work, &Q.m);
+            qt(QT_IDLE1, 0, 0);
             sti(&Q.worker_sleeping, 0);
             done = h == t && Q.stop;
             MTX_UNLOCK(&Q.m);
@@ -233,7 +330,14 @@ static void *worker(void *arg)
         }
         while (t != h) {
             nq_hdr *e = (nq_hdr *)(Q.ring + (t % NQ_RING));
-            if (e->kind == NQ_CALL) e->fn(e->user, (const uint8_t *)e + NQ_HDR);
+            if (e->kind == NQ_CALL) {
+                if (H.flush && e->fn != H.keep) H.flush();
+                qt(QT_CALL0, (uint64_t)(uintptr_t)e->fn, e->bytes);
+                if (g_qt) qt(QT_CYC, qt_cyc(), 0);
+                e->fn(e->user, (const uint8_t *)e + NQ_HDR);
+                if (g_qt) qt(QT_CYC, qt_cyc(), 1);
+                qt(QT_CALL1, 0, 0);
+            }
             t += NQ_HDR + e->bytes;
             since += NQ_HDR + e->bytes;
             if (Q.tick_fn && tick_now()) {
@@ -263,6 +367,7 @@ int nr_q_start(void)
     if (Q.on) return 0;
     Q.ring = (uint8_t *)malloc(NQ_RING);
     if (!Q.ring) return -1;
+    if (!g_qt) qt_init();
     Q.head = Q.tail = 0;
     Q.stop = 0;
     MTX_INIT(&Q.m);
@@ -281,7 +386,8 @@ int nr_q_start(void)
 void nr_q_drain(void)
 {
     uint64_t h;
-    if (!Q.on) return;
+    void (*fl)(void) = __atomic_load_n(&H.flush, __ATOMIC_SEQ_CST);
+    if (!Q.on) { if (fl) fl(); return; }
     /* no tick while the producer waits either (default: the producer's wait is not lengthened by
      * a present; $RG_Q_HOLD_EARLY=0: ticks due during the wait still run, more presents, the game
      * thread waits longer: measured 2026-10-30, gs_wait 5.5 -> 9 ms per field) */
@@ -291,13 +397,16 @@ void nr_q_drain(void)
     h = ld64(&Q.head);
     if (ld64(&Q.tail) != h || ldi(&Q.tick_running)) {
         double t0 = now_ms();
+        qt(QT_DRAIN0, (uint64_t)(uintptr_t)__builtin_return_address(0), 0);
         Q.drains++;
         producer_wait_tail(h);   /* (ticks due meanwhile still run: the worker's presents keep their slots) */
         sti(&Q.hold, 1);         /* the caller may use the device now: no tick until it queues again */
         producer_wait_tick();
         Q.wait_ms += now_ms() - t0;
+        qt(QT_DRAIN1, h, 0);
     }
     sti(&Q.hold, 1);
+    if (fl) fl();   /* (apicut3) the worker is idle: the batch a record left open is drawn here */
 }
 
 void nr_q_set_tick(nr_q_tick_fn fn, void *user)
@@ -330,7 +439,7 @@ void nr_q_tick_kick(void)
 #else
     if (ldi(&Q.worker_sleeping)) {
         MTX_LOCK(&Q.m);
-        COND_SIGNAL(&Q.c_work);
+        COND_WAKE(&Q.c_work);
         MTX_UNLOCK(&Q.m);
     }
 #endif
@@ -344,7 +453,7 @@ void nr_q_stop(void)
     nr_q_drain();
     MTX_LOCK(&Q.m);
     Q.stop = 1;
-    COND_SIGNAL(&Q.c_work);
+    COND_WAKE(&Q.c_work);
     MTX_UNLOCK(&Q.m);
 #ifdef _WIN32
     WaitForSingleObject(Q.th, INFINITE);
@@ -384,6 +493,7 @@ void nr_q_call2(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const vo
         if (!tmp) return;
         if (abytes) memcpy(tmp, a, abytes);
         if (bbytes) memcpy(tmp + abytes, b, bbytes);
+        if (H.flush && fn != H.keep) H.flush();
         fn(user, tmp);
         free(tmp);
         return;
@@ -427,8 +537,10 @@ uint64_t nr_q_mark(void) { return Q.on ? ld64(&Q.head) : 0; }
 void nr_q_wait_mark(uint64_t mark)
 {
     double t0;
-    if (!Q.on || ld64(&Q.tail) >= mark) return;
+    qt(QT_MARK0, mark, ld64(&Q.tail) >= mark);   /* (every field: also the field's boundary in the trace) */
+    if (!Q.on || ld64(&Q.tail) >= mark) { qt(QT_MARK1, mark, 1); return; }
     t0 = now_ms();
     producer_wait_tail(mark);
     Q.wait_ms += now_ms() - t0;
+    qt(QT_MARK1, mark, 0);
 }

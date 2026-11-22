@@ -20,5 +20,7 @@ int rg_game_ss_after_init(uint64_t *first_field);
 /* After field `field` completed (and its shots): --save-state points. */
 void rg_game_ss_field_done(uint64_t field, const char *input_script);
 int rg_game_ss_saving(void);
+/* a state is to be written after `field` (rg_runtime_drive's between_due) */
+int rg_game_ss_due(uint64_t field);
 
 #endif

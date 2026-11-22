@@ -32,7 +32,7 @@ typedef struct Tri {
 extern f32 D_0047D244;
 
 s32 EvMapObjPartClipEdgesToColl_3636e0(Tri *self, s32 arg1, s32 arg2)
-{ RG_VU0_FRAME;
+{ 
     f32 t;
     Vec4 hit __attribute__((aligned(16)));
     Vec4 n __attribute__((aligned(16)));

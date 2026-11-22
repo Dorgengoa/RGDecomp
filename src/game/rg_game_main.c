@@ -6,6 +6,7 @@
  *           [--unthrottled] [--screenshot PNG] [--shot FIELD:PNG]...
  *           [--prompt-style playstation|xbox|nintendo|keyboard[@FIELD]]...
  *           [--mouse-motion FIRST-LAST:DX:DY]... [--look-record FILE]
+ *           [--freecam FIRST-LAST[:MX:MY:MZ:YAW:PITCH]]...  (free camera: src/game/rg_freecam.c)
  *           [--save-state FIELD:FILE]... [--state-note TEXT] [--load-state FILE]
  *
  * Save states (rg_game_ss.c, docs/TEST-FIXTURES.md): the whole running game
@@ -49,6 +50,9 @@
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h> /* _NSGetExecutablePath */
+#endif
 #endif
 
 #include "rg_runtime.h"
@@ -63,7 +67,7 @@ void rg_textentry_field(uint64_t k);   /* src/game/rg_textentry.c */
 #include "movie_game.h"
 #include "ovl.h"
 #include "rg_trace.h"
-#include "ps2k.h"
+#include "../../include/port/rg_loop.h" /* C2: rg_loop_fp_trap, rg_task_status (emurt kern) */
 #include "rg_game_ss.h"
 #include "mc_import.h"   /* saves tools: --list-saves, --name-save, --import-card */
 
@@ -413,7 +417,6 @@ static void rg_brk_init(void)
  * x87 trap prints FPTRAP87 (+ FPTRAPSTACK with RG_BREAK_STACK=N) and the x87 stays masked until
  * the flow resumes.  RG_FPTRAP_MAX=N lines.  Packed operations trap on unused lanes too and
  * x64 clang speculates divisions: read the operands. */
-extern unsigned nk_guest_csr;
 static uint64_t rg_fptrap_from;
 static unsigned rg_fptrap_hits, rg_fptrap_max = 40;
 static volatile int rg_fptrap_step;
@@ -763,17 +766,25 @@ static rg_aspect_frame g_aspect_now = { -1, 4, 3, 4, 3 };
  * +8: cursor +0x2C, capacity +0x34, in quadwords), sampled after every field and printed at
  * exit.  MemStackAllocQw_14d950 refuses a request past the capacity (that draw is dropped),
  * so a peak near the capacity at wide aspects would cull things the 4:3 frame keeps. */
-extern uint8_t *D_004810A4;
+/* (emufinal fix r1) a 4-byte game pointer slot in the x64 exe too (include/port/x64.h RG_P32); not derived */
+#ifndef RG_P32
+#if defined(_WIN64) || defined(__x86_64__)
+#define RG_P32 __ptr32 __uptr
+#else
+#define RG_P32
+#endif
+#endif
+extern uint8_t *RG_P32 D_004810A4;
 /* RG_RAND_LOG=PATH (lane randdraw, docs/WIDESCREEN.md "Draw-path random numbers"): every
  * call of the game's random generator Rand_133710 (src/crt/crt_libc.c) is counted per field
- * by (game task running: TaskTableRun_1f5340 override -> nr_im_task, caller's return address,
+ * by (game task running: TaskTableRun_1f5340 override -> nr_imm_task, caller's return address,
  * private stream or not); after each field one "F field rand_next calls priv_calls cull_extra"
  * line and one "C field task ret_rva priv count" line per key.  ret_rva = return address -
  * image base (rg-game.map; tools/p6/randlog.py symbolises and sums).  Investigation only:
  * unset = no hook. */
 extern uint64_t rg_crt_rand_next, rg_crt_rand_calls, rg_crt_rand_priv_calls;
 extern void (*rg_crt_rand_hook)(void *ret, int priv);
-const char *nr_im_task(const char *name);   /* src/native/render/nr_im.c */
+const char *nr_imm_task(const char *name);   /* src/native/render/nr_imm.h */
 uint64_t rg_cull_extra_count(void);         /* ViewSetPerspective_1564a0 override */
 typedef struct { const char *task; uintptr_t ret; int priv; uint32_t n; } randlog_key;
 static randlog_key g_rl[1024];
@@ -781,8 +792,8 @@ static int g_rl_n;
 static FILE *g_rl_f;
 static void randlog_hook(void *ret, int priv)
 {
-    const char *t = nr_im_task(NULL);
-    nr_im_task(t);
+    const char *t = nr_imm_task(NULL);
+    nr_imm_task(t);
     for (int i = 0; i < g_rl_n; i++)
         if (g_rl[i].ret == (uintptr_t)ret && g_rl[i].task == t && g_rl[i].priv == priv) {
             g_rl[i].n++;
@@ -840,7 +851,7 @@ static void dl_peak_sample(void)
     if (on < 0) on = getenv("RG_DL_PEAK") != NULL;
     if (!on || !D_004810A4) return;
     for (i = 0; i < 2; i++) {
-        uint8_t *blk = (uint8_t *)(uintptr_t)*(uint32_t *)(D_004810A4 + 8 + 4 * i); /* a 4-byte game word (x64) */
+        uint8_t *blk = (uint8_t *)(uintptr_t)*(uint32_t *)((uint8_t *)D_004810A4 + 8 + 4 * i); /* a 4-byte game word (x64) */
         if (!blk) continue;
         int32_t used = *(int32_t *)(blk + 8 + 0x2C), cap = *(int32_t *)(blk + 8 + 0x34);
         if (used > g_dl_used[i]) g_dl_used[i] = used;
@@ -1169,6 +1180,11 @@ static void prompts_apply(const rg_settings *s)
     prompts_wide_metrics(&g_prompts);
 }
 
+/* ---- free camera (docs/INPUT.md "Free camera"): src/game/rg_freecam.c ---- */
+int rg_freecam_arg(const char *a, const char *v);
+int rg_freecam_active(void);
+void rg_freecam_before_field(uint64_t k, const rg_settings *s, int movie);
+
 /* ---- mouse camera (docs/INPUT.md "Mouse camera implementation") ----
  * rg_game_look_latch: called by the MainLoop override (overrides/src/main/sys/
  * MainLoop_1c2c10.c) right before each port-0 PadUpdate_1843a0, i.e. once per
@@ -1258,7 +1274,7 @@ static void battle_speed_apply(const rg_settings *s, uint64_t k)
             step = TaskIsEnabled_27c2c0((int32_t)(intptr_t)D_00460158) != 0;
         }
     }
-    int fight = inb && mode == 7 && phase == 201 && !pause && !evt && step;
+    int fight = inb && mode == 7 && phase == 201 && !pause && !evt && step && !rg_freecam_active();
     run = fight ? run + 1 : 0;
     double sp = v && run > on_after ? mult[v] : 1.0;
     if (getenv("RG_BSPEED_LOG")) {
@@ -1303,6 +1319,64 @@ static void scenario_encounter(uint64_t k)
     GameDataSetPendingEncounterId_3e67b0(GetGameData_1fede0(), id);
     done = 1;
     fprintf(stderr, "SCENARIO field=%llu queued fixed encounter %d\n", (unsigned long long)k, id);
+}
+
+/* lane travel: RG_FORCE_TRAVEL */
+/* RG_FORCE_TRAVEL=DEST[@N] | menu[@N] (lane travel 2026-11-17, out/travel/REPORT.md): planet
+ * travel forced from field control.  DEST: after N consecutive fields of 6/100 (default 60) the
+ * calls of the space menu's phase 301 for a ship not in transit (SpaceMenuModeUpdate_27d130):
+ * PartyPendingWarpSet(party, DEST, -1, -1, -1), the "destination chosen" triggers
+ * (ActionPacketInitSpaceMenuMaybe(.., 1, 0), event kind 0x3B), a fade-in when none fired.
+ * menu: game request 0x13 (the space menu opens, as when the navigation console is examined
+ * and no trigger fires).  Once per run; unset = nothing read or written. */
+extern int32_t GameReqQueuePushBack_1f5b50(int32_t, int32_t);
+extern int32_t PartyPendingWarpSet_3c98b0(void *, int32_t, int32_t, float, float);
+extern int32_t ActionPacketReset_3e3d00(void *);
+extern void *ActionPacketInitSpaceMenuMaybe_3e39f0(void *, void *, int32_t, int32_t);
+extern int32_t EventFireTriggers_3e2660(void *, int32_t *);
+extern void ScreenFadeIn_1cf740(void *, int32_t);
+static void scenario_travel(uint64_t k)
+{
+    static int init, dest = -2, after = 60, run, done;
+    if (!init) {
+        const char *e = getenv("RG_FORCE_TRAVEL");
+        init = 1;
+        if (e && *e) {
+            dest = strncmp(e, "menu", 4) == 0 ? -1 : atoi(e);
+            const char *at = strchr(e, '@');
+            if (at)
+                after = atoi(at + 1);
+        }
+    }
+    if (dest < -1 || done)
+        return;
+    run = (D_004B51A0[0] == 6 && D_004B51E0[0] == 100) ? run + 1 : 0;
+    if (run < after)
+        return;
+    done = 1;
+    if (dest == -1) {
+        GameReqQueuePushBack_1f5b50(0x13, -1);
+        fprintf(stderr, "TRAVEL field=%llu pushed space menu request 0x13\n", (unsigned long long)k);
+        return;
+    }
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    {
+        static uint8_t blk[0x30] __attribute__((aligned(16)));
+        uint8_t *gd = (uint8_t *)GetGameData_1fede0();
+        void *party = gd ? *(void **)(gd + 0x18) : NULL;
+        int32_t ok = party ? PartyPendingWarpSet_3c98b0(party, dest, -1, -1.0f, -1.0f) : 0;
+        void *scene = GetCurrentScene_1f5be0();
+        ActionPacketReset_3e3d00(blk);
+        ActionPacketInitSpaceMenuMaybe_3e39f0(blk, scene, 1, 0);
+        int32_t fired = EventFireTriggers_3e2660(blk, 0);
+        if (fired == 0)
+            ScreenFadeIn_1cf740(scene, 0xF);
+        fprintf(stderr, "TRAVEL field=%llu pending warp to %d set=%d, departure triggers fired=%d\n",
+                (unsigned long long)k, dest, (int)ok, (int)fired);
+    }
+#else
+    fprintf(stderr, "TRAVEL field=%llu DEST form is i686 only (use menu)\n", (unsigned long long)k);
+#endif
 }
 
 /* Before every field: the capture hint (a camera asked within the last 30
@@ -1376,6 +1450,7 @@ static void usage(void)
                     "[--input SCRIPT] [--unthrottled] [--screenshot PNG] [--shot FIELD:PNG]... "
                     "[--prompt-style playstation|xbox|nintendo|keyboard[@FIELD]]... "
                     "[--mouse-motion FIRST-LAST:DX:DY]... [--look-record FILE] "
+                    "[--freecam FIRST-LAST[:MX:MY:MZ:YAW:PITCH]]... "
                     "[--save-state FIELD:FILE]... [--state-note TEXT] [--load-state FILE]\n"
                     "       rg-game [--saves DIR] --list-saves | --name-save CARD:NN=NAME | "
                     "--import-card PCSX2_CARD [--import-slot 1|2] [--import-save GLOB] [--import-force] [--import-list]\n");
@@ -1387,6 +1462,9 @@ static int rg_game_exe_dir_path(char *out, size_t n, const char *name)
 #ifdef _WIN32
     DWORD len = GetModuleFileNameA(NULL, out, (DWORD)n);
     if (!len || len >= n) return 0;
+#elif defined(__APPLE__)
+    uint32_t len = (uint32_t)n; /* macOS (docs/MACOS.md) */
+    if (_NSGetExecutablePath(out, &len) != 0) return 0;
 #else
     ssize_t len = readlink("/proc/self/exe", out, n - 1);
     if (len <= 0) return 0;
@@ -1424,6 +1502,130 @@ static void rg_game_default_dirs(rg_runtime_config *cfg)
         cfg->saves_dir = saves;
 }
 
+/* (emurt kern) the per-field work around the game's fields (rg_runtime_drive; rg-game runs it inline in the
+ * native game loop): before a field, after it, and the save states between fields on the host stack */
+extern uint32_t D_0047E254[], D_0047E224[], D_004810C4[], D_004B51A0[], D_004B51E0[],
+    D_00484164[], D_004803AC[], D_0048416C[];
+static struct {
+    rg_settings *settings;
+    uint64_t every;
+    const char *input_script;
+} g_fw;
+
+static void fw_before(void *user, uint64_t k)
+{
+    rg_settings *settings = g_fw.settings;
+    (void)user;
+    aspect_apply(settings);
+    set_at(settings, k);
+    {
+        int mw = 0, mh = 0;
+        rg_movie_g_size(&mw, &mh);
+        rg_runtime_movie_playing(mw > 0 && mh > 0);   /* (texture dumps skip movie frames) */
+        rg_freecam_before_field(k, settings, mw > 0 && mh > 0);   /* free camera requests */
+    }
+    shake_force(k);
+    evshake_force(k);
+    g_field_next = k + 1;
+#ifdef _WIN32   /* RG_FPTRAP is a Windows vectored-handler diagnostic */
+    if (rg_fptrap_from && k + 1 == rg_fptrap_from)
+        rg_loop_fp_trap(); /* RG_FPTRAP: invalid operations unmasked in game code (port/rg_loop.h) */
+#endif
+    prompts_apply(settings);
+    look_apply();
+    battle_speed_apply(settings, k);
+    scenario_encounter(k);
+    scenario_travel(k);  /* lane travel: RG_FORCE_TRAVEL */
+}
+
+static int fw_after(void *user, uint64_t k1)
+{
+    uint64_t k = k1 - 1;
+    uint64_t every = g_fw.every;
+    (void)user;
+    rg_textentry_field(k + 1);   /* Ctrl+C on a shown Insectron password */
+    if (rg_insnet_after_field(k + 1))
+        return 1;                /* --net-exit-at-end: the online session is over */
+    dl_peak_sample();
+    randlog_field(k + 1);
+    if (g_nshots)
+        shot_write(k + 1);
+    if (getenv("RG_RAM_DUMP")) {
+        /* RG_RAM_DUMP=FIELD:PATH[,FIELD:PATH..]: the 32 MB PS2 EE RAM
+         * image through the trace address map at the end of FIELD
+         * (compare with a PCSX2 savestate's eeMemory.bin; unmapped
+         * bytes read 0; pointers are host addresses on the port).  The game
+         * heap is mapped at its retail addresses for the dump (lane tentacle:
+         * tools/native/frame_census.py finds model frames in it). */
+        char spec[1024];
+        const rg_ps2_ram *ram_ = rg_crt0_ram();
+        if (ram_ && ram_->heap_start)
+            rg_trace_set_heap(ram_->heap_start, RG_PS2_HEAP_START, RG_PS2_HEAP_SIZE);
+        strncpy(spec, getenv("RG_RAM_DUMP"), sizeof spec - 1);
+        spec[sizeof spec - 1] = 0;
+        for (char *t = strtok(spec, ","); t; t = strtok(NULL, ",")) {
+            char *c = strchr(t, ':');
+            if (!c || strtoull(t, NULL, 0) != k + 1)
+                continue;
+            FILE *f = fopen(c + 1, "wb");
+            static uint8_t page[4096];
+            for (uint32_t a = 0; f && a < 0x2000000u; a += sizeof page) {
+                uint32_t bad = 0;
+                memset(page, 0, sizeof page);
+                rg_trace_read(a, page, sizeof page, &bad);
+                fwrite(page, 1, sizeof page, f);
+            }
+            if (f)
+                fclose(f);
+            fprintf(stderr, "RAMDUMP field=%llu vbl=%u %s\n", (unsigned long long)(k + 1),
+                    D_004810C4[0], c + 1);
+        }
+    }
+    if (every && (k + 1) % every == 0 && getenv("RG_STATUS_THREADS")) {
+        /* RG_STATUS_THREADS=1: every guest thread's state and the code
+         * address (exe RVA, rg-game.map) that last called a blocking
+         * service (port/rg_loop.h rg_task_status) */
+        uintptr_t base = 0;
+#ifdef _WIN32
+        base = (uintptr_t)GetModuleHandleA(NULL);
+#endif
+        for (int t = 0; t < 64; t++) {
+            int st, pr, wt, wi;
+            uintptr_t ca;
+            if (rg_task_status(t, &st, &pr, &wt, &wi, &ca) < 0)
+                continue;
+            fprintf(stderr, "THREAD field=%llu tid=%d status=%d prio=%d wait=%d/%d "
+                            "caller_rva=0x%08lX\n",
+                    (unsigned long long)(k + 1), t, st, pr, wt, wi,
+                    (unsigned long)(ca ? ca - base : 0));
+        }
+    }
+    if (every && (k + 1) % every == 0 && getenv("RG_STATUS_DUMP"))
+        rg_dump_spec(getenv("RG_STATUS_DUMP"), "DUMP", k + 1);
+    if (every && (k + 1) % every == 0)
+        fprintf(stderr,
+                "STATUS field=%llu vbl=%u ovl=%d sysmode=%d gamemode=%d/%d "
+                "title_ctr=%d menusel=%d menuopen=%d movie_frames=%u\n",
+                (unsigned long long)(k + 1), D_004810C4[0], (int)D_0047E254[0],
+                (int)D_0047E224[0], (int)D_004B51A0[0], (int)D_004B51E0[0],
+                (int)D_00484164[0], (int)(short)D_004803AC[0],
+                (int)(short)D_0048416C[0], rg_movie_g_frames_decoded());
+    return 0;
+}
+
+static int fw_save_due(void *user, uint64_t k1)
+{
+    (void)user;
+    return rg_game_ss_due(k1);
+}
+
+static void fw_save(void *user, uint64_t k1)
+{
+    (void)user;
+    rg_game_ss_field_done(k1, g_fw.input_script);
+}
+
+
 int main(int argc, char **argv)
 {
     rg_runtime_config cfg;
@@ -1431,7 +1633,6 @@ int main(int argc, char **argv)
     const char *shot = NULL;
     int headless = 0, ssa = 0;
     rg_game_ss_early(argc, argv);   /* first: fixed-address state region (save states) */
-    rg_insnet_set_argv(argc, argv);   /* online versus: the command line for its relaunches */
     rg_runtime_default_config(&cfg);
 #ifdef _WIN32
     SetUnhandledExceptionFilter(rg_game_crash);
@@ -1442,10 +1643,6 @@ int main(int argc, char **argv)
         if (getenv("RG_FPTRAP_MAX"))
             rg_fptrap_max = (unsigned)strtoul(getenv("RG_FPTRAP_MAX"), NULL, 0);
         AddVectoredExceptionHandler(1, rg_fptrap_handler);
-    }
-    if (getenv("RG_X87CHECK")) {   /* i686: X87CHECK lines when a flow yields with ST0.. left (rg_nk.c) */
-        extern volatile int nk_fpdiag;
-        nk_fpdiag |= 1;
     }
     rg_brk_init();
 #endif
@@ -1479,6 +1676,31 @@ int main(int argc, char **argv)
         }
         rg_runtime_config_from_settings(&cfg, settings);
         cfg.settings_path = settings_path;
+        /* (gfxquick) the Vulkan backend keeps its pipeline cache in a file beside the settings
+         * file (nr_vulkan.cpp pc_load / pc_save; $RG_VK_PIPECACHE=0 = off); headless and test runs
+         * stay file-free unless $RG_VK_PIPECACHE_FILE names one */
+        if (settings_path && !getenv("RG_VK_PIPECACHE_FILE")) {
+            static char pc[1100];
+            static const char pc_name[] = "vk_pipeline_cache.bin";
+            int hl = 0;
+            const char *sl = strrchr(settings_path, '/');
+#ifdef _WIN32
+            const char *bs = strrchr(settings_path, '\\');
+            if (bs && (!sl || bs > sl)) sl = bs;
+#endif
+            size_t dir = sl ? (size_t)(sl - settings_path) + 1 : 0;
+            for (int i = 1; i < argc; i++)
+                if (!strcmp(argv[i], "--headless")) hl = 1;
+            if (!hl && dir + sizeof pc_name <= sizeof pc) {
+                memcpy(pc, settings_path, dir);
+                memcpy(pc + dir, pc_name, sizeof pc_name);
+#ifdef _WIN32
+                _putenv_s("RG_VK_PIPECACHE_FILE", pc);
+#else
+                setenv("RG_VK_PIPECACHE_FILE", pc, 1);
+#endif
+            }
+        }
     }
     mc_cli_opts saves_cli;
     memset(&saves_cli, 0, sizeof saves_cli);
@@ -1534,6 +1756,12 @@ int main(int argc, char **argv)
             g_mm[g_nmm].last = f1;
             g_mm[g_nmm].dx = dx;
             g_mm[g_nmm++].dy = dy;
+            i++;
+        }
+        else if (!strcmp(a, "--freecam")) {
+            /* FIRST-LAST[:MX:MY:MZ:YAW:PITCH]: the free camera engaged over fields FIRST..LAST
+             * (tests and shots: docs/INPUT.md "Free camera"), moved / turned every field */
+            if (rg_freecam_arg(a, v) <= 0) { usage(); rg_settings_destroy(settings); return 2; }
             i++;
         }
         else if ((ssa = rg_game_ss_arg(a, v)) != 0) {
@@ -1612,7 +1840,7 @@ int main(int argc, char **argv)
     }
 #endif
     if (rg_insnet_wanted()) {
-        /* online Insectron versus: connect, exchange, session saves (docs/INSECTRON-VERSUS.md) */
+        /* online Insectron versus: log, test script, forced rolls (docs/INSECTRON-VERSUS.md section 8) */
         char nerr[300] = "";
         if (rg_insnet_start(&cfg, settings, nerr, sizeof nerr) != 0) {
             fprintf(stderr, "rg-game: online battle: %s\n", nerr);
@@ -1647,113 +1875,17 @@ int main(int argc, char **argv)
     {
         /* RG_STATUS_EVERY=N: one stderr line of boot state every N fields
          * (bring-up: docs/BRINGUP.md; addresses: tools/trace/symbols.spec) */
-        extern uint32_t D_0047E254[], D_0047E224[], D_004810C4[], D_004B51A0[], D_004B51E0[],
-            D_00484164[], D_004803AC[], D_0048416C[];
         const char *se = getenv("RG_STATUS_EVERY");
         uint64_t every = se ? strtoull(se, NULL, 0) : 0;
         rg_aspect_ctl_init(&g_aspect);
         rg_prompts_init(&g_prompts);
         randlog_field(0);   /* RG_RAND_LOG: open + hook */
-        for (uint64_t k = first_field; !fields || k < fields; k++) {
-            aspect_apply(settings);
-            set_at(settings, k);
-            {
-                int mw = 0, mh = 0;
-                rg_movie_g_size(&mw, &mh);
-                rg_runtime_movie_playing(mw > 0 && mh > 0);   /* (texture dumps skip movie frames) */
-            }
-            shake_force(k);
-            evshake_force(k);
-            g_field_next = k + 1;
-#ifdef _WIN32   /* RG_FPTRAP is a Windows vectored-handler diagnostic */
-            if (rg_fptrap_from && k + 1 == rg_fptrap_from) {
-                /* RG_FPTRAP: invalid operations unmasked in game code (the step's MXCSR here,
-                 * each flow's own MXCSR / x87 control word when it resumes: rg_nk.c) */
-                extern volatile int nk_fpdiag;
-                if (nk_guest_csr)
-                    nk_guest_csr &= ~0x80u;
-                nk_fpdiag |= 2;
-            }
-#endif
-            prompts_apply(settings);
-            look_apply();
-            battle_speed_apply(settings, k);
-            rg_insnet_before_field(k);   /* online versus: prefix speed, settings lock */
-            scenario_encounter(k);
-            rc = rg_runtime_run_field();
-            if (rc)
-                break;
-            rg_textentry_field(k + 1);   /* Ctrl+C on a shown Insectron password */
-            if (rg_insnet_after_field(k + 1))
-                break;                   /* --net-exit-at-end: the online session ended */
-            dl_peak_sample();
-            randlog_field(k + 1);
-            if (g_nshots)
-                shot_write(k + 1);
-            if (rg_game_ss_saving())
-                rg_game_ss_field_done(k + 1, cfg.input_script);
-            if (getenv("RG_RAM_DUMP")) {
-                /* RG_RAM_DUMP=FIELD:PATH[,FIELD:PATH..]: the 32 MB PS2 EE RAM
-                 * image through the trace address map at the end of FIELD
-                 * (compare with a PCSX2 savestate's eeMemory.bin; unmapped
-                 * bytes read 0; pointers are host addresses on the port).  The game
-                 * heap is mapped at its retail addresses for the dump (lane tentacle:
-                 * tools/native/frame_census.py finds model frames in it). */
-                char spec[1024];
-                const rg_ps2_ram *ram_ = rg_crt0_ram();
-                if (ram_ && ram_->heap_start)
-                    rg_trace_set_heap(ram_->heap_start, RG_PS2_HEAP_START, RG_PS2_HEAP_SIZE);
-                strncpy(spec, getenv("RG_RAM_DUMP"), sizeof spec - 1);
-                spec[sizeof spec - 1] = 0;
-                for (char *t = strtok(spec, ","); t; t = strtok(NULL, ",")) {
-                    char *c = strchr(t, ':');
-                    if (!c || strtoull(t, NULL, 0) != k + 1)
-                        continue;
-                    FILE *f = fopen(c + 1, "wb");
-                    static uint8_t page[4096];
-                    for (uint32_t a = 0; f && a < 0x2000000u; a += sizeof page) {
-                        uint32_t bad = 0;
-                        memset(page, 0, sizeof page);
-                        rg_trace_read(a, page, sizeof page, &bad);
-                        fwrite(page, 1, sizeof page, f);
-                    }
-                    if (f)
-                        fclose(f);
-                    fprintf(stderr, "RAMDUMP field=%llu vbl=%u %s\n", (unsigned long long)(k + 1),
-                            D_004810C4[0], c + 1);
-                }
-            }
-            if (every && (k + 1) % every == 0 && getenv("RG_STATUS_THREADS")) {
-                /* RG_STATUS_THREADS=1: every guest thread's state and the code
-                 * address (exe RVA, rg-game.map) that last called a blocking
-                 * kernel service (src/sce/kernel/eekernel.c) */
-                extern uintptr_t rg_kernel_wait_caller[64];
-                uintptr_t base = 0;
-#ifdef _WIN32
-                base = (uintptr_t)GetModuleHandleA(NULL);
-#endif
-                for (int t = 0; t < 64; t++) {
-                    ps2k_thread_info ti;
-                    if (ps2k_refer_thread_status(t, &ti, 0) < 0)
-                        continue;
-                    fprintf(stderr, "THREAD field=%llu tid=%d status=%d prio=%d wait=%d/%d "
-                                    "caller_rva=0x%08lX\n",
-                            (unsigned long long)(k + 1), t, (int)ti.status,
-                            (int)ti.current_priority, (int)ti.wait_type, (int)ti.wait_id,
-                            (unsigned long)(rg_kernel_wait_caller[t] ?
-                                            rg_kernel_wait_caller[t] - base : 0));
-                }
-            }
-            if (every && (k + 1) % every == 0 && getenv("RG_STATUS_DUMP"))
-                rg_dump_spec(getenv("RG_STATUS_DUMP"), "DUMP", k + 1);
-            if (every && (k + 1) % every == 0)
-                fprintf(stderr,
-                        "STATUS field=%llu vbl=%u ovl=%d sysmode=%d gamemode=%d/%d "
-                        "title_ctr=%d menusel=%d menuopen=%d movie_frames=%u\n",
-                        (unsigned long long)(k + 1), D_004810C4[0], (int)D_0047E254[0],
-                        (int)D_0047E224[0], (int)D_004B51A0[0], (int)D_004B51E0[0],
-                        (int)D_00484164[0], (int)(short)D_004803AC[0],
-                        (int)(short)D_0048416C[0], rg_movie_g_frames_decoded());
+        g_fw.settings = settings;
+        g_fw.every = every;
+        g_fw.input_script = cfg.input_script;
+        {
+            rg_runtime_app app = {NULL, fw_before, fw_after, fw_save_due, fw_save};
+            rc = rg_runtime_drive(&app, first_field, fields);
         }
     }
     if (shot) {
@@ -1765,7 +1897,7 @@ int main(int argc, char **argv)
     printf("rg-game: fields=%llu vblank_start=%llu rc=%d\n", (unsigned long long)st->fields,
            (unsigned long long)st->vblank_start, rc);
     printf("rg-game: run_hash=%016llx\n", (unsigned long long)st->run_hash);
-    if (rg_insnet_wanted()) {
+    if (rg_insnet_wanted() || rg_insnet_session()) {
         int nrc = rg_insnet_finish();
         printf("rg-game: net %s\n", rg_insnet_end_reason()[0] ? rg_insnet_end_reason() : "running at exit");
         if (nrc && !rc) rc = nrc;

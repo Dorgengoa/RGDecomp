@@ -71,6 +71,14 @@ float PS_copy_depth(float4 pos : SV_Position) : SV_Depth
     return g_src_d.Load(int3(pos.xy, 0));
 }
 
+// (emufinal tex) colour target -> colour target copy as a draw (nr_vulkan.cpp copy_draw): the texel at
+// destination pixel + U[0].xy (source - destination, internal pixels); same format, so the stored bytes
+Texture2D<float4> g_src_c : register(t4);
+float4 PS_copy_color(float4 pos : SV_Position) : SV_Target0
+{
+    return g_src_c.Load(int3(int2(pos.xy) + asint(U[0].xy), 0));
+}
+
 // ---- display ----
 // U[0] = (out_w, out_h, scale, field_sel | inter_field<<1)
 // U[1] = (x0, y0, mmod | slbg<<1, alp)
@@ -136,6 +144,94 @@ float4 PS_display(float4 pos : SV_Position) : SV_Target0
 Texture2D<float4> g_rtc : register(t0);
 Texture2D<float> g_rtd : register(t1);
 
+#ifdef GS_STORE
+// ---- (gsm stage B) writers into the store (gs_store.hlsli): their data, never an image ----
+// CS_store_wb_color / _depth: a target's rows as stored values (a write-back writer's data, row-major, one word per
+// pixel at U[2].x); the same values CS_wb_color / CS_wb_depth wrote into the image.  U[0] = (bp, bw, psm, scale)
+// U[1] = (x0, y0, w, h) native
+[numthreads(8, 8, 1)]
+void CS_store_wb_color(uint3 t : SV_DispatchThreadID)
+{
+    if (t.x >= U[1].z || t.y >= U[1].w) return;
+    uint x = U[1].x + t.x, y = U[1].y + t.y, s = U[0].w;
+    float4 f = g_rtc.Load(int3(x * s + s / 2, y * s + s / 2, 0));
+    uint4 c = (uint4)round(f * 255.0);
+    g_store.Store(U[2].x + (t.y * U[1].z + t.x) * 4, to_stored(U[0].z, c));
+}
+[numthreads(8, 8, 1)]
+void CS_store_wb_depth(uint3 t : SV_DispatchThreadID)
+{
+    if (t.x >= U[1].z || t.y >= U[1].w) return;
+    uint x = U[1].x + t.x, y = U[1].y + t.y, s = U[0].w;
+    float d = g_rtd.Load(int3(x * s + s / 2, y * s + s / 2, 0));
+    uint psm = U[0].z, nib;
+    // the stored value stays when it is what the depth buffer was loaded from (Z32 above 2^24 does not survive
+    // float32: pixels that were not drawn keep their bits)
+    uint old;
+    if (U[3].x != 0) {
+        // (perf lane) every block of the rect has one writer, the previous write-back of this target, whose rows hold
+        // the pixel (nr_texreg.cpp tr_rows_prev): its row word, as st_word would make it (that writer's bits only)
+        uint w = g_store.Load(U[3].x + ((y - U[3].z) * U[3].w + (x - U[3].y)) * 4);
+        old = psm == PSMZ32 ? w : (psm == PSMZ24 ? (w & 0xFFFFFF) : (w & 0xFFFF));
+    } else {
+        uint a = gs_addr(psm, U[0].x, U[0].y, x, y, nib);
+        uint w = mem_rd32(a);
+        old = psm == PSMZ32 ? w : (psm == PSMZ24 ? (w & 0xFFFFFF) : ((w >> ((a & 2) * 8)) & 0xFFFF));
+    }
+    uint z = old;
+    if ((float)old * (1.0 / 4294967296.0) != d) {
+        float zf = d * 4294967296.0;
+        z = zf >= 4294967295.0 ? 0xFFFFFFFFu : (uint)zf;
+    }
+    g_store.Store(U[2].x + (t.y * U[1].z + t.x) * 4, z);
+}
+// CS_store_copy: a local->local copy's source pixels as the copy's rows (row-major at U[3].x): the copy is then a
+// writer of the destination like a write-back.  U[0] = (sbp, sbw, spsm, sx)  U[1] = (sy, w, h, -)
+[numthreads(8, 8, 1)]
+void CS_store_copy(uint3 t : SV_DispatchThreadID)
+{
+    if (t.x >= U[1].y || t.y >= U[1].z) return;
+    g_store.Store(U[3].x + (t.y * U[1].y + t.x) * 4,
+                  gs_read_pixel(U[0].z, U[0].x, U[0].y, (U[0].w + t.x) & 2047, (U[1].x + t.y) & 2047));
+}
+// CS_store_compose: one block's words from its writers into a block-words writer's data (a block with many writers
+// made one).  U[0] = (block, data offset)
+[numthreads(64, 1, 1)]
+void CS_store_compose(uint3 t : SV_DispatchThreadID)
+{
+    g_store.Store(U[0].y + t.x * 4, st_word(U[0].x * 64 + t.x));
+}
+// CS_store_scatter: a flush's puts (nr_texreg.cpp tr_flush) as one dispatch: g_sc_desc holds per range (destination
+// byte, length, offset in g_sc_src, first word of the range in the stream), ranges word-aligned; one thread per word.
+// U[0] = (ranges, words, descriptors' byte offset in g_sc_desc, source's byte offset in g_sc_src) (perf lane: the
+// D3D11 backend appends both to one upload ring; Vulkan binds them at their offsets and passes 0, 0)
+ByteAddressBuffer g_sc_src : register(t13);
+ByteAddressBuffer g_sc_desc : register(t14);
+[numthreads(64, 1, 1)]
+void CS_store_scatter(uint3 g : SV_GroupID, uint3 l : SV_GroupThreadID)
+{
+    uint i = (g.y * 16384 + g.x) * 64 + l.x;
+    if (i >= U[0].y) return;
+    uint lo = 0, hi = U[0].x;
+    while (hi - lo > 1) {
+        uint mid = (lo + hi) >> 1;
+        if (g_sc_desc.Load(U[0].z + mid * 16 + 12) <= i) lo = mid;
+        else hi = mid;
+    }
+    uint4 d = g_sc_desc.Load4(U[0].z + lo * 16);
+    uint k = i - d.w;
+    g_store.Store(d.x + k * 4, g_sc_src.Load(U[0].w + d.z + k * 4));
+}
+// CS_store_read: words [U[0].x, + U[0].y) of the store into g_st_out at byte U[0].z (host reads, early copies)
+RWByteAddressBuffer g_st_out : register(u7);
+[numthreads(64, 1, 1)]
+void CS_store_read(uint3 g : SV_GroupID, uint3 l : SV_GroupThreadID)
+{
+    uint i = (g.y * 16384 + g.x) * 64 + l.x;
+    if (i >= U[0].y) return;
+    g_st_out.Store(U[0].z + i * 4, st_word(U[0].x + i));
+}
+#else
 void mem_store_px(uint psm, uint a, uint v)
 {
     uint wa = a & 0x3FFFFC;
@@ -189,6 +285,7 @@ void CS_wb_depth(uint3 t : SV_DispatchThreadID)
     uint z = zf >= 4294967295.0 ? 0xFFFFFFFFu : (uint)zf;
     mem_store_px(psm, a, z);
 }
+#endif
 // CS_clut: a CLUT load performed on the GPU from the mirror (gs_tex.c gs_tex0_written's
 // arithmetic; docs/NATIVE-RENDER.md "GPU-side CLUT loads"): one thread per CLUT word (two
 // 16-bit cells), cells the load does not write are kept.
@@ -226,6 +323,7 @@ void CS_clut(uint3 t : SV_DispatchThreadID)
     g_clut_rw[wi] = cell[0] | (cell[1] << 16);
 }
 
+#ifndef GS_STORE
 // CS_l2l_read / CS_l2l_write: a local->local transfer (TRXDIR 2) in the mirror (native-only
 // device, docs/NATIVE-RENDER.md "Checkpoint 10"): the source pixels first into g_l2l, then
 // written at the destination, so the copy reads the source as it was before (the GS's result
@@ -317,4 +415,5 @@ void CS_merge(uint3 t : SV_DispatchThreadID)
     uint old = g_mem.Load(w * 4);
     g_mem.Store(w * 4, (old & ~dm.y) | (dm.x & dm.y));
 }
+#endif   // GS_STORE
 #endif

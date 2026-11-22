@@ -301,30 +301,19 @@ int gpu_nr_submit(gpu_renderer *r, const gpu_nr_draw *d);
  * frame uploaded tens of meshes on the GS worker, the pipeline's bottleneck).  m's arrays
  * are copied before the call returns. */
 void gpu_nr_mesh_prewarm(gpu_renderer *r, const gpu_nr_mesh *m);
+/* (cut3d4) GS thread: the native mesh `id` was freed by its owner and no recorded draw names it any
+ * more: release its GPU vertex / index buffers (a mesh never drawn or already evicted: nothing).
+ * gpu_nr_mesh_gpu_bytes: GPU copies alive and their bytes, copies released (any thread, unsynchronised
+ * statistics). */
+void gpu_nr_mesh_release(gpu_renderer *r, uint32_t id);
+void gpu_nr_mesh_gpu_bytes(const gpu_renderer *r, uint64_t out[3]);
 const gpu_nr_stats *gpu_nr_get_stats(const gpu_renderer *r);
 
-/* Re-rendering a retained frame (docs/NATIVE-RENDER.md "Replay": the frame
- * list drawn again without the game, the base of the unlocked frame rate).
- *   gpu_nr_last_texkey  the decoded-texture key (content identity) of the
- *                       last gpu_nr_submit (zeros: untextured / nothing drawn)
- *   gpu_nr_replay_begin an offscreen colour + depth pair (native w x h at the
- *                       internal scale), cleared; not a GS buffer: nothing the
- *                       game or the GS model can see
- *   gpu_nr_replay_draw  d drawn into it with the GS registers regs[128] (the
- *                       item's state at its GS addresses) and the decoded
- *                       texture texkey names, from the renderer's cache only
- *                       (never from local memory, which may hold anything by
- *                       now): 0 drawn, 1 nothing to draw, -1 not drawable
- *                       (texture no longer cached)
- *   gpu_nr_replay_end   reads the colour target back: FNV-64 of its pixels
- * GS thread only. */
+/* the decoded-texture key (content identity) of the last gpu_nr_submit (zeros: untextured / nothing drawn); GS thread */
 void gpu_nr_last_texkey(const gpu_renderer *r, uint32_t key[8]);
 /* $RG_NR_FILTLOG (measurement): the EE frame number the per-draw filter log lines carry
  * (nr_frame_begin; any thread, approximate when the GS side lags) */
 void gpu_nr_filtlog_frame(uint32_t frame);
-int gpu_nr_replay_begin(gpu_renderer *r, int w, int h);
-int gpu_nr_replay_draw(gpu_renderer *r, const gpu_nr_draw *d, const uint64_t *regs, const uint32_t *texkey);
-int gpu_nr_replay_end(gpu_renderer *r, uint64_t *hash);
 
 /* Immediate primitives natively (docs/NATIVE-RENDER.md "Immediate packets"):
  * the game's 2D / effect packets, decoded by the native renderer, drawn by the
@@ -447,6 +436,11 @@ typedef struct gpu_enhance {
      * pack's textures drawn instead of the decoded ones.  0 = Original.  tex_dump 1 skips movie
      * frames (as PCSX2 does by default), 2 dumps them too (graphics.texture_dump_movies) */
     int tex_dump, tex_replace;
+    /* graphics.pipeline (lane direct 2026-11-13, docs/NATIVE-RENDER.md "Direct pipeline"): 0 = exact
+     * (the GS pixel pipeline reproduced: ordered colour / depth views, integer blend in the shader),
+     * 1 = direct (the GPU's fixed-function blend / depth / alpha test for every draw; not bit-exact
+     * with the GS).  Native renderer only; $RG_NR_DIRECT=0/1 overrides it */
+    int direct;
     /* graphics.shadow_res (p6left, docs/NATIVE-RENDER.md "Screen effects"): 1 = the soft plane
      * shadows' 192x192 blur buffer drawn at the internal resolution (nr_sfx.c class shadow, twins);
      * 0 = Original */
@@ -566,8 +560,10 @@ int gpu_gfx_original(const gpu_gfx *g);
  *                  wrote the palette when the CPU knows them (cells written into gs->clut),
  *                  else on the GPU (CS_clut; the device owns those cells).  Returns 0 nothing
  *                  changed, 1 cells changed, 2 loaded on the GPU; dry: decide only
- *   gpu_mem_save   every target written back, the 4 MB mirror read into out (save states)
- *   gpu_mem_load   the 4 MB uploaded, every target dropped, CLUT cells the CPU's (load) */
+ *   gpu_state_save every target written back, then the device store's writers (writer records, their data, the
+ *                  block lists; gsm stage C: no image of local memory) into a malloc'd *out of *n bytes (save states)
+ *   gpu_state_load that store back (n 0: an empty one), every target dropped, CLUT cells the CPU's; -1: refused
+ *                  (the store is empty then) */
 void gpu_mem_xfer(gpu_renderer *r, const gs_mem_rect *rc, const uint8_t *data, uint32_t npx);
 void gpu_mem_copy(gpu_renderer *r, const gs_mem_rect *src, uint32_t dbp, uint32_t dbw, int dpsm, uint32_t dx,
                   uint32_t dy);
@@ -576,8 +572,8 @@ int gpu_mem_read(gpu_renderer *r, const gs_mem_rect *rc, uint8_t *out, uint32_t 
 int gpu_probe_lag_on(const gpu_renderer *r);
 int gpu_clut_load(gpu_renderer *r, gpu_gs *gs, const gs_mem_rect *rc, int csm, uint32_t csa, int cpsm, uint32_t n,
                   int dry);
-int gpu_mem_save(gpu_renderer *r, uint8_t *out);
-void gpu_mem_load(gpu_renderer *r, const uint8_t *in);
+int gpu_state_save(gpu_renderer *r, uint8_t **out, size_t *n);
+int gpu_state_load(gpu_renderer *r, const uint8_t *in, size_t n);
 /* exit-line counters of the native device (transfers, elisions, CLUT loads by path) */
 void gpu_mem_stats(const gpu_renderer *r, FILE *f);
 #endif

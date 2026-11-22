@@ -47,8 +47,10 @@ int rg_ss_active(void);
 const char *rg_ss_error(void);
 /* crt0's RAM block provider: commits the reserved RAM range (NULL if none). */
 void *rg_ss_ram_alloc(size_t size);
-/* the fiber arena range (ps2k_fiber_arena_set) */
+/* the stack arena range (rg-game: the one game stack, src/savestate/ss_stack.h; the oracle twin: the fiber arena) */
 void rg_ss_arena(void **base, size_t *size);
+/* the save states' stacks at their fixed addresses in that range (before rg_runtime_init); 0 ok */
+int rg_ss_stacks_on(void);
 /* End of init: the allocation fingerprint stops here (call after rg_runtime_init). */
 void rg_ss_mark_init_done(void);
 

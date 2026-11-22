@@ -14,7 +14,7 @@
 /*rgp*/
 
 void OcclusionPlaneBuildFrustumMaybe_1971d0(void *arg0, s32 arg1)
-{ RG_VU0_FRAME;
+{ 
     u128 sp60;
     u128 sp50;
     u128 sp40;

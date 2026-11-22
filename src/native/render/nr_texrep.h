@@ -27,6 +27,7 @@
 #include <stdio.h>
 
 #include "gpu.h"   /* gs_mem_rect (via gs.h / nr_gs.h) */
+#include "nr_draw.h"   /* (emurt tex) nr_texref / nr_texalpha: a draw's texture by the typed state */
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,8 +54,7 @@ typedef struct NrRepImg {
 } NrRepImg;
 
 /* the modes (graphics.texture_dump: 1 = without movie frames, 2 = with them / texture_replace);
- * returns 1 when the shadow was just allocated (the caller then fills it from the mirror:
- * nr_texrep_load_all).  Live: replacement off frees every loaded image (the caller drops the
+ * returns 1 when the shadow was just made (the caller then hands it local memory: nr_texrep_reload).  Live: replacement off frees every loaded image (the caller drops the
  * backend copies: GpuBackend::nr_rep_clear); both off frees the CPU copy of local memory */
 int nr_texrep_config(int dump, int replace);
 int nr_texrep_on(void);
@@ -66,16 +66,19 @@ void nr_texrep_gpu_write(uint32_t bp, uint32_t bw, int psm, int x0, int y0, int 
  * (returns 1; 0: not done, the caller marks the destination unknown: nr_texrep_gpu_write).  The
  * game builds some textures this way (a face's blink frames); PCSX2 names them from the result */
 int nr_texrep_copy(const gs_mem_rect *s, uint32_t dbp, uint32_t dbw, int dpsm, uint32_t dx, uint32_t dy);
-/* the device's mirror read for blocks the GPU wrote: fn fills vram at the (offset, length) byte
- * runs, returns 1 when done (nr_dev.cpp: mem_flush + GpuBackend::mirror_download).  A texture
- * over such blocks is then named from the GPU's bytes ($RG_TEXREP_READBACK=0: not named) */
-void nr_texrep_set_reader(int (*fn)(void *user, const uint32_t *runs, int nruns, uint8_t *vram), void *user);
-/* the whole of local memory known again (a save-state load, the snapshot at enable) */
+/* the device's read of local memory for blocks the module does not hold: fn fills out with the (offset, length) byte
+ * runs one after another (packed), returns 1 when done (nr_dev.cpp: the store's words, GpuBackend::store_read).  A
+ * texture over blocks the GPU wrote is then named from the GPU's bytes ($RG_TEXREP_READBACK=0: not named) */
+void nr_texrep_set_reader(int (*fn)(void *user, const uint32_t *runs, int nruns, uint8_t *out), void *user);
+/* (gsm stage C) the whole of local memory known again (a save-state load, a mode turned on): read through the reader
+ * 64 KB at a time into the sparse shadow (no 4 MB snapshot of local memory) */
+void nr_texrep_reload(void);
+/* tests: the whole of local memory known again from an image vram (4 MB, the test's own) */
 void nr_texrep_load_all(const uint8_t *vram);
-/* a native draw's decoded texture: key = its content key (dec_key[0..7]), tex0 / texa / clamp the
- * GS registers, clut = the 512 CLUT cells (NULL / clut_known 0: the CLUT is not CPU-known).
+/* a native draw's decoded texture: key = its content key (dec_key[0..7]), tex / ta the draw's texture and alpha
+ * expansion (nr_draw.h), clut = the 512 palette cells (NULL / clut_known 0: the palette is not CPU-known).
  * Returns the replacement image to draw with, or NULL (draw the decoded texture). */
-const NrRepImg *nr_texrep_draw(const uint32_t key[8], uint64_t tex0, uint64_t texa, const uint16_t *clut,
+const NrRepImg *nr_texrep_draw(const uint32_t key[8], const nr_texref *tex, const nr_texalpha *ta, const uint16_t *clut,
                                int clut_known);
 /* the image is still loaded (a recorded draw replayed after the replacement setting went off, or
  * after an eviction, may point at a freed one: the backend then draws the decoded texture) */
@@ -105,7 +108,7 @@ static inline int nr_texrep_key_name(const uint32_t key[8], char *out, size_t n)
 void nr_texrep_stats(FILE *f);
 /* test / tools: the name a texture would get (out >= 64 chars) from raw inputs; 0 when it cannot
  * be named (unknown blocks) */
-int nr_texrep_name(uint64_t tex0, uint64_t texa, const uint16_t *clut, char *out, size_t n);
+int nr_texrep_name(const nr_texref *tex, const nr_texalpha *ta, const uint16_t *clut, char *out, size_t n);
 
 #ifdef __cplusplus
 }

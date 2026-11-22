@@ -5,7 +5,8 @@
  * use only plain C types, so the overrides declare them locally and game/ needs no extra
  * include path. One movie at a time (the game has one player), one host thread.
  *
- * Time comes from the kernel's virtual clock (ps2k_now) unless a test installs its own.
+ * Time comes from the game loop's logic time (rg_loop_time_ns, include/port/rg_loop.h; kept in
+ * bus-cycle units inside the service) unless a test installs its own clock.
  * The A/V mode is a runtime setting: RG_MOVIE_SYNC=audio (default) or retail in the
  * environment, or rg_movie_g_set_sync(). */
 #ifndef RG_MOVIE_GAME_H
@@ -34,9 +35,14 @@ void rg_movie_g_size(int *w, int *h);
 int rg_movie_g_update(int may_start);
 /* MovieGetFrameCount: pictures decoded so far */
 unsigned rg_movie_g_frames_decoded(void);
-/* MovieFrameQueueSendNext: 1 and the frame written to dst in the GS upload block layout
- * (16x16 RGBA32 blocks, column-major; w*h*4 bytes) if a new frame is due now, else 0. */
-int rg_movie_g_take_frame(void *dst);
+/* MovieFrameQueueSendNext: the frame due now as linear RGBA8 rows (w * 4 bytes each, alpha 0x80
+ * = opaque in the GS's scale), or NULL when the frame on screen stays.  The pixels stay valid until
+ * the next call (a host buffer of the service).  (emufinal av, R19: no GS block layout any more.) */
+const void *rg_movie_g_take_frame_rgba(void);
+/* the movie's native texture handle (C4 nr_tex, created by the game side at the first frame);
+ * host state: a save state does not carry it */
+unsigned rg_movie_g_tex(void);
+void rg_movie_g_set_tex(unsigned h);
 /* The original private-stream-1 audio bytes (SShd/SSbd), for the AudioDec feed. */
 unsigned rg_movie_g_read_ss(void *dst, unsigned n);
 void rg_movie_g_pause(int paused);
@@ -55,7 +61,7 @@ void rg_movie_g_set_hook(rg_movie_g_hook_fn fn, void *user);
 /* configuration */
 void rg_movie_g_set_sync(int retail);                    /* 0 audio-led (default), 1 retail */
 void rg_movie_g_set_data_root(const char *dir);          /* default: runtime data dir, $RG_DATA, "data" */
-void rg_movie_g_set_clock(uint64_t (*now)(void));        /* tests; NULL = ps2k_now */
+void rg_movie_g_set_clock(uint64_t (*now)(void));        /* tests; NULL = the loop clock (bus cycles) */
 
 /* Save-state hook (docs/TEST-FIXTURES.md; rg-game registers it as "movie"):
  * the playing movie's file positions; after a load the files are reopened. */
@@ -69,9 +75,6 @@ int rg_movie_g_ss_load(const void *buf, size_t n);
  * nothing is left to catch.) */
 void rg_movie_runtime_attach(void);       /* rg_runtime_set_service_hook(rg_movie_runtime_service) */
 void rg_movie_runtime_service(void *user); /* the hook itself (call it from a combined hook) */
-
-/* The ViBuf* stub overrides call this: message + abort (a caller of the dead IPU layer). */
-void rg_movie_g_unreachable(const char *fn);
 
 #ifdef __cplusplus
 }

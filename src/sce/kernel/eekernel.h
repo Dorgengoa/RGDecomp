@@ -165,7 +165,6 @@ int iReleaseAlarm(int alarm_id);
 
 /* cache (no-ops: host memory is coherent) */
 void FlushCache(int mode);
-void iFlushCache(int mode);
 void SyncDCache(void *start, void *end);
 void iSyncDCache(void *start, void *end);
 void InvalidDCache(void *start, void *end);

@@ -1,6 +1,6 @@
 /* rgp:protos */
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 /* CameraBaseLookAt_15fae0 -- camera look-at: forward = normalize(eye - at), side = up x fwd
@@ -43,17 +43,17 @@ extern f32 D_0047D258;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz15fae0_t; /* rg:vu0bind vf0 */
-#define vz15fae0 RG_VU0_BIND_VF(0, rgvb_vz15fae0_t)
+/* #define vz15fae0 RG_VU0_BIND_VF(0, rgvb_vz15fae0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_va15fae0_t; /* rg:vu0bind vf1 */
-#define va15fae0 RG_VU0_BIND_VF(1, rgvb_va15fae0_t)
+/* #define va15fae0 RG_VU0_BIND_VF(1, rgvb_va15fae0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_vb15fae0_t; /* rg:vu0bind vf2 */
-#define vb15fae0 RG_VU0_BIND_VF(2, rgvb_vb15fae0_t)
+/* #define vb15fae0 RG_VU0_BIND_VF(2, rgvb_vb15fae0_t)  (rg:vu0plain: a local of each function) */
 
 
 extern "C" void CameraBaseLookAt_15fae0(Cam *c, Vec4 *eye, Vec4 *at, f32 roll)
-{ RG_VU0_FRAME;
+{  rg_u128 va15fae0 = 0; rg_u128 vb15fae0 = 0;
     Vec4 old __attribute__((aligned(16)));
     __attribute__((aligned(16))) unsigned char rgp_blk1[(0x20 + sizeof(Vec4)) + (0x0 + sizeof(Vec4)) + (0x10 + sizeof(Vec4)) + (0x30) + (0x10) + (0x20) + (0x40)]; typedef char rgp_blk1_chk0[(0x0) + sizeof(Vec4) <= (0x10) && (0x0) >= 0 ? 1 : -1]; typedef char rgp_blk1_chk1[(0x10) + sizeof(Vec4) <= (0x20) && (0x10) >= 0 ? 1 : -1];
     
@@ -83,6 +83,6 @@ extern "C" void CameraBaseLookAt_15fae0(Cam *c, Vec4 *eye, Vec4 *at, f32 roll)
     if (eye) { eye = (Vec4 *)(s32)(u32)eye; }
     va15fae0 = *(volatile u128 *)&c->pos;
     vb15fae0 = *(volatile u128 *)eye;
-    va15fae0 = _vaddbc(va15fae0, 0xE, vb15fae0, vz15fae0, 8);
+    va15fae0 = rgv_addbc(va15fae0, RGV_XYZ, vb15fae0, RGV_VF0, RGV_FX);
     *(u128 *)&c->pos = va15fae0;
 }

@@ -1,13 +1,22 @@
 /* SPDX-License-Identifier: CC0-1.0
  * The native kernel table, part 2 (docs/NATIVE-THREADS.md "Native kernel table"): the
- * logic clock and its event list (VBlank edges, timed waits, posted causes), the
- * game-visible handler ids with their chains and the INTC / DMAC STAT / MASK latch
- * (delivered only in the driver's pass, as explicit calls), the timers T0..T3 over logic
- * time (a flow's own work costs nothing: T0_COUNT reads give the nominal frame profile).
+ * logic clock and its event list (VBlank edges, timed waits), the VBlank phases as direct
+ * calls, the frame line clock T0 over logic time (a flow's own work costs nothing: T0_COUNT
+ * reads give the nominal frame profile).
+ *
+ * rg-game (RG_NATIVE_ONLY, emufinal lane kern r3) has no INTC / DMAC handler chains, no STAT /
+ * MASK latch, no alarms, no posted causes and no devices: the game's handlers are VBlank phase
+ * calls (rg_loop_call_vblank, sceGsSyncVCallback) and direct completion calls (rg_loop_complete);
+ * nothing else can register a handler (no libkernl name is linked).  A completion the renderer
+ * still reports (ps2k_raise_dmac) is a trace record only.  The default build's table (RG_THREADS=
+ * native under the HLE dispatcher, the oracle twin, tests/kernel) keeps the chains, the latch,
+ * alarms and devices (#if !RG_NATIVE_ONLY).
  *
  * Nothing becomes due inside a flow: ps2k_poll is a no-op, ps2k_charge from a flow is a
- * timed wait (the callers that still charge wait for time to pass: memory-card / DMA-busy
- * polls, spin hints), EI / EnableIntc are not delivery points. */
+ * timed wait (default build; rg-game has no charge: its spin hints and the save service wait
+ * themselves, and its VBlank phases are set directly, rg_nk_vblank_phase, with no handler id or
+ * enable bit: emufinal kern r4), EI / EnableIntc are not delivery points. */
+#include <stdio.h>
 #include <string.h>
 
 #include "rg_nk_internal.h"
@@ -18,8 +27,6 @@
 
 uint64_t nk_hsync_index(uint64_t t) { return t * PS2K_SUB / PS2K_HSYNC_SUB; }
 
-static uint64_t hsync_time(uint64_t k) { return (k * PS2K_HSYNC_SUB + PS2K_SUB - 1) / PS2K_SUB; }
-
 static uint64_t vbs_time(uint64_t k)
 {
     return (k * PS2K_FIELD_SUB + (uint64_t)NK.cfg.vblank_start_line * PS2K_HSYNC_SUB) / PS2K_SUB;
@@ -28,9 +35,7 @@ static uint64_t vbs_time(uint64_t k)
 static uint64_t vbe_time(uint64_t k) { return ((k + 1) * PS2K_FIELD_SUB) / PS2K_SUB; }
 
 uint64_t ps2k_now(void) { return NK.now; }
-uint64_t ps2k_hsync_count(void) { return nk_hsync_index(NK.now); }
 uint64_t ps2k_vblank_count(void) { return NK.vblank_count; }
-uint64_t ps2k_vblank_end_count(void) { return NK.vbe_k; }
 
 void ps2k_set_pacing_hook(ps2k_pacing_fn fn, void *user)
 {
@@ -38,6 +43,9 @@ void ps2k_set_pacing_hook(ps2k_pacing_fn fn, void *user)
     NK.pacing_user = user;
 }
 
+static uint64_t hsync_time(uint64_t k) { return (k * PS2K_HSYNC_SUB + PS2K_SUB - 1) / PS2K_SUB; }
+uint64_t ps2k_hsync_count(void) { return nk_hsync_index(NK.now); }
+uint64_t ps2k_vblank_end_count(void) { return NK.vbe_k; }
 uint32_t ps2k_vblank_start_line(void) { return NK.cfg.vblank_start_line; }
 int ps2k_vblank_enabled(void) { return NK.cfg.vblank_enable != 0; }
 uint64_t ps2k_vblank_start_time(uint64_t field) { return vbs_time(field); }
@@ -127,11 +135,18 @@ void nk_ev_remove(int kind, int a)
     NK.nev = j;
 }
 
-static void timer_arm(int n);
+int nk_vbp_index(int slot)
+{
+    return slot == PS2K_INTC_VBLANK_START ? 0 : slot == PS2K_INTC_VBLANK_END ? 1 : -1;
+}
 
 static void raise_intc_bit(int cause)
 {
-    NK.intc_stat |= 1u << cause;
+    int vp = nk_vbp_index(cause);
+    if (vp >= 0) /* the loop's VBlank phase is due (no STAT bit) */
+        NK.vbp[vp].due = 1;
+    else
+        NK.intc_stat |= 1u << cause;
     nk_trace(PS2K_TR_RAISE, cause, 0);
 }
 
@@ -222,16 +237,6 @@ void nk_process_due(void)
                 nk_kwait_wake(e.a, KW_TIME);
             }
             break;
-        case NEV_TCMP:
-            NK.timers[e.a].mode |= 0x400; /* EQUF */
-            raise_intc_bit(PS2K_INTC_TIMER0 + e.a);
-            timer_arm(e.a);
-            break;
-        case NEV_TOVF:
-            NK.timers[e.a].mode |= 0x800; /* OVFF */
-            raise_intc_bit(PS2K_INTC_TIMER0 + e.a);
-            timer_arm(e.a);
-            break;
         case NEV_ALARM:
             if (NK.alarms[e.a].used && !NK.alarms[e.a].fired) {
                 NK.alarms[e.a].fired = 1;
@@ -252,8 +257,6 @@ void nk_process_due(void)
 void nk_irq_reset(void)
 {
     NK.nev = 0;
-    for (int n = 0; n < 4; n++)
-        memset(&NK.timers[n], 0, sizeof NK.timers[n]);
     if (NK.cfg.vblank_enable) {
         NK.vbs_k = 0;
         NK.vbe_k = 0;
@@ -289,6 +292,20 @@ static void run_chain(int slot, int cause)
     NK.eie = saved_eie;
 }
 
+/* one VBlank phase = one plain call in handler context (no chain, no STAT / MASK bit) */
+static void run_phase(int vp, int cause)
+{
+    void *fn = NK.vbp[vp].fn;
+    int saved_eie = NK.eie;
+    NK.in_handler = 1;
+    NK.eie = 0;
+    NK.activity++;
+    NK_TAP(PS2K_TAP_HANDLER, cause, 0, fn);
+    ((ps2k_handler_fn)fn)(cause);
+    NK.in_handler = 0;
+    NK.eie = saved_eie;
+}
+
 static int lowest_bit(uint32_t v)
 {
     for (int i = 0; i < 32; i++)
@@ -303,8 +320,20 @@ void nk_deliver(void)
     if (NK.in_handler)
         return;
     for (;;) {
-        int c = lowest_bit(NK.intc_stat & NK.intc_mask);
+        uint32_t pend = NK.intc_stat & NK.intc_mask;
+        for (int p = 0; p < 2; p++) /* the VBlank phases due and armed, in their causes' order */
+            if (NK.vbp[p].due && NK.vbp[p].armed)
+                pend |= 1u << (p ? PS2K_INTC_VBLANK_END : PS2K_INTC_VBLANK_START);
+        int c = lowest_bit(pend);
         if (c >= 0) {
+            int vp = nk_vbp_index(c);
+            if (vp >= 0) { /* a direct phase call (same trace record as the chain of one) */
+                NK.vbp[vp].due = 0;
+                nk_trace(PS2K_TR_INTC, c, NK.vbp[vp].fn ? 1 : 0);
+                if (NK.vbp[vp].fn)
+                    run_phase(vp, c);
+                continue;
+            }
             NK.intc_stat &= ~(1u << c);
             nk_trace(PS2K_TR_INTC, c, NK.chain_len[c]);
             run_chain(c, c);
@@ -415,11 +444,15 @@ int ps2k_in_handler(void) { return NK.in_handler; }
 uint32_t ps2k_cop0_status(void) { return (NK.in_handler ? 0u : 1u) | (NK.eie ? 0x10000u : 0u); }
 
 /* ======================================================================
- * handler ids and chains (VALIDATION.md 2c: INTC and DMAC share 1..128, next-fit)
+ * handler ids and chains (VALIDATION.md 2c: INTC and DMAC share 1..128, next-fit).
+ * (the default build's table; rg-game: rg_nk_vblank_phase above)
  * ==================================================================== */
 
 static int handler_id_used(int id)
 {
+    for (int p = 0; p < 2; p++)
+        if (NK.vbp[p].fn && NK.vbp[p].id == id)
+            return 1;
     for (int c = 0; c < NKCHAINS; c++)
         for (int i = 0; i < NK.chain_len[c]; i++)
             if (NK.chain[c][i].id == id)
@@ -443,6 +476,17 @@ static int add_handler(const char *call, int slot, void *fn, int next, int v2, v
 {
     if (nk_enter(call, 0))
         return PS2K_ERR;
+    int vp = v2 ? -1 : nk_vbp_index(slot);
+    if (vp >= 0 && fn && !NK.vbp[vp].fn && NK.chain_len[slot] == 0) { /* the loop's VBlank phase call */
+        int id = alloc_handler_id();
+        if (id < 0)
+            return PS2K_ERR;
+        NK.vbp[vp].id = id;
+        NK.vbp[vp].fn = fn;
+        return id;
+    }
+    if (vp >= 0 && fn)
+        fprintf(stderr, "ps2k: native loop: a second VBlank handler (slot %d) is not a phase call\n", slot);
     if (!fn || NK.chain_len[slot] >= NKCHAINMAX)
         return PS2K_ERR;
     nkhandler h;
@@ -467,6 +511,12 @@ static int remove_handler(const char *call, int slot, int id)
 {
     if (nk_enter(call, 0))
         return PS2K_ERR;
+    int vp = nk_vbp_index(slot);
+    if (vp >= 0 && NK.vbp[vp].fn && NK.vbp[vp].id == id) {
+        NK.vbp[vp].fn = NULL;
+        NK.vbp[vp].id = 0;
+        return id;
+    }
     int n = NK.chain_len[slot];
     for (int i = 0; i < n; i++) {
         if (NK.chain[slot][i].id == id) {
@@ -521,13 +571,26 @@ static int mask_change(const char *call, int isr, uint32_t *mask, int bit, int e
     return changed;
 }
 
+static int vbp_arm(const char *call, int isr, int vp, int on)
+{
+    if (nk_enter(call, isr))
+        return PS2K_ERR;
+    int changed = on ? !NK.vbp[vp].armed : NK.vbp[vp].armed;
+    NK.vbp[vp].armed = on;
+    return changed;
+}
+
 int ps2k_enable_intc(int cause, int isr)
 {
+    if (nk_vbp_index(cause) >= 0)
+        return vbp_arm(isr ? "iEnableIntc" : "EnableIntc", isr, nk_vbp_index(cause), 1);
     return VALID_CAUSE(cause) ? mask_change(isr ? "iEnableIntc" : "EnableIntc", isr, &NK.intc_mask, cause, 1)
                               : PS2K_ERR;
 }
 int ps2k_disable_intc(int cause, int isr)
 {
+    if (nk_vbp_index(cause) >= 0)
+        return vbp_arm(isr ? "iDisableIntc" : "DisableIntc", isr, nk_vbp_index(cause), 0);
     return VALID_CAUSE(cause) ? mask_change(isr ? "iDisableIntc" : "DisableIntc", isr, &NK.intc_mask, cause, 0)
                               : PS2K_ERR;
 }
@@ -574,9 +637,12 @@ int ps2k_set_alarm(uint16_t time, ps2k_alarm_fn fn, void *arg, int isr)
     return alarm_add(isr ? "iSetAlarm" : "SetAlarm", when, fn, arg, isr);
 }
 
+/* a bus-cycle alarm (the HLE's DelayThread): no caller on the native loop; kept in the API for
+ * the oracle kernel (kdispatch), refused here */
 int ps2k_set_cycle_alarm(uint64_t cycles, ps2k_alarm_fn fn, void *arg, int isr)
 {
-    return alarm_add(isr ? "iSetTimerAlarm" : "SetTimerAlarm", NK.now + cycles, fn, arg, isr);
+    (void)cycles, (void)fn, (void)arg, (void)isr;
+    return PS2K_ERR;
 }
 
 int ps2k_release_alarm(int id, int isr)
@@ -599,172 +665,56 @@ int ps2k_release_alarm(int id, int isr)
 }
 
 /* ======================================================================
- * timers T0..T3 over logic time (T0_COUNT: GfxEndFrame / GfxFlipBuffersMaybe / the VIF1
- * latch: a frame's own work reads 0 here, the nominal profile).
- *   MODE: CLKS[1:0] (0 BUSCLK, 1 /16, 2 /256, 3 HBLNK), ZRET bit6, CUE bit7, CMPE bit8,
- *   OVFE bit9, EQUF bit10, OVFF bit11 (w1c)
+ * the frame line clock (the game's T0: GfxEndFrame / GfxFlipBuffersMaybe / the VIF1 latch)
  * ==================================================================== */
 
-static uint64_t abs_tick(uint32_t clks, uint64_t t)
+/* lines = HBLANK lines since the last count write (the game sets mode 0x83 once: count, CLKS = HBLANK,
+ * no compare / overflow / ZRET), 16 bit.  rg-game: three plain calls (rg_logic_time.c), no register
+ * address (emufinal kern r4); the default build's table keeps its bus door, ps2k_hw_read32 / write32 */
+static uint32_t fc_count(void)
 {
-    switch (clks & 3) {
-    case 0: return t;
-    case 1: return t / 16;
-    case 2: return t / 256;
-    default: return nk_hsync_index(t);
-    }
+    if (!(NK.fc_mode & 0x80))
+        return NK.fc_base;
+    return (uint32_t)((NK.fc_base + nk_hsync_index(NK.now) - NK.fc_line0) & 0xFFFFu);
 }
 
-static uint64_t tick_time(uint32_t clks, uint64_t k)
+uint32_t rg_nk_line_count(void)
 {
-    switch (clks & 3) {
-    case 0: return k;
-    case 1: return k * 16;
-    case 2: return k * 256;
-    default: return hsync_time(k);
-    }
+    NK_TAP(PS2K_TAP_TIMER_READ, 0x10000000, 0, NULL);
+    return fc_count();
 }
 
-static uint32_t timer_count(int n)
+void rg_nk_line_set(uint32_t v)
 {
-    nktimer *tm = &NK.timers[n];
-    if (!(tm->mode & 0x80))
-        return tm->count_base;
-    uint64_t d = abs_tick(tm->mode, NK.now) - tm->tick_base;
-    uint64_t c = tm->count_base + d;
-    if (tm->mode & 0x40) { /* ZRET */
-        uint64_t p = (uint64_t)tm->comp + 1;
-        if (tm->count_base <= tm->comp)
-            return (uint32_t)(c % p);
-        if (c <= 0xFFFF)
-            return (uint32_t)c;
-        return (uint32_t)((c - 0x10000) % p);
-    }
-    return (uint32_t)(c & 0xFFFF);
+    NK.fc_base = v & 0xFFFFu;
+    NK.fc_line0 = nk_hsync_index(NK.now);
 }
 
-static void timer_rebase(int n)
+void rg_nk_line_mode(uint32_t v)
 {
-    nktimer *tm = &NK.timers[n];
-    tm->count_base = timer_count(n);
-    tm->tick_base = abs_tick(tm->mode, NK.now);
+    if ((v & 0x3u) != 0x3u || (v & 0x340u))
+        fprintf(stderr, "ps2k: native loop: T0_MODE %#x is not the frame line clock (0x83)\n", v);
+    NK.fc_base = fc_count();
+    NK.fc_mode = v & 0x3FFu;
+    NK.fc_line0 = nk_hsync_index(NK.now);
 }
 
-static void timer_arm(int n)
-{
-    nktimer *tm = &NK.timers[n];
-    nk_ev_remove(NEV_TCMP, n);
-    nk_ev_remove(NEV_TOVF, n);
-    if (!(tm->mode & 0x80))
-        return;
-    timer_rebase(n);
-    uint64_t c = tm->count_base, cmp = tm->comp, T = tm->tick_base, dk;
-    int zret = (tm->mode & 0x40) != 0;
-    if (tm->mode & 0x100) { /* CMPE */
-        if (!zret) {
-            dk = (cmp - c) & 0xFFFF;
-            if (dk == 0)
-                dk = 0x10000;
-        } else if (c <= cmp) {
-            dk = (cmp - c) % (cmp + 1);
-            if (dk == 0)
-                dk = cmp + 1;
-        } else {
-            dk = (0x10000 - c) + cmp;
-        }
-        nk_ev_add(tick_time(tm->mode, T + dk), NEV_TCMP, n);
-    }
-    if ((tm->mode & 0x200) && (!zret || c > cmp)) { /* OVFE */
-        dk = 0x10000 - c;
-        nk_ev_add(tick_time(tm->mode, T + dk), NEV_TOVF, n);
-    }
-}
-
-static int timer_index(uint32_t addr, uint32_t *reg)
-{
-    uint32_t base;
-    int n;
-    if ((addr & 0xFFFFFF00u) == 0x10000000u) { base = 0x10000000u; n = 0; }
-    else if ((addr & 0xFFFFFF00u) == 0x10000800u) { base = 0x10000800u; n = 1; }
-    else if ((addr & 0xFFFFFF00u) == 0x10001000u) { base = 0x10001000u; n = 2; }
-    else if ((addr & 0xFFFFFF00u) == 0x10001800u) { base = 0x10001800u; n = 3; }
-    else return -1;
-    uint32_t off = addr - base;
-    if (off != 0x00 && off != 0x10 && off != 0x20 && off != 0x30)
-        return -1;
-    if (off == 0x30 && n >= 2)
-        return -1;
-    *reg = off;
-    return n;
-}
-
-int ps2k_hw_claims(uint32_t addr)
-{
-    uint32_t reg;
-    if (timer_index(addr, &reg) >= 0)
-        return 1;
-    return addr == PS2K_INTC_STAT || addr == PS2K_INTC_MASK || addr == PS2K_D_STAT;
-}
+/* the registers the native loop models (T0_COUNT / T0_MODE); nothing else */
+int ps2k_hw_claims(uint32_t addr) { return addr == 0x10000000u || addr == 0x10000010u; }
 
 uint32_t ps2k_hw_read32(uint32_t addr)
 {
-    uint32_t reg;
-    int n = timer_index(addr, &reg);
-    if (n >= 0) {
-        nktimer *tm = &NK.timers[n];
-        NK_TAP(PS2K_TAP_TIMER_READ, (int32_t)addr, 0, NULL);
-        switch (reg) {
-        case 0x00: return timer_count(n);
-        case 0x10: return tm->mode;
-        case 0x20: return tm->comp;
-        default: return tm->hold;
-        }
-    }
-    if (addr == PS2K_INTC_STAT)
-        return NK.intc_stat;
-    if (addr == PS2K_INTC_MASK)
-        return NK.intc_mask;
-    if (addr == PS2K_D_STAT)
-        return (NK.dmac_mask << 16) | NK.dmac_stat;
-    return 0;
+    if (addr == 0x10000000u)
+        return rg_nk_line_count();
+    if (addr == 0x10000010u)
+        return NK.fc_mode;
+    return 0; /* no other timer / INTC / D_STAT register in the native loop */
 }
 
 void ps2k_hw_write32(uint32_t addr, uint32_t v)
 {
-    uint32_t reg;
-    int n = timer_index(addr, &reg);
-    if (n >= 0) {
-        nktimer *tm = &NK.timers[n];
-        switch (reg) {
-        case 0x00:
-            tm->count_base = v & 0xFFFF;
-            tm->tick_base = abs_tick(tm->mode, NK.now);
-            break;
-        case 0x10: {
-            uint32_t c = timer_count(n);
-            uint32_t flags = tm->mode & 0xC00 & ~(v & 0xC00);
-            tm->mode = (v & 0x3FF) | flags;
-            tm->count_base = c;
-            tm->tick_base = abs_tick(tm->mode, NK.now);
-            break;
-        }
-        case 0x20:
-            timer_rebase(n);
-            tm->comp = v & 0xFFFF;
-            break;
-        default:
-            tm->hold = v & 0xFFFF;
-            return;
-        }
-        timer_arm(n);
-        return;
-    }
-    if (addr == PS2K_INTC_STAT)
-        NK.intc_stat &= ~v;
-    else if (addr == PS2K_INTC_MASK)
-        NK.intc_mask ^= v & ((1u << PS2K_INTC_COUNT) - 1);
-    else if (addr == PS2K_D_STAT) {
-        NK.dmac_stat &= ~(v & 0x3FF);
-        NK.dmac_mask ^= (v >> 16) & 0x3FF;
-    }
+    if (addr == 0x10000000u)
+        rg_nk_line_set(v);
+    else if (addr == 0x10000010u)
+        rg_nk_line_mode(v);
 }

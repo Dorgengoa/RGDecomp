@@ -26,3 +26,8 @@ void rg_ps2_exit(int code)
 }
 
 struct { void *head; int32_t pad[3]; } D_004853D0;
+
+/* (emufinal fix r1) the field parity the handler reads (GfxVblankStartHandler_15df20: nr_vsync_field, no CSR word):
+ * the test host's field (platform_host.c bth_gs_set_field) */
+extern int bth_gs_field(void);
+int nr_vsync_field(void) { return bth_gs_field(); }

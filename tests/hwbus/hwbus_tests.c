@@ -12,6 +12,7 @@
 
 #include "dmac.h"
 #include "gs.h"
+#include "gs_sink.h"
 #include "hwbus.h"
 #include "ps2k.h"
 #include "sif.h"

@@ -11,7 +11,7 @@ struct B334160 { u8 d[0x30]; };
 /*rgp*/
 
 s32 ScriptCmdVecDot_334160(struct B334160 *p, s32 kind)
-{ RG_VU0_FRAME;
+{ 
     __attribute__((aligned(16))) unsigned char rgp_blk1[sizeof(union { char m0[0x0 + sizeof(f32[3])]; char m1[0x10]; })];
     __attribute__((aligned(16))) unsigned char rgp_blk2[sizeof(union { char m0[0x0 + sizeof(f32[3])]; char m1[0x10]; })];
 

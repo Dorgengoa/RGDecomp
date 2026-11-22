@@ -8,9 +8,11 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_fl.h"   /* [port] (emufinal) the frame list: contract C3 */
 typedef rg_u128 u128;
 
 void nr_clip_reset(u32 ctx);
+void nr_api3d_pkt_done(u32 pkt, int kind);   /* (cut3d3) RG_NR_API3D >= 9: the packet's VIF data is not sent */
 
 typedef struct Ctx00148040 {
     u8 pad0[0x28];
@@ -48,7 +50,11 @@ void DrawListResetClipRangeMaybe_148040(void *arg0)
             *(s32 *) (temp_18 + 0x4) = 0xCB800000;
             *(s32 *) (temp_18 + 0x8) = 0xCB800000;
             *(s32 *) (temp_18 + 0xC) = 0xCB800000;
-            DmaPktAddCallTag_141b80(arg0, temp_16);
+            nr_api3d_pkt_done((u32)temp_16, 0);   /* (rows 98 / 99: read by nobody; the reset is nr_clip_reset; (cut9) before the CALL) */
+            if (!rg_fl_sub_empty((u32)temp_16)) {   /* [port] (emufinal) the nested list, C3 (was DmaPktAddCallTag_141b80) */
+                rg_fl_sub(*(u8 **)((u8 *)arg0 + 0x4), (u32)temp_16);
+                *(u8 **)((u8 *)arg0 + 0x4) += 0x10;
+            }
             nr_clip_reset((u32)arg0);
             *(s32 *) ((u8 *) arg0 + 0x3CCC) = 1;
         }

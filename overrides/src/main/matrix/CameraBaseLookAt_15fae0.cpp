@@ -1,9 +1,11 @@
-/* rg-override: replaces game/src/main/matrix/CameraBaseLookAt_15fae0.cpp sha256 400fec9b78f5a9ed0c676a3459a2d405395d8863ce65f439565fa15335395d42
+/* rg-override: replaces game/src/main/matrix/CameraBaseLookAt_15fae0.cpp sha256 5c7a34c0150a188ea888a86a95dd9517a2de7301066e9f4bce080aaab4ebb003
  * why: side/up/dir(/old) are ONE retail 4-row matrix at sp+0x80..0xBF (MtxMul_13d240 and
  * the setDir virtual read it as rows); separate clang locals put them in another order,
  * so every camera's basis was wrong (sky-only field, docs/RENDER-BRINGUP.md). The
  * stack-block stage declined it (coverage guard: `up` row) -- this places the block. */
-#include "port/vu0intrin.h" /* rg:vu0bind */
+/* (emufinal fold) plain vector math: tools/vu0/vu0plain.py's translation of this override's former VU0-model
+ * text (RG_VU0_PLAIN folded, docs/NATIVE-CPU.md section 10); edit it as ordinary C. */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 /* CameraBaseLookAt_15fae0 -- camera look-at: forward = normalize(eye - at), side = up x fwd
@@ -46,17 +48,17 @@ extern f32 D_0047D258;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz15fae0_t; /* rg:vu0bind vf0 */
-#define vz15fae0 RG_VU0_BIND_VF(0, rgvb_vz15fae0_t)
+/* #define vz15fae0 RG_VU0_BIND_VF(0, rgvb_vz15fae0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_va15fae0_t; /* rg:vu0bind vf1 */
-#define va15fae0 RG_VU0_BIND_VF(1, rgvb_va15fae0_t)
+/* #define va15fae0 RG_VU0_BIND_VF(1, rgvb_va15fae0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_vb15fae0_t; /* rg:vu0bind vf2 */
-#define vb15fae0 RG_VU0_BIND_VF(2, rgvb_vb15fae0_t)
+/* #define vb15fae0 RG_VU0_BIND_VF(2, rgvb_vb15fae0_t)  (rg:vu0plain: a local of each function) */
 
 
 extern "C" void CameraBaseLookAt_15fae0(Cam *c, Vec4 *eye, Vec4 *at, f32 roll)
-{ RG_VU0_FRAME;
+{  rg_u128 va15fae0 = 0; rg_u128 vb15fae0 = 0;
     struct { Vec4 side, up, dir, old; } blk __attribute__((aligned(16))); /* sp+0x80 */
     Mtx4 m __attribute__((aligned(16)));
 #define side blk.side
@@ -87,7 +89,7 @@ extern "C" void CameraBaseLookAt_15fae0(Cam *c, Vec4 *eye, Vec4 *at, f32 roll)
     if (eye) { eye = (Vec4 *)(s32)(u32)eye; }
     va15fae0 = *(volatile u128 *)&c->pos;
     vb15fae0 = *(volatile u128 *)eye;
-    va15fae0 = _vaddbc(va15fae0, 0xE, vb15fae0, vz15fae0, 8);
+    va15fae0 = rgv_addbc(va15fae0, RGV_XYZ, vb15fae0, RGV_VF0, RGV_FX);
     *(u128 *)&c->pos = va15fae0;
 }
 #undef side

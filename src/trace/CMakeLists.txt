@@ -24,7 +24,8 @@ if(TARGET rg_runtime)
     VERBATIM)
   add_library(rg_trace STATIC trace_runtime.c timing.c rg_timing.h ${RG_TRACE_GEN_DIR}/rg_timing_sites.h)
   target_include_directories(rg_trace PUBLIC ${RG_TRACE_GEN_DIR})
-  target_link_libraries(rg_trace PUBLIC rg_trace_core rg_runtime rg_ps2_overlay rg_sce_cdvd rg_sce_padmc
+  target_link_libraries(rg_trace PUBLIC rg_trace_core rg_runtime rg_ps2_overlay rg_sce_cdvd
+                        rg_native_input   # (L5dev) rg_gamepad.h read hook
                         rg_movie_game)
   add_library(rg_trace_demo STATIC demo/trace_demo_syms.c demo/trace_demo_syms.h)
   target_include_directories(rg_trace_demo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/demo)

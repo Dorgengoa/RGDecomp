@@ -1,8 +1,9 @@
-/* rg-override: replaces game/src/main/effect/LensFlareDraw_2ed830.cpp sha256 830c732867e2b43e169d9ae4f0f090409769e6b6325ce0f4b53cd88e40785eeb
+/* rg-override: replaces game/src/main/effect/LensFlareDraw_2ed830.cpp sha256 7de71196310f8cb12fbe36b13a9a7239e3e8c9a0a771aea6b57f8303d9df661c
  * why: widescreen stage 1 (docs/WIDESCREEN.md "Stage 1"): WIDE width factor rg_hud_xscale() instead of 0.75 (the same value at 16:9) */
 /* rgp:protos */
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 1 (src/settings/rg_aspect.h) */
 extern "C" float rg_aspect_d(void);
 extern "C" float rg_hud_xscale(void);
@@ -101,22 +102,6 @@ extern f32 sqrtf(f32);
 extern f32 Vu0InnerProduct_13bd60(Vec4 *, Vec4 *);
 extern void VecSub_13be40(Vec4 *, Vec4 *, Vec4 *);
 extern f32 VecDistance_13d3d0(Vec4 *, Vec4 *);
-extern void GsPktSetOriginMode_13e2f0(s32, s32);
-extern void GsPktSetGouraud_13e3b0(s32, s32);
-extern void GsPktSetUseUV_13e3e0(s32, s32);
-extern void GsPktSetTextured_13e400(s32, s32);
-extern void GsPktSetZWriteMask_13e430(s32, s32);
-extern void GsPktEnableZTest_13e460(s32, s32);
-extern void GsPktEnableAlphaTest_13e4d0(s32, s32);
-extern void GsPktSetBlendMode_13e4f0(s32, s32);
-extern void GsPktSetAlphaBlend_13e500(s32, s32);
-extern void GsPktSetTexture_13ec00(s32, s32);
-extern void GsPktSetUV_13ed60(s32, s32, s32);
-extern void GsPktSetRGBAQVec_13edd0(s32, f32 *);
-extern void GsPktSetRGBAQ_13ee40(s32, s32, s32, s32, s32);
-extern void GsPktSetXYZ_13ef10(s32, s32, s32, s32);
-extern void GsPktClose_13f5b0(s32);
-extern void GsPktOpenPrim_13f730(s32, s32);
 extern Pkt *DepthProbeGetSlot_13fc80(s32, s32);
 extern void DrawListAddTexLoad_1418c0(s32, s32, f32);
 extern void DrawListEndPrim_141a20(s32);
@@ -229,27 +214,27 @@ static void rg_wide_LensFlareDraw_2ed830(Lens *o) {
     fnt = GetDrawCtxNameTable_15de40();
     DrawListAddTexLoad_1418c0(scr, 0x31D, 1.0f);
     gp = DrawListBeginPrim_141b00(scr);
-    GsPktSetBlendMode_13e4f0(gp, 2);
-    GsPktSetAlphaBlend_13e500(gp, 1);
-    GsPktEnableAlphaTest_13e4d0(gp, 1);
-    GsPktEnableZTest_13e460(gp, 0);
-    GsPktSetTextured_13e400(gp, 1);
-    GsPktSetUseUV_13e3e0(gp, 1);
-    GsPktSetOriginMode_13e2f0(gp, 0);
-    GsPktEnableZTest_13e460(gp, 1);
-    GsPktSetZWriteMask_13e430(gp, 0);
-    GsPktSetGouraud_13e3b0(gp, 1);
-    GsPktEnableZTest_13e460(gp, 1);
-    GsPktOpenPrim_13f730(gp, 6);
-    GsPktSetRGBAQVec_13edd0(gp, &o->r);
-    GsPktSetTexture_13ec00(gp, NameTableFindByName_159fb0(fnt, D_00461A60, -1));
-    GsPktSetUV_13ed60(gp, 0, 0);
-    GsPktSetXYZ_13ef10(gp, s0.x - 0x800, s0.y - 0x800, 0);
-    GsPktSetUV_13ed60(gp, 0x80, 0x80);
-    GsPktSetXYZ_13ef10(gp, s0.x + 0x800, s0.y + 0x800, 0);
-    GsPktClose_13f5b0(gp);
-    GsPktEnableZTest_13e460(gp, 0);
-    GsPktSetZWriteMask_13e430(gp, 1);
+    rg2d_blend_mode(RG2D_H(gp), 2);
+    rg2d_blend_on(RG2D_H(gp), 1);
+    rg2d_atest_on(RG2D_H(gp), 1);
+    rg2d_ztest_on(RG2D_H(gp), 0);
+    rg2d_textured(RG2D_H(gp), 1);
+    rg2d_use_uv(RG2D_H(gp), 1);
+    rg2d_origin_mode(RG2D_H(gp), 0);
+    rg2d_ztest_on(RG2D_H(gp), 1);
+    rg2d_zwrite_mask(RG2D_H(gp), 0);
+    rg2d_gouraud(RG2D_H(gp), 1);
+    rg2d_ztest_on(RG2D_H(gp), 1);
+    rg2d_prims(RG2D_H(gp), RG2D_SPRITE);
+    rg2d_rgbaq_v(RG2D_H(gp), (const float *)(&o->r));
+    rg2d_texture_node(RG2D_H(gp), (void *)(uintptr_t)(NameTableFindByName_159fb0(fnt, D_00461A60, -1)));
+    rg2d_uv(RG2D_H(gp), 0, 0);
+    rg2d_xy16(RG2D_H(gp), s0.x - 0x800, s0.y - 0x800, 0);
+    rg2d_uv(RG2D_H(gp), 0x80, 0x80);
+    rg2d_xy16(RG2D_H(gp), s0.x + 0x800, s0.y + 0x800, 0);
+    rg2d_flush(RG2D_H(gp));
+    rg2d_ztest_on(RG2D_H(gp), 0);
+    rg2d_zwrite_mask(RG2D_H(gp), 1);
     sx = (f32)s0.x;
     sy = (f32)s0.y;
     dx = 16.0f * (f32)(w / 2) - sx;
@@ -259,8 +244,8 @@ static void rg_wide_LensFlareDraw_2ed830(Lens *o) {
     sc = dptofp(dpdiv(fptodp(t), litodp(0xAF)));
     dx = dx / len;
     dy = dy / len;
-    GsPktOpenPrim_13f730(gp, 6);
-    GsPktSetRGBAQ_13ee40(gp, (s32)o->r, (s32)o->g, (s32)o->b, (s32)(128.0f * o->a));
+    rg2d_prims(RG2D_H(gp), RG2D_SPRITE);
+    rg2d_rgbaq(RG2D_H(gp), (s32)o->r, (s32)o->g, (s32)o->b, (s32)(128.0f * o->a));
     kx = 1.0f;
     ky = 1.1666666f;
     if (((unsigned char)IsWidescreen_1c6ab0()) != 0) {
@@ -301,14 +286,14 @@ static void rg_wide_LensFlareDraw_2ed830(Lens *o) {
             vis |= ScreenPointInBounds_2ee250(o, &c[j]);
         }
         if (vis != 0) {
-            GsPktSetTexture_13ec00(gp, NameTableFindByName_159fb0(fnt, D_00461A70, -1));
-            GsPktSetUV_13ed60(gp, e->v0, e->u0);
-            GsPktSetXYZ_13ef10(gp, (s32)x0, (s32)y0, 0);
-            GsPktSetUV_13ed60(gp, e->v1, e->u1);
-            GsPktSetXYZ_13ef10(gp, (s32)x1, (s32)y1, 0);
+            rg2d_texture_node(RG2D_H(gp), (void *)(uintptr_t)(NameTableFindByName_159fb0(fnt, D_00461A70, -1)));
+            rg2d_uv(RG2D_H(gp), e->v0, e->u0);
+            rg2d_xy16(RG2D_H(gp), (s32)x0, (s32)y0, 0);
+            rg2d_uv(RG2D_H(gp), e->v1, e->u1);
+            rg2d_xy16(RG2D_H(gp), (s32)x1, (s32)y1, 0);
         }
     }
-    GsPktClose_13f5b0(gp);
+    rg2d_flush(RG2D_H(gp));
     DrawListEndPrim_141a20(scr);
     SunFlareDraw_1cf240(g, 0x31D, D_00461A80, D_00461A90);
 }

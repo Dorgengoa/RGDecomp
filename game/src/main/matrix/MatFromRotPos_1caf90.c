@@ -2,7 +2,7 @@
 #define RGP_SELF_MatFromRotPos_1caf90 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 typedef rg_u128 u128;
 
@@ -18,10 +18,10 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz1caf90_t; /* rg:vu0bind vf0 */
-#define vz1caf90 RG_VU0_BIND_VF(0, rgvb_vz1caf90_t)
+/* #define vz1caf90 RG_VU0_BIND_VF(0, rgvb_vz1caf90_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v4_1caf90_t; /* rg:vu0bind vf4 */
-#define v4_1caf90 RG_VU0_BIND_VF(4, rgvb_v4_1caf90_t)
+/* #define v4_1caf90 RG_VU0_BIND_VF(4, rgvb_v4_1caf90_t)  (rg:vu0plain: a local of each function) */
 
 
 /*rgp*/
@@ -31,19 +31,19 @@ typedef u128 __attribute__((aligned(4))) rgvb_v4_1caf90_t; /* rg:vu0bind vf4 */
 #pragma opt_common_subs on
 
 void MatFromRotPos_1caf90(f32 m[4][4], f32 *rot, f32 *pos)
-{ RG_VU0_FRAME;
+{  rg_u128 v4_1caf90 = 0;
     f32 *r = rot;
     f32 sl;
     f32 z;
 
     if (r) { r = (f32 *)(s32)(u32)r; }
     v4_1caf90 = *(u128 *)pos;
-    _vmul(v4_1caf90, 0x1, vz1caf90, vz1caf90);
+    v4_1caf90 = rgv_mul(v4_1caf90, RGV_W, RGV_VF0, RGV_VF0);
     *(u128 *)m[3] = v4_1caf90;
     v4_1caf90 = *(u128 *)r;
-    _vmul(v4_1caf90, 0xE, v4_1caf90, v4_1caf90);
-    _vaddbc(v4_1caf90, 8, v4_1caf90, v4_1caf90, 4);
-    _vaddbc(v4_1caf90, 8, v4_1caf90, v4_1caf90, 2);
+    v4_1caf90 = rgv_mul(v4_1caf90, RGV_XYZ, v4_1caf90, v4_1caf90);
+    v4_1caf90 = rgv_addbc(v4_1caf90, RGV_X, v4_1caf90, v4_1caf90, RGV_FY);
+    v4_1caf90 = rgv_addbc(v4_1caf90, RGV_X, v4_1caf90, v4_1caf90, RGV_FZ);
     rot = *(f32 **)&v4_1caf90;
     sl = *(f32 *)&v4_1caf90;
     if (r) { r = (f32 *)(s32)(u32)r; }

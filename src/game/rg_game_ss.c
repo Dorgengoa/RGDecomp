@@ -16,8 +16,7 @@
 #include <time.h>
 
 #include "movie_game.h"
-#include "ps2k.h"
-#include "ps2k_ss.h"
+#include "../../include/port/rg_loop.h" /* C2: the state's field and logic time */
 #include "rg_game_ss.h"
 #include "rg_runtime.h"
 #include "rg_savestate.h"
@@ -78,6 +77,14 @@ int rg_game_ss_arg(const char *a, const char *v)
 
 int rg_game_ss_saving(void) { return g_nsave; }
 
+int rg_game_ss_due(uint64_t field)
+{
+    for (int i = 0; i < g_nsave; i++)
+        if (g_save[i].field == field)
+            return 1;
+    return 0;
+}
+
 int rg_game_ss_before_init(void)
 {
     if (!g_on) {
@@ -87,11 +94,8 @@ int rg_game_ss_before_init(void)
         }
         return 0;
     }
-    void *base;
-    size_t size;
-    rg_ss_arena(&base, &size);
-    if (ps2k_fiber_arena_set(base, size) != 0) {
-        fprintf(stderr, "rg-game: save states: cannot use the fiber arena at %p\n", base);
+    if (rg_ss_stacks_on() != 0) {   /* rg-game: the one game stack at its fixed address (R24) */
+        fprintf(stderr, "rg-game: save states: no fixed-address game stack in the state arena\n");
         return -1;
     }
     rg_crt0_set_ram_provider(rg_ss_ram_alloc);
@@ -99,9 +103,71 @@ int rg_game_ss_before_init(void)
     static const rg_ss_hook movie = {
         "movie", NULL, NULL, rg_movie_g_ss_size, rg_movie_g_ss_save, NULL, rg_movie_g_ss_load, NULL,
     };
-    if (rg_ss_register_default_hooks() != 0 || rg_ss_add_hook(&movie) != 0) {
+    /* (integ9 2026-11-15) the renderer's static typed constants (src/native/render/nr_api3d.c: at RG_NR_API3D 9
+     * the game-memory packets they came from are emptied, so they cannot be rebuilt after a load) */
+    extern size_t nr_api3d_ss_size(void);
+    extern int nr_api3d_ss_save(void *buf, size_t cap);
+    extern void nr_api3d_ss_pre_load(void);
+    extern int nr_api3d_ss_load(const void *buf, size_t n);
+    static const rg_ss_hook api3d = {
+        "nr_api3d", NULL, NULL, nr_api3d_ss_size, nr_api3d_ss_save, nr_api3d_ss_pre_load, nr_api3d_ss_load, NULL,
+    };
+    /* (cut9 2026-11-16) the renderer's command list: the entries of the frame list being built (RG_NR_API >= 7;
+     * src/native/render/nr_fx.c; versioned) */
+    extern size_t nr_cl_ss_size(void);
+    extern int nr_cl_ss_save(void *buf, size_t cap);
+    extern void nr_cl_ss_pre_load(void);
+    extern int nr_cl_ss_load(const void *buf, size_t n);
+    static const rg_ss_hook cl = {
+        "nr_cl", NULL, NULL, nr_cl_ss_size, nr_cl_ss_save, nr_cl_ss_pre_load, nr_cl_ss_load, NULL,
+    };
+    /* (cut12 2026-11-16) the meshes the builders announced (src/native/render/nr_mesh.c; versioned; the switch exe
+     * takes them as announced where a draw decodes one) */
+    extern size_t nr_mesh_ss_size(void);
+    extern int nr_mesh_ss_save(void *buf, size_t cap);
+    extern int nr_mesh_ss_load(const void *buf, size_t n);
+    static const rg_ss_hook mesh = {
+        "nr_mesh", NULL, NULL, nr_mesh_ss_size, nr_mesh_ss_save, NULL, nr_mesh_ss_load, NULL,
+    };
+    if (rg_ss_register_default_hooks() != 0 || rg_ss_add_hook(&movie) != 0 || rg_ss_add_hook(&api3d) != 0 ||
+        rg_ss_add_hook(&cl) != 0 || rg_ss_add_hook(&mesh) != 0) {
         fprintf(stderr, "rg-game: save states: hook registration failed\n");
         return -1;
+    }
+    {   /* (emurt gsin) the display description, the field parity and the immediate draws' vertex
+         * attributes (src/native/render/nr_display.h; magic NDP1: states saved before it are refused) */
+        extern size_t nr_display_ss_size(void);
+        extern int nr_display_ss_save(void *buf, size_t cap);
+        extern void nr_display_ss_pre_load(void);
+        extern int nr_display_ss_load(const void *buf, size_t n);
+        extern void nr_display_ss_post_load(void);
+        static const rg_ss_hook ts = {
+            "nr_display", NULL, NULL, nr_display_ss_size, nr_display_ss_save, nr_display_ss_pre_load, nr_display_ss_load,
+            nr_display_ss_post_load,
+        };
+        if (rg_ss_add_hook(&ts) != 0) {
+            fprintf(stderr, "rg-game: save states: hook registration failed (nr_display)\n");
+            return -1;
+        }
+    }
+    {   /* (emurt tex) the native texture store, contract E1 (src/native/render/nr_draw.c, nr_texstore.c): the typed draw
+         * state (magic NDS1) and the palette sets of the load rule (magic XTS1); another layout is refused with a message */
+        extern size_t nr_draw_ss_size(void);
+        extern int nr_draw_ss_save(void *buf, size_t cap);
+        extern int nr_draw_ss_load(const void *buf, size_t n);
+        extern size_t nr_texstore_ss_size(void);
+        extern int nr_texstore_ss_save(void *buf, size_t cap);
+        extern int nr_texstore_ss_load(const void *buf, size_t n);
+        static const rg_ss_hook draw = {
+            "nr_draw", NULL, NULL, nr_draw_ss_size, nr_draw_ss_save, NULL, nr_draw_ss_load, NULL,
+        };
+        static const rg_ss_hook store = {
+            "nr_texstore", NULL, NULL, nr_texstore_ss_size, nr_texstore_ss_save, NULL, nr_texstore_ss_load, NULL,
+        };
+        if (rg_ss_add_hook(&draw) != 0 || rg_ss_add_hook(&store) != 0) {
+            fprintf(stderr, "rg-game: save states: hook registration failed (nr_draw / nr_texstore)\n");
+            return -1;
+        }
     }
     return 0;
 }
@@ -144,8 +210,8 @@ void rg_game_ss_field_done(uint64_t field, const char *input)
         memset(&m, 0, sizeof m);
         m.field = field;
         m.game_vbl = D_004810C4[0];
-        m.kernel_vblank = ps2k_vblank_count();
-        m.kernel_now = ps2k_now();
+        m.kernel_vblank = (uint64_t)(uint32_t)rg_loop_field();
+        m.kernel_now = (uint64_t)rg_loop_time_ns(); /* logic time in ns (emurt kern; was bus cycles) */
         m.run_hash = rg_runtime_get_stats()->run_hash;
         m.created = (uint64_t)time(NULL);
         if (g_note[0]) {

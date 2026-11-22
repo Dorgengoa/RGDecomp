@@ -79,12 +79,10 @@ extern void rg_insnet_ui_answer(int id, int yes);
 extern int rg_insnet_ui_want(void);
 extern const char *rg_insnet_ui_entry_initial(void);
 extern void rg_insnet_ui_entry_done(const char *text, int ok);
-extern void rg_insnet_ui_relaunch(void);
-extern int rg_insnet_lost_notice(void);
-extern int rg_insnet_session(void);
-extern void rg_insnet_session_left(void);
+extern void rg_insnet_ui_go(void);
 extern int rg_insnet_ui_entry_pending(void);
-extern void rg_insnet_ui_entry_setup(void *entry);
+extern void rg_addrpad_open(void *entry);
+extern int rg_addrpad_frame(void *entry);
 extern int rg_insnet_ui_dialog_id(void);
 extern int rg_insnet_ui_ctx(void);
 extern void rg_insnet_ui_cancel(void);
@@ -92,10 +90,10 @@ extern int rg_insnet_ui_blocks_menu(void);
 extern void rg_insnet_ui_set_top_row(int row);
 extern int rg_insnet_ui_top_row(void);
 extern int rg_insnet_ui_take_ctrl_done(void);
+extern void rg_insnet_ui_top_labels(int show);
 typedef struct RgEntry { s32 widgets; u8 pad04[0xE2]; s16 fieldE6; u8 padE8[0x15E]; u8 setup_done; } RgEntry;
 extern RgEntry *D_00484104;   /* the text entry (rg-override) */
 extern u8 D_00484360;
-static s32 rg_entry_filled;
 
 s32 insmenu_InsectVsTopMenuStep_4edeb0(s32 p1, s32 p2, s32 p3, s32 p4, s32 p5, s32 p6,
                           s32 p7, s32 p8, s32 code, s32 sub, s32 p11)
@@ -108,20 +106,13 @@ s32 insmenu_InsectVsTopMenuStep_4edeb0(s32 p1, s32 p2, s32 p3, s32 p4, s32 p5, s
     u8 near;
     s32 rg_online_row;
 
+    /* rg-override: the Online row's 1P / 2P labels draw above dialogs: hidden under one */
+    rg_insnet_ui_top_labels(insmenu_InsectVsConfirmDialogIsVisible_4ee860() == 0);
     if (rg_insnet_ui_entry_pending() && rg_insnet_ui_ctx() == 0) {
-        /* rg-override: the address entry is up (mode list); 1 = cancelled, 2 = confirmed */
+        /* rg-override: the address pad is up (mode list; src/game/rg_textentry.c) */
         D_00484304 = 1;
-        if (D_00484104 != 0 && D_00484104->setup_done) {
-            UiSetTextString_28f510(D_00484104->widgets, 3, (int)(__SIZE_TYPE__)rg_insnet_ui_text(0x7011), 0);
-            UiSetTextCenteredX_28f300(D_00484104->widgets, 3, 0x100, 0);
-            if (!rg_entry_filled) {
-                rg_entry_filled = 1;
-                TextEntryBuildTemplateText_4356d0(D_00484104, 0, (void *)rg_insnet_ui_entry_initial());
-            }
-        }
-        if (D_00484104 == 0 || D_00484104->fieldE6 == 1 || D_00484104->fieldE6 == 2) {
-            D_00484360 = 0;
-            rg_insnet_ui_entry_done(D_00484104 ? (const char *)D_00484104 + 0x30 : "", D_00484104 && D_00484104->fieldE6 == 2);
+        if (rg_addrpad_frame(D_00484104)) {
+            D_00484360 = 0;   /* closed: the result went to rg_insnet_ui_entry_done */
         }
         return 1;
     }
@@ -166,15 +157,10 @@ s32 insmenu_InsectVsTopMenuStep_4edeb0(s32 p1, s32 p2, s32 p3, s32 p4, s32 p5, s
             insmenu_InsectVsTopCursorFadeOut_4f28b0();
             insmenu_InsectVsConfirmDialogOpen_4ee7c0(rg_w);
         } else if (rg_w == -1 && D_00484104 != 0) {
-            /* the address: the game's text entry in its password layout, our title / cells */
+            /* the address pad: the game's text entry with an address palette (src/game/rg_textentry.c) */
             insmenu_InsectVsTopPanelFadeOut_4f2b60();
             D_00484360 = 1;
-            TextEntrySetMode_436450(D_00484104, (long long)(0));
-            rg_insnet_ui_entry_setup(D_00484104);
-            D_00484104->setup_done = 0;
-            rg_entry_filled = 0;
-            TextEntrySetState_434410(D_00484104, 0x6D61, 1);
-            D_00484104->fieldE6 = 0;
+            rg_addrpad_open(D_00484104);
         } else if (rg_w == -3) {
             /* connected: on to the 2-Player menu, as the 2-Player Battle row + "Is this mode
              * okay?" Yes would (insmenu_InsectVsMenuStateConfirm_4eb230, sel 3) */

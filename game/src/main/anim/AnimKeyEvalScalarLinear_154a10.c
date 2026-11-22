@@ -3,38 +3,36 @@
 #define RGP_SELF_InterVector_154a10 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
-#include "libvu0.h"
+#include "port/vmath.h" /* was libvu0.h */
 
 #pragma vu0_mmi_reg_binding on
 
 typedef rg_u128 u128_154a10;
 
 typedef u128_154a10 __attribute__((aligned(4))) rgvb_v4_154a10_t; /* rg:vu0bind vf4 */
-#define v4_154a10 RG_VU0_BIND_VF(4, rgvb_v4_154a10_t)
+/* #define v4_154a10 RG_VU0_BIND_VF(4, rgvb_v4_154a10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_154a10 __attribute__((aligned(4))) rgvb_v5_154a10_t; /* rg:vu0bind vf5 */
-#define v5_154a10 RG_VU0_BIND_VF(5, rgvb_v5_154a10_t)
+/* #define v5_154a10 RG_VU0_BIND_VF(5, rgvb_v5_154a10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_154a10 __attribute__((aligned(4))) rgvb_v6_154a10_t; /* rg:vu0bind vf6 */
-#define v6_154a10 RG_VU0_BIND_VF(6, rgvb_v6_154a10_t)
+/* #define v6_154a10 RG_VU0_BIND_VF(6, rgvb_v6_154a10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_154a10 __attribute__((aligned(4))) rgvb_v7_154a10_t; /* rg:vu0bind vf7 */
-#define v7_154a10 RG_VU0_BIND_VF(7, rgvb_v7_154a10_t)
+/* #define v7_154a10 RG_VU0_BIND_VF(7, rgvb_v7_154a10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_154a10 __attribute__((aligned(4))) rgvb_v8_154a10_t; /* rg:vu0bind vf8 */
-#define v8_154a10 RG_VU0_BIND_VF(8, rgvb_v8_154a10_t)
+/* #define v8_154a10 RG_VU0_BIND_VF(8, rgvb_v8_154a10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128_154a10 __attribute__((aligned(4))) rgvb_acc_154a10_t; /* rg:vu0bind ACC */
-#define acc_154a10 RG_VU0_BIND_ACC(rgvb_acc_154a10_t)
+/* #define acc_154a10 RG_VU0_BIND_ACC(rgvb_acc_154a10_t)  (rg:vu0plain: a local of each function) */
 
 
 /* d = p1 * t + p2 * (1 - t)   (Sony sceVu0InterVector) */
-static inline void InterVector_154a10(rg_vu0_state *rg_vu0_p_, void *d, void *p1, void *p2, f32 t)
+static inline void InterVector_154a10(rg_u128 *rgp_vf4, rg_u128 *rgp_vf5, rg_u128 *rgp_vf6, rg_u128 *rgp_vf7, rg_u128 *rgp_vf8, rg_u128 *rgp_acc, rg_u128 *rgp_g8, void *d, void *p1, void *p2, f32 t)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     u128_154a10 *b = (u128_154a10 *)(s32)p2;
     u128_154a10 *a = (u128_154a10 *)(s32)p1;
@@ -42,16 +40,14 @@ static inline void InterVector_154a10(rg_vu0_state *rg_vu0_p_, void *d, void *p1
     if (b) {
         b = (u128_154a10 *)(s32)(u32)b;
     }
-    v4_154a10 = *b;
-    v5_154a10 = *a;
-    Vu0ScaleF(t0, t, vf6);
-    v7_154a10 = _vsub(v7_154a10, 0xF, v5_154a10, v4_154a10);
-    Vu0InterVectorAcc();
-    v8_154a10 = _vmaddbc(v8_154a10, 0xF, acc_154a10, v7_154a10, v6_154a10, 8);
-    *(u128_154a10 *)d = v8_154a10;
+    *rgp_vf4 = *b;
+    *rgp_vf5 = *a;
+    do { *rgp_g8 = rgv_wf(*rgp_g8, (t)); *rgp_vf6 = *rgp_g8; } while (0);
+    *rgp_vf7 = rgv_sub(*rgp_vf7, RGV_XYZW, *rgp_vf5, *rgp_vf4);
+    *rgp_acc = rgv_mulbc(*rgp_acc, RGV_XYZW, *rgp_vf4, RGV_VF0, RGV_FW);
+    *rgp_vf8 = rgv_maddbc(*rgp_vf8, RGV_XYZW, *rgp_acc, *rgp_vf7, *rgp_vf6, RGV_FX);
+    *(u128_154a10 *)d = *rgp_vf8;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 typedef struct V4_154a10 {
@@ -84,7 +80,7 @@ typedef struct Key154a10 {
 /*rgp*/
 
 void AnimKeyEvalScalarLinear_154a10(f32 *out, Chan154a10 *ch, f32 time)
-{ RG_VU0_FRAME;
+{  rg_u128 vf4 = 0; rg_u128 vf5 = 0; rg_u128 vf6 = 0; rg_u128 vf7 = 0; rg_u128 vf8 = 0; rg_u128 vacc = 0; rg_u128 g_t0 = 0;
     Key154a10 k __attribute__((aligned(16)));
     V4_154a10 a8 __attribute__((aligned(16)));
     V4_154a10 b8 __attribute__((aligned(16)));
@@ -111,7 +107,7 @@ void AnimKeyEvalScalarLinear_154a10(f32 *out, Chan154a10 *ch, f32 time)
             a8.x = v * ch->scale;
             v = (1.0f / 128.0f) * d8[k.i1];
             b8.x = v * ch->scale;
-            InterVector_154a10(&rg_vu0, out, &b8, &a8, t);
+            InterVector_154a10(&vf4, &vf5, &vf6, &vf7, &vf8, &vacc, &g_t0, out, &b8, &a8, t);
         }
     } else if (ch->fmt == 0x20) {
         f32 *df = ch->data;
@@ -120,7 +116,7 @@ void AnimKeyEvalScalarLinear_154a10(f32 *out, Chan154a10 *ch, f32 time)
         } else {
             af.x = df[k.i0];
             bf.x = df[k.i1];
-            InterVector_154a10(&rg_vu0, out, &bf, &af, t);
+            InterVector_154a10(&vf4, &vf5, &vf6, &vf7, &vf8, &vacc, &g_t0, out, &bf, &af, t);
         }
     } else if (ch->fmt == 0x10) {
         s16 *ds = ch->data;
@@ -132,7 +128,7 @@ void AnimKeyEvalScalarLinear_154a10(f32 *out, Chan154a10 *ch, f32 time)
             as.x = v * ch->scale;
             v = (1.0f / 32768.0f) * ds[k.i1];
             bs.x = v * ch->scale;
-            InterVector_154a10(&rg_vu0, out, &bs, &as, t);
+            InterVector_154a10(&vf4, &vf5, &vf6, &vf7, &vf8, &vacc, &g_t0, out, &bs, &as, t);
         }
     }
 }

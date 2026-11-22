@@ -7,7 +7,7 @@
 
 #include "movie.h"
 #include "movie_game.h"
-#include "ps2k.h"
+#include "../../include/port/rg_loop.h" /* rg_loop_time_ns: the movie clock (C2; emufinal av, R19) */
 
 static rg_movie *g_m;
 static int g_sync = -1;           /* -1: not set, read RG_MOVIE_SYNC */
@@ -15,7 +15,15 @@ static char g_root[512];
 static uint64_t (*g_clock)(void);
 static int g_paused;
 
-static uint64_t now(void) { return g_clock ? g_clock() : ps2k_now(); }
+/* the loop's logic time in the service's bus-cycle units: floor(ns * 147456000 / 1e9); C2's ns is the
+ * ceiling of cycles * 15625 / 2304, so this is the former ps2k_now() exactly on the shim's grid */
+static uint64_t loop_cycles(void)
+{
+    uint64_t ns = (uint64_t)rg_loop_time_ns();
+    return ns / 15625u * 2304u + ns % 15625u * 2304u / 15625u;
+}
+
+static uint64_t now(void) { return g_clock ? g_clock() : loop_cycles(); }
 
 void rg_movie_g_set_sync(int retail) { g_sync = retail ? 1 : 0; }
 void rg_movie_g_set_clock(uint64_t (*fn)(void)) { g_clock = fn; }
@@ -79,13 +87,28 @@ unsigned rg_movie_g_frames_decoded(void)
     return st.frames_decoded;
 }
 
-int rg_movie_g_take_frame(void *dst)
+/* the frame staging buffer (host: transient between the decoder and nr_tex_update) */
+static uint32_t *g_rgba;
+static size_t g_rgba_px;
+static unsigned g_tex;
+
+const void *rg_movie_g_take_frame_rgba(void)
 {
     rg_mvframe f;
-    if (!g_m || !rg_movie_take_frame(g_m, now(), &f)) return 0;
-    if (dst) rg_mv_to_ps2_blocks(&f, (uint8_t *)dst, 0x80);
-    return 1;
+    if (!g_m || !rg_movie_take_frame(g_m, now(), &f) || !f.y) return NULL;
+    size_t px = (size_t)f.width * (size_t)f.height;
+    if (px > g_rgba_px) {
+        uint32_t *n = (uint32_t *)realloc(g_rgba, px * 4);
+        if (!n) return NULL;
+        g_rgba = n;
+        g_rgba_px = px;
+    }
+    rg_mv_to_rgba(&f, g_rgba, f.width, 0x80);
+    return g_rgba;
 }
+
+unsigned rg_movie_g_tex(void) { return g_tex; }
+void rg_movie_g_set_tex(unsigned h) { g_tex = h; }
 
 unsigned rg_movie_g_read_ss(void *dst, unsigned n) { return g_m ? rg_movie_read_ss(g_m, (uint8_t *)dst, n) : 0; }
 
@@ -143,17 +166,4 @@ int rg_movie_g_ss_load(const void *buf, size_t n)
     if (b.has_dec && rg_mvdec_ss_reopen(rg_movie_ss_decoder(g_m), b.dec_pos) != 0) return -1;
     if (b.has_audio && rg_mvaudio_ss_reopen(rg_movie_ss_audio(g_m)) != 0) return -1;
     return 0;
-}
-
-/* ---- the game's own IPU / DMA ch3-4 layer (docs/NATIVE-CPU.md section 8) -
- * The ViBuf* functions that programmed the IPU, DMA channels 3/4 and D_ENABLE are
- * overridden by stubs that call this: nothing linked references them
- * (tools/native/reach_census.py), so a call means a new caller appeared. */
-void rg_movie_g_unreachable(const char *fn)
-{
-    fprintf(stderr, "[movie] %s: the game's IPU movie layer is not part of the port (the movie "
-                    "service replaces it; docs/NATIVE-CPU.md section 8): unexpected call\n",
-            fn ? fn : "?");
-    fflush(stderr);
-    abort();
 }

@@ -62,11 +62,13 @@ typedef struct gs_state gpu_gs;
 #endif
 
 /* GS thread (nr_im.c flush): one batch of n primitives (3 vertex slots each) about to be drawn
- * with the state in gs; task = the record's task name (NULL: none), frame its EE frame.
+ * with the state in gs and primitive mode `mode` (nr_draw.h; gsm stage C: typed, was nr_imm's packed key); task = the record's task name (NULL: none), frame its EE frame.
  * May change the vertices' colours (reduced flashing).  Returns NR_SFX_*. */
-int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int type, uint64_t attr,
+struct nr_prim_mode;
+int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int type, const struct nr_prim_mode *mode,
                  const char *task, uint32_t frame);
 void nr_sfx_stats(FILE *f);
+int nr_sfx_task_none(const char *task);   /* (apicut3) the task has no screen-effect class */
 
 #ifdef __cplusplus
 }

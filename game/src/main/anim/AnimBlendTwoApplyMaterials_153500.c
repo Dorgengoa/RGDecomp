@@ -7,7 +7,7 @@
 #define RGP_SELF_Less2 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 /* AnimBlendTwoApplyMaterials_153500 -- asm-free (s88m): the vu0inline.h CopyXYZ helper is spelled with
  * mwcc VU0 intrinsics on file-scope vf0/vf1/vf2 register bindings.
@@ -24,31 +24,27 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_vz153500_t; /* rg:vu0bind vf0 */
-#define vz153500 RG_VU0_BIND_VF(0, rgvb_vz153500_t)
+/* #define vz153500 RG_VU0_BIND_VF(0, rgvb_vz153500_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_va153500_t; /* rg:vu0bind vf1 */
-#define va153500 RG_VU0_BIND_VF(1, rgvb_va153500_t)
+/* #define va153500 RG_VU0_BIND_VF(1, rgvb_va153500_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_vb153500_t; /* rg:vu0bind vf2 */
-#define vb153500 RG_VU0_BIND_VF(2, rgvb_vb153500_t)
+/* #define vb153500 RG_VU0_BIND_VF(2, rgvb_vb153500_t)  (rg:vu0plain: a local of each function) */
 
 
 
-static inline void CopyXYZ(rg_vu0_state *rg_vu0_p_, void *d, void *s)
+static inline void CopyXYZ(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, void *d, void *s)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     u128 *pd = (u128 *)(u32)d;
     u128 *ps = (u128 *)(s32)(u32)s;
     ps = (u128 *)(s32)ps;
-    va153500 = *pd;
-    vb153500 = *ps;
-    va153500 = _vaddbc(va153500, 0xE, vb153500, vz153500, 8);
-    *pd = va153500;
+    *rgp_vf1 = *pd;
+    *rgp_vf2 = *ps;
+    *rgp_vf1 = rgv_addbc(*rgp_vf1, RGV_XYZ, *rgp_vf2, RGV_VF0, RGV_FX);
+    *pd = *rgp_vf1;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 typedef struct Key {
@@ -79,13 +75,13 @@ typedef struct Node {
 /*rgp*/
 
 static inline void Apply(Node *n, Res *r)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     n->dirty = 1;
     if (r->hasA != 0) {
         *(f32 *)((u8 *)n + 0x2C) = r->a;
     }
     if (r->hasB != 0) {
-        CopyXYZ(&rg_vu0, &n->v20, &r->b);
+        CopyXYZ(&vf1, &vf2, &n->v20, &r->b);
     }
 }
 

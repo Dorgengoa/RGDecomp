@@ -316,9 +316,10 @@ def collect(a) -> list[tuple[str, str, str]]:
         items.append(("game", rel, str(game / rel)))
     items.append(("game", "MANIFEST.tsv", str(game / "MANIFEST.tsv")))
     items.append(("game", "SNAPSHOT.txt", str(game / "SNAPSHOT.txt")))
+    # (emufinal fold) no vu0plain/ tree: game/ and overrides/ are plain math themselves
     for tree in ("overrides", "missing"):
         base = PORT / tree
-        for f in sorted(base.rglob("*")):
+        for f in sorted(base.rglob("*")) if base.is_dir() else []:
             if f.is_file():
                 items.append((tree, f.relative_to(base).as_posix(), str(f)))
     if a.only:
@@ -382,7 +383,7 @@ def main() -> int:
     if not pt.exists() or pt.read_bytes() != tsv:
         pt.write_bytes(tsv)
     removed = 0
-    for tree in ("game", "overrides", "missing"):
+    for tree in ("game", "overrides", "missing", "vu0plain"):   # vu0plain: a derived tree's leftovers
         for f in sorted((out / tree).rglob("*"), reverse=True) if (out / tree).is_dir() else []:
             if f.is_file() and f not in keep:
                 f.unlink()

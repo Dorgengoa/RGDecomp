@@ -15,16 +15,16 @@
    derives four rows from a rotate chain. */
 
 void sceVu0UnitMatrix(Mtx4 *m)
-{ RG_VU0_FRAME;
+{  rg_u128 vf4 = 0; rg_u128 vf5 = 0; rg_u128 vf6 = 0; rg_u128 vf7 = 0;
     { /* [port] vu0asm: asm block -> VU0 model */
-rg_vu0_fmac(RG_VSUB, RG_XYZW, 4, 0, 0, RG_BC_NONE); /* vsub.xyzw  vf4, vf0, vf0 */
-rg_vu0_fmac(RG_VADD, RG_W, 4, 4, 0, RG_BC_NONE); /* vadd.w     vf4, vf4, vf0 */
-rg_vu0_mr32(RG_XYZW, 5, 4); /* vmr32.xyzw vf5, vf4 */
-rg_vu0_mr32(RG_XYZW, 6, 5); /* vmr32.xyzw vf6, vf5 */
-rg_vu0_mr32(RG_XYZW, 7, 6); /* vmr32.xyzw vf7, vf6 */
-rg_vu0_sqc2(4, (char *)(m) + 0x30); /* sqc2       vf4, 0x30(m) */
-rg_vu0_sqc2(5, (char *)(m) + 0x20); /* sqc2       vf5, 0x20(m) */
-rg_vu0_sqc2(6, (char *)(m) + 0x10); /* sqc2       vf6, 0x10(m) */
-rg_vu0_sqc2(7, (char *)(m)); /* sqc2       vf7, 0x0(m) */
+vf4 = rgv_sub(vf4, RGV_XYZW, RGV_VF0, RGV_VF0); /* vsub.xyzw  vf4, vf0, vf0 */
+vf4 = rgv_add(vf4, RGV_W, vf4, RGV_VF0); /* vadd.w     vf4, vf4, vf0 */
+vf5 = rgv_rot(vf5, RGV_XYZW, vf4); /* vmr32.xyzw vf5, vf4 */
+vf6 = rgv_rot(vf6, RGV_XYZW, vf5); /* vmr32.xyzw vf6, vf5 */
+vf7 = rgv_rot(vf7, RGV_XYZW, vf6); /* vmr32.xyzw vf7, vf6 */
+rgv_st((char *)(m) + 0x30, vf4); /* sqc2       vf4, 0x30(m) */
+rgv_st((char *)(m) + 0x20, vf5); /* sqc2       vf5, 0x20(m) */
+rgv_st((char *)(m) + 0x10, vf6); /* sqc2       vf6, 0x10(m) */
+rgv_st((char *)(m), vf7); /* sqc2       vf7, 0x0(m) */
 }
 }

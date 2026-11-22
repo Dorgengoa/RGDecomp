@@ -2,7 +2,7 @@
 #define RGP_SELF_FixCameraRecInit_193860 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 /* FixCameraRecInit_193860 -- reset: f0 = 0, eight qwords cleared from VU0 vf0, then two
  * counted tables (4 x s32 = 0, 4 x {-1, 0}).  Asm-free (s88m, was a whole-function
@@ -16,7 +16,7 @@
 
 #pragma vu0_mmi_reg_binding on
 typedef rg_s128 __attribute__((aligned(4))) rgvb_vz193860_t; /* rg:vu0bind vf0 */
-#define vz193860 RG_VU0_BIND_VF(0, rgvb_vz193860_t)
+/* #define vz193860 RG_VU0_BIND_VF(0, rgvb_vz193860_t)  (rg:vu0plain: a local of each function) */
 
 
 typedef struct { s32 a; s32 b; } Pair193860;
@@ -31,7 +31,7 @@ typedef struct {
 } S193860;
 
 void FixCameraRecInit_193860(S193860 *p)
-{ RG_VU0_FRAME;
+{ 
     s32 i;
 
     p->f0 = 0;
@@ -39,7 +39,7 @@ void FixCameraRecInit_193860(S193860 *p)
     goto cond;
 body:
     if (p) { p = (S193860 *)(s32)(u32)p; }
-    p->v[i] = vz193860;
+    p->v[i] = RGV_VF0;
     if (p) { p = (S193860 *)(s32)(u32)p; }
     i++;
 cond:

@@ -26,7 +26,8 @@ spin_loops.py), with the port's driver points laid over it:
               sceGsSyncV / VSync, RotateThreadReadyQueue / ThreadYield, plus every
               function whose OVERRIDE calls rg_frame_point / rg_frame_delay /
               rg_frame_wait_cond / rg_frame_yield / rg_frame_frame_wait (so a fix by
-              override is seen), plus every loop the spin stage instruments with a hint
+              override is seen; a retail function folded into a file-local helper is named
+              by an `rg-dp-alias: RETAIL = helper` comment in that override), plus every loop the spin stage instruments with a hint
               (census/spin_loops.tsv hint=hint: rg_spin_hint is a driver point).
               Propagated up the call graph as "may reach".
 
@@ -102,6 +103,7 @@ DP_NAMES = {"WaitVsyncCount_15de90", "DelayThread_117618", "sceGsSyncV", "VSync_
 FLOW_PRIO = 20               # main and the loading screen (docs/NATIVE-THREADS.md)
 SHALLOW = 2                  # call depth under which a reached driver point counts
 DP_CALL = re.compile(r"\brg_frame_(point|delay|wait_cond|yield|frame_wait)\s*\(")
+DP_ALIAS = re.compile(r"rg-dp-alias:\s*(\w+)\s*=\s*(\w+)")
 CONV_RX = re.compile(r"rg_thread_conv\s+\w+\s*=\s*\{(.*?)\};", re.S)
 
 
@@ -156,9 +158,17 @@ def override_dps():
         t = strip_comments(f.read_text(encoding="utf-8", errors="replace"))
         if not DP_CALL.search(t):
             continue
+        local = set()
         for name, a, b in func_spans(t):
             if name and DP_CALL.search(t, a, b):
                 out[name] = f.relative_to(OVR).as_posix()
+                local.add(name)
+        # (emufinal fix r3) a retail function folded into a file-local helper of another override
+        # keeps its driver point: `rg-dp-alias: RETAIL = local_helper` (in a comment of that file)
+        raw = f.read_text(encoding="utf-8", errors="replace")
+        for retail, helper in DP_ALIAS.findall(raw):
+            if helper in local:
+                out[retail] = f.relative_to(OVR).as_posix()
     return out
 
 

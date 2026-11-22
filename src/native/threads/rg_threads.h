@@ -26,10 +26,10 @@
  * The game-side view (plain C types) is include/port/native_threads.h. */
 #ifndef RG_THREADS_H
 #define RG_THREADS_H
+/* (emurt kern p08) the oracle twin's threads: rg-game has the native game loop (rg_loop_host.h) */
 
 #include <stdint.h>
 
-#include "rg_threads_oracle.h" /* RG_THREADS_ORACLE: 0 in RG_NATIVE_ONLY builds (native only) */
 
 #ifdef __cplusplus
 extern "C" {

@@ -1,19 +1,11 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* The dominant VU1 model program as plain C (docs/NATIVE-RENDER.md "The model
- * program").  Retail packet 0x436CB0 (head at VU 0x320/0x330) plus the pieces
- * it calls: decode (0x960: rigid 0x4392C0, skinned 0x4393B0), kind (0x39D0:
- * UV scroll 0x43E980), colour (0x10E0: constant 0x43A620, vertex colour
- * 0x43AEC0), output (0x1900: 0x43BC90 / 0x43BF60 / 0x43C2B0 / 0x43CA90 /
- * 0x43CD40 / 0x43D110) and the clipper (0x2620, 0x4371D0); also the kind piece
- * 0x43EA30 (environment map) and the colour piece 0x43A700 (directional lights).
+/* The model draws' constant rows and draw variants (docs/NATIVE-RENDER.md "The model program").
  *
- * This file is the reference semantics: what the microprogram computes per
- * vertex, from the VU1 constant block (the game's camera / object / material
- * packets) and one vertex batch (the mesh's static VIF packet).  The native
- * renderer's vertex shader (src/gpu/shaders/nr_draw.hlsl) is a transcription;
- * render_nmcheck compares this code with the VU1 interpreter on captured
- * frames.  Not used for GPU-exact output: no VU rounding, no ftoi4 snapping
- * beyond what the comparison needs.
+ * nr_qw / NRQ_*: the row layout of a draw's constant block (struct nr_cblock, nr_const.h), the layout the
+ * game's constant builders hand their values in (nr_api3d_rows).  NRV_*: the draw variant (which decode,
+ * colour, UV and output steps a material uses).  The per-vertex math is nr_meshvs.c (CPU) and nr_mesh.hlsli
+ * (GPU); shadow volumes nr_shvol.c; line strands nr_strand.c.
+ * (emufinal finisher mesh r3) the VU1-memory batch decoder and its batch-header accessors are deleted.
  */
 #ifndef RG_NR_VU1_H
 #define RG_NR_VU1_H
@@ -35,6 +27,9 @@ typedef union nr_qw {
 /* VU1 constant-block slots the program reads (quadword addresses) */
 enum {
     NRQ_GIFTAG0 = 0,
+    NRQ_PROJ = 4,        /* (emurt) projection matrix columns (4..7; the view builder) */
+    NRQ_CLIPPROJ = 8,    /* (emurt) clip projection columns (8..11; the view builder) */
+    NRQ_LIGHTMTX = 30,   /* (emurt) light direction matrix columns (30..32; the light builder) */
     NRQ_VIEW = 24,       /* view matrix rows (24..27; camera packet) */
     NRQ_CAMPOS = 28,     /* .xyz camera position in world space (kind 0x43F100) */
     NRQ_LIGHTCOL = 33,   /* light colours 33..36 (lanes of 100..102), 37 ambient */     /* A+D GIF tag template of the batch header (PRIM, PRMODE) */
@@ -74,14 +69,22 @@ enum {
     NRV_CULL = 1 << 5,      /* output marks back faces (ADC) */
     NRV_ENVMAP = 1 << 6,    /* kind 0x43EA30: UV = view-space normal.xy * 0.5 + 0.5 */
     NRV_LIGHT = 1 << 7,     /* colour 0x43A700: ambient + 4 directional lights */
-    NRV_SHADOW = 1 << 8,    /* another program: the shadow volumes, head 0x4425F0 (nr_vu1sh.h);
+    NRV_SHADOW = 1 << 8,    /* another program: the shadow volumes, head 0x4425F0 (nr_shvol.h);
                                with NRV_SKIN: decode 0x43A020 */
-    NRV_LINES = 1 << 9,     /* another program: the line strands, head 0x441660 (nr_vu1ln.h) */
+    NRV_LINES = 1 << 9,     /* another program: the line strands, head 0x441660 (nr_strand.h) */
     NRV_REFLECT = 1 << 12,  /* kind 0x43F100 (the INSECT overlay's floors): reflection map, UV =
                                (R.xz + 1) / 2, R = V - 2 (V.N) N, V = the eye -> vertex direction in
                                world space (object matrix qw60-63, camera position qw28, normalised),
                                N = the normal through qw64-66 (not normalised); 1 << 11 is the
                                shader's NRV_IM */
+    NRV_PROJ = 1 << 14,     /* (cut3d3) another program: projected texture (head 0x440970, kind 0x43F450, main piece
+                               0x440C20; ShadowMapRender's casters and the map's shadow receivers, drawn by
+                               ModelEmitShadowCasterPacketsMaybe_14e780 with the context's one material): UV =
+                               (qw30-33 x object matrix qw60-63 x p).xy / .w, colour (128, 128, 128, 82.w x 81.w x
+                               128), Z x 87.z min qw1.y, guard band and back-face rejection as the 0x43C2B0 output */
+    NRV_UVWIDE = 1 << 13,   /* (cut3d3) not a program piece: the mesh's UVs are V2-16 unsigned above 32767
+                               (nr_mesh.h uvwide): nr_vtx holds u - 32768, the vertex math adds 32768 back
+                               before ITOF15 (nr_mesh.hlsli VS_nr, nr_meshvs_vertex); set on the record's variant */
     NRV_REFRACT = 1 << 10   /* the refraction material (VuMicrocodeTableInit row 6): head 0x436FB0,
                                kind 0x43ECD0 (UV = the vertex's screen position through the clip
                                matrix qw72-75, around the object origin, scaled by 82.z, offset by
@@ -90,39 +93,6 @@ enum {
                                bbox) */
 };
 
-/* piece signatures: lower words of the first two pairs (render_vutrace
- * corpus header order: 0x320, 0x960, 0x10E0, 0x1900, 0x39D0); returns the
- * NRV_* features, or -1 when a resident piece is not one this code covers */
-int nr_vu1_variant_from_sig(const uint32_t sig[10]);
-
-/* One vertex as the program writes it into the GIF packet. */
-typedef struct nr_vout {
-    float sx, sy, sz;     /* GS window coordinates (x, y in pixels incl. the
-                             2048 offset; z before ftoi4) */
-    float fog;            /* 0..255 */
-    float clip[4];        /* object -> screen matrix result (x, y, z, w) */
-    float r, g, b, a;     /* 0..255 (after the clamp, before ftoi0) */
-    float s, t, q;
-    int adc;              /* the program would not draw it (ADC) */
-} nr_vout;
-
-/* Run the program's per-vertex math on one batch.
- *   mem: VU1 data memory (constants at their slots, the batch at top)
- *   top: the batch's quadword address (XTOP)
- *   variant: NRV_* features
- * Writes up to max vertices; returns the vertex count (header .y), or -1
- * when the batch uses a path this code does not cover (87.y bit 0x100). */
-int nr_vu1_batch(const nr_qw *mem, uint32_t top, int variant, nr_vout *out, int max);
-
-/* The native pipeline's math (= nr_draw.hlsl VS_nr) for one decoded vertex:
- * c = VU qwords 0..111, bones768 = VU qwords 768..899, bone[] = row - 768. */
-int nr_vu1_vertex(const nr_qw *c, const nr_qw *bones768, int variant, const int16_t pos[3], const int8_t nrm[3],
-                  const int16_t uv[2], const uint8_t col[4], const uint8_t bone[4], const uint8_t wgt[4],
-                  nr_vout *o);
-
-/* header fields of a batch at `top` */
-static inline uint32_t nr_vu1_prim(const nr_qw *mem, uint32_t top) { return mem[top].u[0]; }
-static inline uint32_t nr_vu1_count(const nr_qw *mem, uint32_t top) { return mem[top].u[1] & 0x7FFF; }
 
 #ifdef __cplusplus
 }

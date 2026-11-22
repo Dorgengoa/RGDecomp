@@ -11,6 +11,11 @@
 
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE 1 /* MAP_ANONYMOUS */
+#ifdef __APPLE__
+/* macOS: _XOPEN_SOURCE hides MAP_ANONYMOUS unless the Darwin extensions are asked for too;
+ * <ucontext.h> needs _XOPEN_SOURCE there (deprecated, still in libSystem: docs/MACOS.md) */
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>

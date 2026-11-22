@@ -2,13 +2,13 @@
 #define RGP_SELF_SweptSphereTriContactsMaybe_17f970 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #pragma optimization_level 3
 #include "types.h"
 #include "vec.h"
 #pragma vu0_mmi_reg_binding on
 typedef rg_s128 __attribute__((aligned(4))) rgvb_vz17f970_t; /* rg:vu0bind vf0 */
-#define vz17f970 RG_VU0_BIND_VF(0, rgvb_vz17f970_t)
+/* #define vz17f970 RG_VU0_BIND_VF(0, rgvb_vz17f970_t)  (rg:vu0plain: a local of each function) */
 
 
 /*rgp*/
@@ -20,7 +20,7 @@ typedef rg_s128 __attribute__((aligned(4))) rgvb_vz17f970_t; /* rg:vu0bind vf0 *
 extern f32 D_0047D444;
 
 s32 SweptSphereTriContactsMaybe_17f970(Vec4 *pos, Vec4 *dir, Vec4 *rot, Vec4 *v, Vec4 *out)
-{ RG_VU0_FRAME;
+{ 
     Mtx4 m __attribute__((aligned(16)));
     Mtx4 mt __attribute__((aligned(16)));
     Vec4 up __attribute__((aligned(16)));
@@ -50,7 +50,7 @@ s32 SweptSphereTriContactsMaybe_17f970(Vec4 *pos, Vec4 *dir, Vec4 *rot, Vec4 *v,
     if (out) { out = (Vec4 *)(s32)(u32)out; }
     p = &m.r[3];
     if (p) { p = (Vec4 *)(s32)(u32)p; }
-    *(rg_s128 *)p = vz17f970;
+    *(rg_s128 *)p = RGV_VF0;
     sceVu0TransposeMatrix(&mt, &m);
     t[0] = rot[0];
     t[0].w = 1.0f;

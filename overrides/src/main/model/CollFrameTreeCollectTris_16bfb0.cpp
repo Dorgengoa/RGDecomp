@@ -1,13 +1,14 @@
-/* rg-override: replaces game/src/main/model/CollFrameTreeCollectTris_16bfb0.cpp sha256 e0f97f5461e288025f55441cf48169dde85c063d7b7909bbb9a62fc8a395b8a0
+/* rg-override: replaces game/src/main/model/CollFrameTreeCollectTris_16bfb0.cpp sha256 6da5dbe4f62e4b2ce283d5ecfd34afa4db19e21df383010fcced7f1aaf40be51
  * why: cross-file VU0 register protocol (loads the matrix vf10-13 that CollTriTransform_16c1a0 reads); with RG_VU0_LOCAL the file
  * shares the named context `colltri` (port/vu0_ctx.h, docs/NATIVE-CPU.md); otherwise verbatim;
  * also (lane localsize 2026-11-08): vB0 / vC0 are ONE {lo, hi} box in retail's frame (sp+0xB0 / 0xC0); the
  * collector virtual run(.., &vB0, ..) (CollMeshCollectTrisInBox_16d1a0) reads both rows through &vB0: declared as
  * two locals it read 16 bytes past vB0, the right bytes only while clang placed vC0 right above vB0
  * (RG_ASAN: stack-buffer-overflow READ).  Now one struct, retail's order. */
-#define RG_VU0_CTX_NAME colltri
-#include "port/vu0_ctx.h"
-#include "port/vu0intrin.h" /* rg:vu0bind */
+/* (emufinal fold) plain vector math: tools/vu0/vu0plain.py's translation of this override's former VU0-model
+ * text (RG_VU0_PLAIN folded, docs/NATIVE-CPU.md section 10); edit it as ordinary C. */
+#include "port/vmath_ctx.h" /* the colltri protocol's shared values (was the named context colltri) */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 
@@ -16,16 +17,16 @@
  * block boundary the retail assembly block made; opt_propagation off keeps pm in a register. */
 #pragma vu0_mmi_reg_binding on
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m0_16bfb0_t; /* rg:vu0bind vf10 */
-#define m0_16bfb0 RG_VU0_BIND_VF(10, rgvb_m0_16bfb0_t)
+/* #define m0_16bfb0 RG_VU0_BIND_VF(10, rgvb_m0_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m1_16bfb0_t; /* rg:vu0bind vf11 */
-#define m1_16bfb0 RG_VU0_BIND_VF(11, rgvb_m1_16bfb0_t)
+/* #define m1_16bfb0 RG_VU0_BIND_VF(11, rgvb_m1_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m2_16bfb0_t; /* rg:vu0bind vf12 */
-#define m2_16bfb0 RG_VU0_BIND_VF(12, rgvb_m2_16bfb0_t)
+/* #define m2_16bfb0 RG_VU0_BIND_VF(12, rgvb_m2_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m3_16bfb0_t; /* rg:vu0bind vf13 */
-#define m3_16bfb0 RG_VU0_BIND_VF(13, rgvb_m3_16bfb0_t)
+/* #define m3_16bfb0 RG_VU0_BIND_VF(13, rgvb_m3_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 
 class Handler {
@@ -101,10 +102,10 @@ extern "C" s32 CollFrameTreeCollectTris_16bfb0(Node0016bfb0 *arg0, s32 arg1, u8 
         pm = &m110;
         arg4 -= n;
         if (pm) { pm = (Mtx4 *)(s32)(u32)pm; }
-        m0_16bfb0 = ((rg_u128 *)pm)[0];
-        m1_16bfb0 = ((rg_u128 *)pm)[1];
-        m2_16bfb0 = ((rg_u128 *)pm)[2];
-        m3_16bfb0 = ((rg_u128 *)pm)[3];
+        rgv_ctx_colltri.vf10 = ((rg_u128 *)pm)[0];
+        rgv_ctx_colltri.vf11 = ((rg_u128 *)pm)[1];
+        rgv_ctx_colltri.vf12 = ((rg_u128 *)pm)[2];
+        rgv_ctx_colltri.vf13 = ((rg_u128 *)pm)[3];
         for (i = 0; i < n; i++, cur += 0x60) {
             CollTriTransform_16c1a0(cur, cur + 0x10, cur + 0x20, cur + 0x30);
         }

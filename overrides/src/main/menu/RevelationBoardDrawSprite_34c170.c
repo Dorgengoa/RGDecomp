@@ -6,6 +6,7 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 
 /* rg-override: real signature (asm 0034C170): a0 board, a1 packet, a2 sprite, a3 x, t0 y,
  * t1 w, t2 h; f12 t, f13-f16 colour from, f17-f19 + stack word colour to -- all forwarded
@@ -37,8 +38,8 @@ void RevelationBoardDrawSprite_34c170(void *board, s32 arg1, s32 idx, s32 x, s32
         h = dh;
     }
     RevelationBoardPktSetColorLerp_34ce10(board, arg1, t, a0, a1, a2, a3, b0, b1, b2, b3);
-    GsPktSetUV_13ed60(arg1, x0, y0);
-    GsPktSetXYZPixel_13f110(arg1, x, y, 0);
-    GsPktSetUV_13ed60(arg1, x0 + dw, y0 + dh);
-    GsPktSetXYZPixel_13f110(arg1, x + w, y + h, 0);
+    rg2d_uv(arg1, x0, y0);
+    rg2d_xy(arg1, x, y, 0);
+    rg2d_uv(arg1, x0 + dw, y0 + dh);
+    rg2d_xy(arg1, x + w, y + h, 0);
 }

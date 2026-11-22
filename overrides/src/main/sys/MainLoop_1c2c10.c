@@ -1,6 +1,9 @@
 /* rg-override: replaces game/src/main/sys/MainLoop_1c2c10.c sha256 d9302ca24437959e0836c2431de93e0c7f5b3d48ed8979dd5eea826cf663f218
  * why: mouse camera (docs/INPUT.md "Mouse camera implementation"): latch the look record
- * (rg_game_look_latch, src/game/rg_game_main.c) at the per-frame port-0 PadUpdate; no guest state */
+ * (rg_game_look_latch, src/game/rg_game_main.c) at the per-frame port-0 PadUpdate; no guest state;
+ * free camera (docs/INPUT.md "Free camera", src/game/rg_freecam.c): after a free-camera frame the
+ * sound sequencer, the look latch and both PadUpdate calls are skipped (the pad struct, its edges
+ * and the look record stay what the last game frame left) */
 /* rgp:protos */
 #define RGP_SELF_IsBusy 1
 #define RGP_SELF_MainLoop_1c2c10 1
@@ -28,6 +31,7 @@ typedef struct Ctx { u8 pad[0x3D2C]; s32 f3D2C; } Ctx;
 /*rgp*/
 extern void PadUpdate_1843a0(void *);
 extern void rg_game_look_latch(void);   /* rg-override: src/game/rg_game_main.c */
+extern int rg_freecam_after_frame(void); /* rg-override: src/game/rg_freecam.c */
 /*rgp*/
 /*rgp*/
 /*rgp*/
@@ -118,12 +122,14 @@ void MainLoop_1c2c10(void)
                 done = D_0047E238[D_0047E224]();
             }
             GfxEndFrame_141c20(c, 1);
+            if (rg_freecam_after_frame() == 0) {   /* rg-override: a free-camera frame steps none of this */
             if (D_00481554 == 0) {
                 SoundSeqPlayersUpdateAll_1bb110(DrawCtxGetFrameTime_144120(c));
             }
             rg_game_look_latch();   /* rg-override: mouse camera latch */
             PadUpdate_1843a0(D_004B2570);
             PadUpdate_1843a0(D_004B27E0);
+            }
         } while ((done != 0) ^ 1);
         Vif1HandlerStop_141bf0(c);
         c->f3D2C = 0;

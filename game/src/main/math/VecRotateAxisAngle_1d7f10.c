@@ -13,7 +13,7 @@ typedef rg_u128 u128;
 /*rgp*/
 
 void VecRotateAxisAngle_1d7f10(f32 *out, f32 *v, f32 *axis, f32 t)
-{ RG_VU0_FRAME;
+{ 
     f32 tmp[4] __attribute__((aligned(16)));
     f32 cr[4] __attribute__((aligned(16)));
     f32 h;

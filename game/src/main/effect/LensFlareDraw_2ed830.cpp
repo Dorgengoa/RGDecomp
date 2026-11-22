@@ -136,7 +136,7 @@ extern f32 dptofp(double);
 
 #pragma opt_dead_assignments off
 void LensFlareDraw_2ed830(Lens *o)
-{ RG_VU0_FRAME;
+{ 
     Vec4 sun __attribute__((aligned(16)));
     Vec4 eye __attribute__((aligned(16)));
     SPos s1 __attribute__((aligned(16)));

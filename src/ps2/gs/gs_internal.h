@@ -4,6 +4,7 @@
 #define RG_PS2_GS_INTERNAL_H
 
 #include "gs.h"
+#include "gs_sink.h"
 
 #define GS_BITS(v, lo, n) ((uint32_t)(((uint64_t)(v) >> (lo)) & ((1ull << (n)) - 1ull)))
 

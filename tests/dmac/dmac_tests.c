@@ -9,6 +9,7 @@
 
 #include "dmac.h"
 #include "gs.h"
+#include "gs_sink.h"
 #include "libdma.h"
 #include "libgraph.h"
 #include "libpkt.h"

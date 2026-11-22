@@ -60,6 +60,7 @@ struct Cmd {
     int psm;
     int img;                     /* C_LOAD: the target as the load left it (local memory may differ at replay) */
     int img_rect;                /* C_LOAD: img holds only the loaded rect, at (0, 0) */
+    int img_whole;               /* C_LOAD (vkdirect): a depth load over its whole target: img is put back whole (rt_put) */
     GpuRect r2;                  /* C_REINT: the source rect (r: the destination's); bp bw psm the destination's */
     uint32_t bp2, bw2;
     int psm2;
@@ -85,6 +86,10 @@ struct Stats {
     uint64_t pc_plans, pc_plan_skip, pc_plan_cmds, pc_plan_cuts, pc_passes, pc_skipped, pc_taken, pc_put, pc_fail;
     uint64_t im_draws, im_paired, im_tris, im_tris_lerped, trimmed, zs_strips, zs_groups, zs_groups_all, zs_pose, zs_widened;
     uint64_t oom;                /* logs ended by std::bad_alloc while recording (IpRec::oom) */
+    /* (vkdirect) depth loads recorded: over the whole target / kept as whole clones / over a part;
+     * replays that put a whole clone back; the parts' share of their target (sum) */
+    uint64_t zl_cover, zl_whole, zl_rect, zl_put;
+    double zl_frac;
 };
 
 static uint32_t g_mesh_id;
@@ -109,6 +114,27 @@ public:
     std::vector<Pre> saved;      /* current content of targets a replay wrote (restore) */
     int dirty = 0;
     Stats st = {};
+    /* (lane vkdirect 2026-11-14) graphics.pipeline = direct: a depth load that covers its whole target keeps a
+     * whole-target clone (rt_clone) and the replay puts it back whole (rt_put): the same pixels as the rect
+     * copy, but a copy between the backend's real depth textures (D3D11: no twin -> R32 copy of the pass's
+     * target before a partial copy, no R32 -> twin copy at the next draw; docs/NATIVE-VULKAN.md "Direct
+     * pipeline").  $RG_INTERP_ZWHOLE=0/1 (unset: on while draws come in direct mode).
+     * tinfo: the targets made through this wrapper (depth, native size) */
+    struct TInfo { int depth, w, h; };
+    std::vector<TInfo> tinfo;
+    int direct_now = 0;
+    void tset(int id, int depth, int w, int h)
+    {
+        if (id < 0) return;
+        if ((size_t)id >= tinfo.size()) tinfo.resize((size_t)id + 1, TInfo{ 0, 0, 0 });
+        tinfo[(size_t)id] = TInfo{ depth, w, h };
+    }
+    int zwhole_on() const
+    {
+        static int env = -2;
+        if (env == -2) { const char *e = getenv("RG_INTERP_ZWHOLE"); env = e && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : -1; }
+        return env >= 0 ? env : direct_now;
+    }
 
     explicit IpRec(GpuBackend *b) : in(b) { sync(); }
     ~IpRec() override;
@@ -120,6 +146,7 @@ public:
         n_nr_mesh = in->n_nr_mesh;
         n_nr_blend_approx = in->n_nr_blend_approx;
         n_nr_mesh_pre = in->n_nr_mesh_pre;
+        n_nr_mesh_live = in->n_nr_mesh_live; n_nr_mesh_live_bytes = in->n_nr_mesh_live_bytes; n_nr_mesh_rel = in->n_nr_mesh_rel;   /* (cut3d4) */
         n_rt_pool_hits = in->n_rt_pool_hits;
     }
     uint32_t life_of(int id) const { return id >= 0 && (size_t)id < life.size() ? life[(size_t)id] : 0; }
@@ -200,6 +227,7 @@ public:
         c.life[0] = c.life[1] = c.life[2] = 0;
         c.img = -1;
         c.img_rect = 0;
+        c.img_whole = 0;
         return c;
     }
     bool recording() const { return cur >= 0 && !replaying; }
@@ -242,15 +270,12 @@ public:
     bool exact() const override { return in->exact(); }
     bool rov() const override { return in->rov(); }
     bool zrov() const override { return in->zrov(); }
-    void mirror_upload(uint32_t off, uint32_t len, const uint8_t *src) override { in->mirror_upload(off, len, src); }
-    void mirror_download(const uint32_t *runs, int nruns, uint8_t *vram) override { in->mirror_download(runs, nruns, vram); }
-    bool can_merge() const override { return in->can_merge(); }
-    void mirror_merge(uint32_t w0, uint32_t n, const uint32_t *dm) override { in->mirror_merge(w0, n, dm); }
     int rt_create(int depth, int w, int h) override
     {
         int id = in->rt_create(depth, w, h);
         if (id >= 0) {
             bump(id);
+            tset(id, depth, w, h);   /* (vkdirect) */
             if (recording()) {
                 try {
                     Cmd &c = add(C_CREATE);
@@ -278,9 +303,11 @@ public:
             } catch (const std::bad_alloc &) { oom(); }
         }
         in->rt_resize(id, w, h);
+        if (id >= 0 && (size_t)id < tinfo.size()) { tinfo[(size_t)id].w = w; tinfo[(size_t)id].h = h; }   /* (vkdirect) */
     }
     void rt_destroy(int id) override
     {
+        tset(id, 0, 0, 0);   /* (vkdirect) */
         if (recording() && id >= 0) {
             try {
                 Cmd &c = add(C_DESTROY);
@@ -326,15 +353,62 @@ public:
             {
                 /* ($RG_INTERP_LOADRECT, default on) only the loaded rect: the replay copies just it */
                 Cmd &cl = slot[cur].cmds.back();
-                cl.img = loadrect_on() ? in->rt_clone_rect(id, r) : -1;
-                cl.img_rect = cl.img >= 0;
+                /* (vkdirect) a depth load over the whole target, direct mode: a whole clone, put back whole */
+                const TInfo ti = id >= 0 && (size_t)id < tinfo.size() ? tinfo[(size_t)id] : TInfo{ 0, 0, 0 };
+                const bool zcover = ti.depth && r.x0 <= 0 && r.y0 <= 0 && r.x1 >= ti.w && r.y1 >= ti.h;
+                if (zcover) st.zl_cover++;
+                else if (ti.depth && ti.w > 0 && ti.h > 0) {
+                    st.zl_rect++;
+                    st.zl_frac += (double)(r.x1 - r.x0) * (double)(r.y1 - r.y0) / ((double)ti.w * (double)ti.h);
+                }
+                if (zcover && zwhole_on()) {
+                    cl.img = in->rt_clone(id);
+                    cl.img_whole = cl.img >= 0;
+                    if (cl.img >= 0) st.zl_whole++;
+                }
+                if (cl.img < 0) {
+                    cl.img = loadrect_on() ? in->rt_clone_rect(id, r) : -1;
+                    cl.img_rect = cl.img >= 0;
+                }
                 if (cl.img < 0) cl.img = in->rt_clone(id);
             }
             return;
         }
         in->rt_load(id, bp, bw, psm, r);
     }
-    void rt_writeback(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) override { in->rt_writeback(id, bp, bw, psm, r); }
+    /* (gsm stage B) the store: not a target, forwarded (a replay never reads it) */
+    bool store_grow(uint32_t cap) override { return in->store_grow(cap); }
+    void store_put(const uint32_t *runs, uint32_t nruns, const uint8_t *blob, uint32_t nblob) override { in->store_put(runs, nruns, blob, nblob); }
+    bool store_wb(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r, uint32_t off, const uint32_t *prev) override { return in->store_wb(id, bp, bw, psm, r, off, prev); }
+    bool store_copy(const uint32_t u[3][4], uint32_t off) override { return in->store_copy(u, off); }
+    void store_compose(uint32_t block, uint32_t off) override { in->store_compose(block, off); }
+    bool store_read(uint32_t w0, uint32_t nw, uint32_t *out) override { return in->store_read(w0, nw, out); }
+    /* (cut10) texels into a target: recorded as a load is (the replay puts the target's rectangle back as the call left it) */
+    bool rt_load_px(int id, const GpuRect &r, const uint32_t *px) override
+    {
+        if (!recording()) return in->rt_load_px(id, r, px);
+        try {
+            writes(id);
+            Cmd &c = add(C_LOAD);
+            c.rt[0] = id;
+            c.life[0] = life_of(id);
+            c.bp = 0; c.bw = 0; c.psm = 0; c.r = r;
+            st.loads++;
+        } catch (const std::bad_alloc &) {
+            oom();
+            return in->rt_load_px(id, r, px);
+        }
+        if (!in->rt_load_px(id, r, px)) {
+            slot[cur].cmds.pop_back();
+            st.loads--;
+            return false;
+        }
+        Cmd &cl = slot[cur].cmds.back();
+        cl.img = loadrect_on() ? in->rt_clone_rect(id, r) : -1;
+        cl.img_rect = cl.img >= 0;
+        if (cl.img < 0) cl.img = in->rt_clone(id);
+        return true;
+    }
     bool rt_copy(int dst, int dx, int dy, int src, const GpuRect &sr) override
     {
         if (recording()) {
@@ -371,16 +445,6 @@ public:
     void set_clut_part(const GpuClutCB &c, const uint8_t *own) override { in->set_clut_part(c, own); }
     bool clut_load_gpu(const uint32_t u[3][4]) override { return in->clut_load_gpu(u); }
     bool clut_read(GpuClutCB *out) override { return in->clut_read(out); }
-    bool mem_copy(const uint32_t u[3][4]) override { return in->mem_copy(u); }
-    bool mem_xfer_batch(const uint8_t *bytes, uint32_t nbytes, const uint32_t *desc, uint32_t ndesc, uint32_t npx) override
-    {
-        return in->mem_xfer_batch(bytes, nbytes, desc, ndesc, npx);
-    }
-    void draw(const GpuDraw &d) override
-    {
-        if (recording()) slot[cur].bad = 1;   /* (the GS-exact path: not in the native-only device) */
-        in->draw(d);
-    }
     void kick() override { in->kick(); sync(); }
     int snap_copy(const uint32_t *runs, int nruns) override { return in->snap_copy(runs, nruns); }
     const uint8_t *snap_map(int s) override { return in->snap_map(s); }
@@ -453,6 +517,7 @@ public:
     }
     bool nr_draw(const GpuNrDraw &g) override
     {
+        if (!replaying) direct_now = g.direct_mode;   /* (vkdirect) */
         if (recording()) {
             try {
                 /* pre-images of what the draw writes and reads (a target read may be gone at replay) */
@@ -485,6 +550,7 @@ public:
     }
     bool nr_tex_cached(const uint32_t *key, const GpuRect &rc) override { return in->nr_tex_cached(key, rc); }
     void nr_mesh_prewarm(const gpu_nr_mesh &m) override { in->nr_mesh_prewarm(m); }
+    void nr_mesh_release(uint32_t id) override { in->nr_mesh_release(id); sync(); }   /* (cut3d4) */
     int rt_clone(int src) override { return in->rt_clone(src); }
     bool rt_put(int dst, int src) override { return in->rt_put(dst, src); }
     void prof_tag(int cat) override { in->prof_tag(cat); }
@@ -1741,7 +1807,12 @@ public:
                  * into the target outside the rectangle replaced by the recorded frame's) */
                 if (map_rt(s, tmp, c.rt[0], c.life[0], &a) && a >= 0) {
                     bool done = false;
-                    if (c.img >= 0 && c.img_rect) {
+                    if (c.img >= 0 && c.img_whole) {   /* (vkdirect) the whole depth target */
+                        done = in->rt_put(a, c.img);
+                        if (done) st.zl_put++;
+                    }
+                    if (done) {
+                    } else if (c.img >= 0 && c.img_rect) {
                         GpuRect r0 = { 0, 0, c.r.x1 - c.r.x0, c.r.y1 - c.r.y0 };
                         done = in->rt_copy(a, c.r.x0, c.r.y0, c.img, r0);
                     } else if (c.img >= 0)
@@ -1820,7 +1891,7 @@ public:
                 g.runs = c.runs.empty() ? NULL : c.runs.data();
                 g.dec_rgba = c.rgba.empty() ? NULL : c.rgba.data();
                 g.d = c.has_d ? &c.d : NULL;
-                if (iso_mask) g.cmask = 0;
+                if (iso_mask) { g.cmask = 0; g.d_cmask2 = 0; }   /* (d_cmask2: the direct pipeline's second draw) */
                 if (g.tme && g.tex_rt < 0 && !g.dec_rgba) g.tex_cached_only = 1;   /* by its content key */
                 if (interp && c.mesh_id && c.has_d) {
                     /* (the header and constant rows; bone rows only as far as the draw uploads them:
@@ -2053,6 +2124,10 @@ void gpu_ip_stats(gpu_renderer *r, FILE *f)
         fprintf(f, "interp mem peaks: all slots %.1f MB, one slot %.1f MB (payload %.1f MB), commands in a slot %zu (Cmd %zu bytes)\n",
                 p->mem_peak_all / 1048576.0, p->mem_peak_slot / 1048576.0, p->mem_peak_payload / 1048576.0, p->mem_peak_cmds,
                 sizeof(Cmd));
+    fprintf(f, "interp device: depth loads recorded over the whole target %llu (kept as whole clones %llu, put back whole in passes %llu), "
+               "over a part %llu (mean %.0f %% of the target)\n",
+            (unsigned long long)s.zl_cover, (unsigned long long)s.zl_whole, (unsigned long long)s.zl_put, (unsigned long long)s.zl_rect,
+            s.zl_rect ? 100.0 * s.zl_frac / (double)s.zl_rect : 0.0);
     fprintf(f, "interp device: dead commands (live_cmds) %llu of %llu sequence commands analysed; redirected %s, "
                "pre-images not needed %llu\n",
             (unsigned long long)p->dce_skipped, (unsigned long long)p->dce_cmds, p->redirect_on() ? "on" : "off",

@@ -6,6 +6,7 @@
     python tools/native/link_audit.py check  MAP [--forbid SET[,SET..]] [--extra LIB,..]
     python tools/native/link_audit.py diff   MAP_BEFORE MAP_AFTER
     python tools/native/link_audit.py refs   MAP [--build DIR] [--forbid SET] [--nm PATH]
+    python tools/native/link_audit.py objects MAP [--oracle]   (emufinal fold: deleted objects / VU0 model)
 
 MAP is the lld-link /MAP file rg-game writes next to the exe (rg-game.map), or the
 ld.lld -Map file of a Linux build (same name; sizes there are exact per input section,
@@ -83,8 +84,8 @@ CLASSES = {
     "rg_ps2_hwbus": ("cpu", "renderer lane (GS privileged + VIF1 FBRST: the only HW_* sites left; "
                             "T0 / IPU / D3-D4 / D_ENABLE gone, docs/NATIVE-CPU.md section 8)"),
     # libvu0 transcribed onto the VU register struct (oracle / default builds); a native-only
-    # rg-game links rg_native_vu0 instead (plain C lanes, docs/NATIVE-CPU.md section 9)
-    "rg_sce_vu0": ("vu0lib", "VU0/CPU lane: libvu0 on the VU register struct (native-only: rg_native_vu0)"),
+    # rg-game links rg_native_math instead (plain float math, docs/NATIVE-CPU.md sections 9 + 9a)
+    "rg_sce_vu0": ("vu0lib", "VU0/CPU lane: libvu0 on the VU register struct (native-only: rg_native_math)"),
     # the VU0 model: the global register file + vcallms on the VU interpreter.  Only
     # RG_VU0_MODE=model links it (the runtime binds it there); local / native never do
     # (docs/NATIVE-CPU.md section 8), so a native-only rg-game must not.
@@ -98,16 +99,19 @@ CLASSES = {
     "rg_ps2_overlay_bind": ("overlay", "overlay arena binding + RG_OVL_DATA resolver"),
     "rg_ovl_arena": ("overlay", "overlay arena (retail-address block)"),
     "rg_ovl_data": ("overlay", "RG_OVL_DATA backing (overlay memory by retail address)"),
+    # SDK device shims the game no longer calls with RG_NATIVE_DEVSVC (lanes L5dev / L5t,
+    # docs/NATIVE-IOP.md section 6): the game pad / save / file services replace them
+    "rg_sce_cdvd_native": ("devsvc", "native-only libcdvd (no sector model): out with RG_NATIVE_DEVSVC (L5t)"),
+    "rg_sce_padmc": ("devsvc", "libpad + libmc: out with RG_NATIVE_DEVSVC (L5dev)"),
+    "rg_sce_sif": ("devsvc", "SIF / IOP SDK surface: out with the native audio transport (emufinal av)"),
 }
-SETS = ("iop", "render", "render-dma", "render-vu", "kernel", "cpu", "vu0", "vu0lib", "overlay")
+SETS = ("iop", "render", "render-dma", "render-vu", "kernel", "cpu", "vu0", "vu0lib", "overlay", "devsvc")
 EMU = set(SETS)
 NATIVE_PREFIX = ("rg_native_",)
 
 
 def classify(lib: str) -> tuple[str, str]:
     # (native-only clones keep the original library names: cmake/native_only.cmake)
-    if lib == "rg_sce_cdvd_native":
-        return ("native", "native-only libcdvd (no sector model)")
     if lib == "rg_sce_graphics_native":
         return ("native", "native-only libdma / libgraph: sends moved at the call, no DMAC "
                           "(the native GIF input and privileged registers behind it)")
@@ -467,6 +471,31 @@ def cmd_refs(a) -> int:
     return 0
 
 
+# (emufinal fold) objects the fold removed from every game exe, and the VU0 register model (rg-game only: the
+# oracle twin keeps rg_vu0_oracle)
+FOLD_OBJECTS = ("libpad.c.obj", "libmc.c.obj", "rg_npad.c.obj", "libmpeg_unreached.c.obj", "vu0_ctx.c.obj",
+                "libpad.o", "libmc.o", "rg_npad.o", "libmpeg_unreached.o", "vu0_ctx.o")
+MODEL_SYMS = re.compile(r"^_?(?:rg_vu0_state|rg_vu0s_\w+|rg_vu0_ctx\w*)$")
+
+
+def cmd_objects(a) -> int:
+    if missing(a):
+        return 77 if a.skip_missing else 2
+    mi = MapInfo(Path(a.map))
+    bad = sorted({(lib, obj) for (lib, obj) in mi.objs if obj in FOLD_OBJECTS})
+    syms = [] if a.oracle else sorted({(n, lib, obj) for (n, lib, obj) in mi.syms if MODEL_SYMS.match(n)})
+    for lib, obj in bad:
+        print(f"FORBIDDEN object\t{lib or '-'}:{obj}")
+    for n, lib, obj in syms[:40]:
+        print(f"FORBIDDEN model symbol\t{n}\t{lib or '-'}:{obj}")
+    if bad or syms:
+        print(f"link_audit objects: FAIL: {len(bad)} objects, {len(syms)} VU0-model symbols")
+        return 1
+    print(f"link_audit objects: PASS: none of {len(FOLD_OBJECTS) // 2} fold-deleted objects"
+          + ("" if a.oracle else " and no VU0-model symbol") + " linked")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -491,8 +520,13 @@ def main() -> int:
     f.add_argument("--extra", default="")
     f.add_argument("--game", action="store_true", help="also scan the game objects (slow)")
     f.add_argument("--nm", default=os.environ.get("RG_LLVM_NM", r"../tools\llvm\bin\llvm-nm.exe"))
+    o = sp.add_parser("objects")
+    o.add_argument("map")
+    o.add_argument("--oracle", action="store_true", help="the oracle twin: objects only (it keeps the model)")
+    o.add_argument("--skip-missing", action="store_true", help="exit 77 (ctest skip) without a map")
     a = ap.parse_args()
-    return {"report": cmd_report, "check": cmd_check, "diff": cmd_diff, "refs": cmd_refs}[a.cmd](a)
+    return {"report": cmd_report, "check": cmd_check, "diff": cmd_diff, "refs": cmd_refs,
+            "objects": cmd_objects}[a.cmd](a)
 
 
 if __name__ == "__main__":

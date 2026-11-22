@@ -6,6 +6,8 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
+#include "port/rg_loop.h" /* rg-override: C2 kernel boundary */
 
 typedef struct Sema {
     s32 m00;
@@ -45,10 +47,6 @@ extern s32 D_00485170;
 /*rgp*/
 /*rgp*/
 
-extern s32 CreateSema(Sema *p);
-extern s32 CreateThread(ThreadParam *p);
-extern s32 DeleteSema(s32 id);
-extern s32 StartThread_1176e0(s32 tid, s32 arg);
 
 s32 CdDiskWatchInit_17ff70(void *a0)
 {
@@ -63,7 +61,7 @@ s32 CdDiskWatchInit_17ff70(void *a0)
     sp.m04 = 1;
     sp.m08 = 0;
     sp.m14 = 0;
-    sid = CreateSema(&sp);
+    sid = rg_sync_create(sp.m08, sp.m04, "CdDiskWatchInit_17ff70");
     D_0047E038 = sid;
     if (sid < 0) {
         return 0;
@@ -73,17 +71,18 @@ s32 CdDiskWatchInit_17ff70(void *a0)
     tp.gp = &D_00485170;
     tp.entry = (void *)CdDiskWatchThread_17fdc0;
     tp.stack = D_0049C100;
-    tid = CreateThread(&tp);
+    tid = rg_task_create("CdDiskWatchThread_17fdc0", (void (*)(void *))CdDiskWatchThread_17fdc0, 0,
+                         (s32)(intptr_t)tp.arg); /* rg-override: C2 task (a driven step); tp.arg = the priority */
     D_0047E034 = tid;
     if (tid < 0) {
-        DeleteSema(D_0047E038);
+        rg_sync_delete(D_0047E038);
         return 0;
     }
     D_00481220 = 0;
     D_00481218 = 1;
     D_00481224 = 0;
     D_00481228 = 0;
-    StartThread_1176e0(tid, 0);
+    rg_task_start(tid); /* rg-override */
     /* rg-override: was sceCdPOffCallback_129690((void *)CdDiskWatchPowerOffCb_180050, 0); */
     return 1;
 }

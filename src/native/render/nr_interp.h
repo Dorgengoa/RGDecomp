@@ -97,13 +97,15 @@ void nr_ip_w_nopass(int on);
 /* ---- worker (GS input, nr_gs.c / nr_hw.c) ---------------------------------- */
 void nr_ip_w_rec(uint32_t id);                       /* before the record runs */
 void nr_ip_w_image(const void *qw, uint32_t nqw);    /* before IMAGE data runs */
+void nr_ip_w_live(void);                             /* (apicut3) before a batch a record left open is drawn outside a record:
+                                                        the live targets as the stream left them */
 void nr_ip_w_reset(void);                            /* CSR.RESET: logs void */
 
 /* ---- worker (mesh marker, nr_scene.c) --------------------------------------- */
 /* 0 normal execution, 1 interpolated pass, 2 exact pass (restore / check) */
 int nr_ip_pass(void);
 /* a native mesh draw of the original execution (after it was drawn) */
-void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint64_t frame_reg, int has_box,
+void nr_ip_note(uint32_t id, const void *mesh, int variant, uint32_t ctx, uint32_t target_base, int has_box,
                 const float box[4], const void *c, const void *bones, uint32_t bones_hi);
 /* during a pass: what to draw for mesh record id (constants interpolated in pass 1); NULL when
  * the log holds no such item (skip it) */

@@ -25,8 +25,6 @@ static uintptr_t image_base(void) { return 0; }
 #endif
 
 /* ---- packet object offsets (GsPkt, overrides/src/main/gs/GsPktClose_13f5b0.c) ---- */
-#define PK_BASE   0xEC    /* packet base (DMA tag of the first segment) */
-#define PK_CUR    0xF4    /* write cursor */
 #define PK_ZTEST  0x32    /* env (+0x10) test byte +0x22: bit0 ZTE, bits 1-2 ZTST */
 #define PK_CX     0x128   /* screen centre X, 12.4 GS units (GsPktSetOriginMode_13e2f0) */
 #define PK_W      0x130   /* screen width, 12.4 */
@@ -120,11 +118,63 @@ static void strip_note(int side, uintptr_t fn, float y0, float y1, float seam)
 }
 static int g_menu_pillarbox = -1;   /* RG_LAYOUT_MENU_PILLARBOX=1: stage 2's 4:3 switch (debug) */
 
+/* (inswide) scene menu tasks (rg_layout_menu_scene_task): menu tasks without a background */
+#define MAXSCN 8
+static const void *g_scn_task[MAXSCN];
+static int g_nscn;
+static int scene_on(void)
+{
+    const char *e = getenv("RG_LAYOUT_SCENE_MENU");
+    return !(e && *e == '0');
+}
+void rg_layout_menu_scene_task(const void *fn)
+{
+    for (int i = 0; i < g_nscn; i++)
+        if (g_scn_task[i] == fn)
+            return;
+    if (fn && g_nscn < MAXSCN)
+        g_scn_task[g_nscn++] = fn;
+}
+static int scene_task(const void *t)
+{
+    for (int i = 0; i < g_nscn; i++)
+        if (g_scn_task[i] == t)
+            return scene_on();
+    return 0;
+}
+/* (inswide) the loading screen's packets (drawn outside any task): one pseudo task, centred */
+static int g_loading;
+static const char g_loading_task = 0;
+/* $RG_LAYOUT_LOADING_WIDE: 0 off (stretched, as before), 1 (default) the picture 4:3 in the
+ * middle with the black frame clear at the sides (like the title's pillarbox: mirrored strips
+ * reversed the splash's "INSECTRON BATTLE" lettering at 21:9), 2 with background strips */
+static int loading_mode(void)
+{
+    const char *e = getenv("RG_LAYOUT_LOADING_WIDE");
+    return e && *e >= '0' && *e <= '2' ? *e - '0' : 1;
+}
+static int loading_on(void) { return loading_mode() != 0; }
+void rg_layout_loading_begin(void) { g_loading = 1; }
+void rg_layout_loading_end(void) { g_loading = 0; }
+
+/* a task that drew a menu background (covering indexed texture) this frame or the last */
+static int bg_task(const void *t)
+{
+    for (int i = 0; i < g_nct_now; i++)
+        if (g_ctask_now[i] == t)
+            return 1;
+    for (int i = 0; i < g_nct_last; i++)
+        if (g_ctask_last[i] == t)
+            return 1;
+    return 0;
+}
 static int ded_state(const void *t);
 static int menu_task(const void *t)
 {
     if (!t)
         return 0;
+    if (scene_task(t))
+        return 1;
     for (int i = 0; i < g_nct_now; i++)
         if (g_ctask_now[i] == t)
             return 1;
@@ -222,6 +272,7 @@ static void log_open(void)
 /* the X squeeze (the WIDE-aware sites draw at full width while it runs); a UI scale alone
  * (4:3, or the stretch layout) leaves them as they were */
 int rg_layout_active(void) { return g_active && g_s < 0.999f; }
+int rg_layout_scans_packets(void) { return g_active || g_detect; }   /* (apicut) rg_layout_packet looks at packets */
 void rg_layout_set_ui_scale(float u)
 {
     if (!(u >= 0.5f && u <= 2.0f))
@@ -390,6 +441,57 @@ static int indexed_psm(int p)
     return p == 0x13 || p == 0x14 || p == 0x1B || p == 0x24 || p == 0x2C;
 }
 
+/* ---- typed journals (apicut3; src/native/render/nr_api.h) ----
+ * rg_layout_items runs the layout on a 2D segment's journal of typed items (rg2d.c / nr_api.c; (emufinal
+ * api2d) the packet form, rg_layout_packet / scan_packet / rg_layout_scan_gif, is gone).  An item is 16 bytes: 8 of payload, its kind at byte 8 (the kinds of the groups
+ * the layout looks at carry the numbers the A+D registers had), `ex` at byte 12 (a vertex's depth).
+ * What differs from the GS register word the layout once read:
+ *   vertex     payload = float x, float y: window pixels (multiples of 1/16; the packet held 12.4
+ *              integers).  XV / XW read and write the position in 12.4 units as before, so every
+ *              rule below computes and rounds as it did; the float is the rounded value / 16
+ *   UV         payload = float u, float v in texels (the packet: two 14-bit 10.4 fields)
+ *   texture    payload = tbp (16 bits), tbw, psm, tw, th, tcc, tfx bytes
+ * Colour (r g b a + q), ST, the scissor (four 16-bit fields), the target (fbp, fbw at the same bit
+ * positions) and PRIM's type have the layout they had in the register word. */
+static int (*g_item_append)(void *pkt, const uint64_t *payload, const uint8_t *op, const uint32_t *ex, int k);
+void rg_layout_set_item_append(int (*fn)(void *pkt, const uint64_t *payload, const uint8_t *op, const uint32_t *ex, int k))
+{
+    g_item_append = fn;
+}
+static inline float XV(const uint16_t *p)
+{
+    float f;
+    memcpy(&f, p, 4);
+    return f * 16.0f;
+}
+static inline void XW(uint16_t *p, uint16_t v)
+{
+    float f = (float)v / 16.0f;
+    memcpy(p, &f, 4);
+}
+/* an emitted copy of a texture coordinate / vertex payload with U / X replaced */
+static inline uint64_t ad_u(uint64_t t, int tck, unsigned u14)
+{
+    if (tck == 1) {
+        float f = (float)u14 / 16.0f;
+        memcpy(&t, &f, 4);
+        return t;
+    }
+    return (t & ~(uint64_t)0x3FFF) | u14;   /* a UV word kept as the game wrote it (tck 3) */
+}
+static inline uint64_t ad_x(uint64_t xyz, unsigned x16)
+{
+    float f = (float)x16 / 16.0f;
+    memcpy(&xyz, &f, 4);
+    return xyz;
+}
+static inline uint32_t item_ex(const void *q)
+{
+    uint32_t e;
+    memcpy(&e, (const uint8_t *)q + 12, 4);
+    return e;
+}
+
 /* ---- GIF scan ---- */
 static int g_scan_psm = -1;   /* the last TEX0 pixel format a scan saw (-1 none) */
 static int g_scan_fbp = -1, g_scan_fbw = -1;   /* the last FRAME a scan saw */
@@ -435,9 +537,12 @@ static int add_vertex(rg_layout_xref *out, int n, int max, uint8_t *q, int xoff,
 }
 
 /* a vertex's texture coordinate U: UV in texels (10.4 -> float), ST as is */
+/* texel coordinates: 1 the UV fields (a typed journal: float texels), 3 a UV register word kept as it is in a
+ * typed journal (the packet's form) */
+#define TCK_UV(t) ((t) == 1 || (t) == 3)
 static float tc_get(const rg_layout_xref *x)
 {
-    if (x->tck == 1)
+    if (x->tck == 3)
         return (float)(*(uint16_t *)x->tc & 0x3FFF) / 16.0f;
     float f;
     memcpy(&f, x->tc, 4);
@@ -446,10 +551,15 @@ static float tc_get(const rg_layout_xref *x)
 
 static void tc_set(const rg_layout_xref *x, float u)
 {
-    if (x->tck == 1) {
+    if (TCK_UV(x->tck)) {
         float v = u * 16.0f + 0.5f;
         if (v < 0.0f) v = 0.0f;
         if (v > 16383.0f) v = 16383.0f;
+        if (x->tck == 1) {                         /* texels, the same 10.4 step */
+            float f = (float)((unsigned)v & 0x3FFF) / 16.0f;
+            memcpy(x->tc, &f, 4);
+            return;
+        }
         uint16_t *p = (uint16_t *)x->tc;
         *p = (uint16_t)((*p & ~0x3FFF) | ((unsigned)v & 0x3FFF));
     } else if (x->tck == 2) {
@@ -479,8 +589,8 @@ static int add_scissor(rg_layout_xref *out, int n, int max, uint8_t *q)
 static int reg64(rg_layout_xref *out, int n, int max, uint8_t *q, unsigned reg)
 {
     switch (reg) {
-    case 0x04: case 0x05: case 0x0C: case 0x0D:   /* XYZF2 XYZ2 XYZF3 XYZ3: X 0-15, Y 16-31 */
-        return add_vertex(out, n, max, q, 0, 2);
+    case 0x04: case 0x05: case 0x0C: case 0x0D:   /* XYZF2 XYZ2 XYZF3 XYZ3: X 0-15, Y 16-31 (typed: floats at 0, 4) */
+        return add_vertex(out, n, max, q, 0, 4);
     case 0x00:                                     /* PRIM: type bits 0-2 */
         g_scan_primq = g_scan_ad ? q : NULL;
         g_scan_prim = (uint8_t)(q[0] & 7);
@@ -503,12 +613,10 @@ static int reg64(rg_layout_xref *out, int n, int max, uint8_t *q, unsigned reg)
         g_scan_fbw = (int)((v >> 16) & 0x3F);
         return n;
     }
-    case 0x06: case 0x07: {                        /* TEX0_1/2: the texture's pixel format */
-        uint64_t v;
-        memcpy(&v, q, 8);
-        g_scan_psm = (int)((v >> 20) & 0x3F);
-        g_scan_tbp = (int)(v & 0x3FFF);
-        g_scan_tex0 = v;
+    case 0x06: case 0x07: {                        /* the texture (kinds 6 / 7): its pixel format */
+        g_scan_psm = q[3];                         /* typed: tbp, tbw, psm, tw, th, tcc, tfx */
+        g_scan_tbp = q[0] | (q[1] << 8);
+        g_scan_tex0 = (uint64_t)(q[7] & 3) << 35;
         return n;
     }
     default:
@@ -516,105 +624,28 @@ static int reg64(rg_layout_xref *out, int n, int max, uint8_t *q, unsigned reg)
     }
 }
 
-int rg_layout_scan_gif(uint8_t *buf, int qwc, rg_layout_xref *out, int max)
+/* a typed journal: cnt items of 16 bytes */
+static int scan_items(uint8_t *items, int cnt, rg_layout_xref *out, int max)
 {
-    int n = 0, i = 0;
-    while (i < qwc) {
-        uint64_t lo, hi;
-        memcpy(&lo, buf + 16 * i, 8);
-        memcpy(&hi, buf + 16 * i + 8, 8);
-        unsigned nloop = (unsigned)(lo & 0x7FFF);
-        unsigned flg = (unsigned)((lo >> 58) & 3);
-        unsigned nreg = (unsigned)((lo >> 60) & 0xF);
-        if (nreg == 0)
-            nreg = 16;
-        if ((lo >> 46) & 1) {                        /* PRE: the tag sets PRIM (bits 47-57) */
-            g_scan_primq = NULL;
-            g_scan_prim = (uint8_t)((lo >> 47) & 7);
-            g_scan_vix = 0;
-        }
-        i++;
-        if (flg == 0) {                              /* PACKED */
-            if ((uint64_t)i + (uint64_t)nloop * nreg > (uint64_t)qwc)
-                break;
-            for (unsigned l = 0; l < nloop; l++)
-                for (unsigned r = 0; r < nreg; r++, i++) {
-                    unsigned rd = (unsigned)((hi >> (4 * r)) & 0xF);
-                    uint8_t *q = buf + 16 * i;
-                    if (rd == 0x4 || rd == 0x5 || rd == 0xC || rd == 0xD)
-                        n = add_vertex(out, n, max, q, 0, 4);   /* X bits 0-15, Y 32-47 */
-                    else if (rd == 0x1) {                       /* RGBAQ: R G B A words */
-                        add_color(q, 4);
-                        g_scan_rgbaq = NULL;
-                    }
-                    else if (rd == 0x2 || rd == 0x3) {          /* ST: S float; UV: U 0-13 */
-                        g_scan_tc = q;
-                        g_scan_tck = rd == 0x3 ? 1 : 2;
-                    } else if (rd == 0xE) {
-                        g_scan_ad = 1;
-                        n = reg64(out, n, max, q, q[8]);
-                        g_scan_ad = 0;
-                    } else if (rd == 0x0) {                     /* PRIM */
-                        g_scan_primq = NULL;
-                        g_scan_prim = (uint8_t)(q[0] & 7);
-                        g_scan_vix = 0;
-                    }
-                }
-        } else if (flg == 1) {                       /* REGLIST: 64-bit values, 2 per qword */
-            uint64_t total = (uint64_t)nloop * nreg;
-            uint64_t qw = (total + 1) / 2;
-            if ((uint64_t)i + qw > (uint64_t)qwc)
-                break;
-            for (uint64_t k = 0; k < total; k++) {
-                unsigned rd = (unsigned)((hi >> (4 * (k % nreg))) & 0xF);
-                uint8_t *q = buf + 16 * i + 8 * k;
-                if (rd == 0x4 || rd == 0x5 || rd == 0xC || rd == 0xD)
-                    n = add_vertex(out, n, max, q, 0, 2);
-                else if (rd == 0x1 || rd == 0x2 || rd == 0x3)
-                    n = reg64(out, n, max, q, rd);
+    int n = 0;
+    g_scan_ad = 1;
+    for (int i = 0; i < cnt; i++) {
+        uint8_t *q = items + 16 * i;
+        unsigned op = q[8];
+        if (op == 0xFF || (op & 0x80)) {             /* a register word kept as it is; (cut12) a kind's word form (0x80 | kind) */
+            unsigned r = op == 0xFF ? (q[10] | (q[11] << 8)) : (op & 0x7Fu);
+            if (r == 0x03) {                         /* a UV word with bits outside its 14-bit fields: the packet's form */
+                g_scan_tc = q;
+                g_scan_tck = 3;
             }
-            i += (int)qw;
-        } else {                                     /* IMAGE / disabled: skip data */
-            i += (int)nloop;
+            continue;
         }
+        n = reg64(out, n, max, q, op);
     }
+    g_scan_ad = 0;
     return n;
 }
 
-/* the packet's DMA chain from its base to the cursor: cnt segments carry VIF
- * DIRECT / DIRECTHL GIF data; call / ref tags point elsewhere (skipped) */
-static int scan_packet(uint8_t *base, uint8_t *end, rg_layout_xref *out, int max)
-{
-    int n = 0;
-    uint8_t *p = base;
-    int guard = 0;
-    while (p + 16 <= end && guard++ < 4096) {
-        uint32_t tag, v2, v3;
-        memcpy(&tag, p, 4);
-        memcpy(&v2, p + 8, 4);
-        memcpy(&v3, p + 12, 4);
-        unsigned qwc = tag & 0xFFFF, id = (tag >> 28) & 7;
-        if (id == 1) {                               /* cnt */
-            uint8_t *data = p + 16;
-            if (data + 16 * qwc > end)
-                qwc = (unsigned)((end - data) / 16);
-            unsigned cmd = (v3 >> 24) & 0x7F;
-            if (cmd == 0x50 || cmd == 0x51) {
-                unsigned sz = v3 & 0xFFFF;
-                if (sz == 0 || sz > qwc)
-                    sz = qwc;
-                n += rg_layout_scan_gif(data, (int)sz, out ? out + n : NULL, max > n ? max - n : 0);
-            }
-            (void)v2;
-            p = data + 16 * qwc;
-        } else if (id == 5 || id == 3 || id == 0) {  /* call / ref / refe */
-            p += 16;
-        } else {
-            break;
-        }
-    }
-    return n;
-}
 
 
 /* ---- anchors from the last frame: identity -> anchor ---- */
@@ -884,66 +915,28 @@ static const char *aname(int a)
     return a == RG_ANCHOR_LEFT ? "left" : a == RG_ANCHOR_RIGHT ? "right" : a == RG_ANCHOR_CENTER ? "center" : "none";
 }
 
-/* ---- stage 3: menu sprites (rg_layout_packet, menu packets only) ---- */
-/* append A+D qwords (reg, value) to the packet being closed: only when it is a single A+D
- * GIF tag at the top of its memory stack with room left (GsPktClose then reserves the
- * longer packet); returns 0 (nothing written) otherwise */
-#define MS_USED 0x2C    /* memory stack (MemStackAllocQw_14d950): qwords used */
-#define MS_BASE 0x28    /*   base address */
-#define MS_CAP  0x34    /*   capacity in qwords */
-#define MS_OFF  0x20    /*   non-zero: allocation refused */
+/* ---- stage 3: menu sprites (rg_layout_items, menu segments only) ---- */
+/* append items (kind, payload) to the segment being closed (nr_api_append: only when the packet it stands for
+ * would have been a single A+D tag at the top of its memory stack with room left); 0: nothing added */
+#define MAXAD 320
+static uint32_t g_emit_ex[MAXAD];     /* the `ex` of an emitted vertex item: its depth */
 static int append_ad(void *pkt, const uint64_t *val, const uint8_t *reg, int k)
 {
-    uint8_t *ms = PK_PTR(uint8_t, pkt, 0);
-    uint8_t *base = PK_PTR(uint8_t, pkt, PK_BASE);
-    uint8_t *cur = PK_PTR(uint8_t, pkt, PK_CUR);
-    uint8_t *tag = PK_PTR(uint8_t, pkt, 0x100);
-    uint32_t *dma = PK_PTR(uint32_t, pkt, 0x104);
-    uint32_t *vif = PK_PTR(uint32_t, pkt, 0x108);
-    if (!ms || !base || !cur || !tag || !dma || !vif || k <= 0)
+    /* k more journal items; the room rule (the memory stack the segment's packet would have taken) is nr_api_append's */
+    uint32_t ex[MAXAD];
+    if (!g_item_append || k <= 0 || k > MAXAD)
         return 0;
-    int32_t used = *(int32_t *)(ms + MS_USED), cap = *(int32_t *)(ms + MS_CAP);
-    uint8_t *msbase = (uint8_t *)(uintptr_t)*(uint32_t *)(ms + MS_BASE);
-    if (*(int32_t *)(ms + MS_OFF) != 0 || msbase + 16 * (intptr_t)used != base) {
-        if (g_log)
-            fprintf(g_log, "  append: not at the stack top (off %d, top %p, base %p)\n", *(int32_t *)(ms + MS_OFF),
-                    (void *)(msbase + 16 * (intptr_t)used), (void *)base);
-        return 0;
-    }
-    if ((cur - base) / 16 + k + 1 > cap - used) {
-        if (g_log)
-            fprintf(g_log, "  append: no room (%d + %d of %d)\n", (int)((cur - base) / 16), k, cap - used);
-        return 0;
-    }
-    uint64_t lo, hi;
-    memcpy(&lo, tag, 8);
-    memcpy(&hi, tag + 8, 8);
-    if (((lo >> 58) & 3) != 0 || ((lo >> 60) & 0xF) != 1 || (hi & 0xF) != 0xE)
-    {
-        if (g_log)
-            fprintf(g_log, "  append: not an A+D tag (%016llx %016llx)\n", (unsigned long long)lo, (unsigned long long)hi);
-        return 0;                                    /* not one A+D tag */
-    }
-    if ((lo & 0x7FFF) + (uint64_t)k > 0x7FFF || (dma[0] & 0xFFFF) + (uint32_t)k > 0xFFFF ||
-        (vif[0] & 0xFFFF) + (uint32_t)k > 0xFFFF)
-        return 0;
-    for (int i = 0; i < k; i++) {
-        uint64_t r = reg[i];
-        memcpy(cur + 16 * i, &val[i], 8);
-        memcpy(cur + 16 * i + 8, &r, 8);
-    }
-    *(uint32_t *)tag = (uint32_t)(((lo & 0x7FFF) + (uint64_t)k) | 0x8000u);
-    dma[0] = (dma[0] & 0xFFFF0000u) | ((dma[0] & 0xFFFF) + (uint32_t)k);
-    vif[0] = (vif[0] & 0xFFFF0000u) | ((vif[0] & 0xFFFF) + (uint32_t)k);
-    PK_SET(pkt, PK_CUR, cur + 16 * k);
-    return 1;
+    for (int i = 0; i < k; i++)
+        ex[i] = (reg[i] == 0x04 || reg[i] == 0x05 || reg[i] == 0x0C || reg[i] == 0x0D) ? g_emit_ex[i]
+              : reg[i] == 0xFF ? 0x03 : 0;   /* (a copied UV word: its kind) */
+    return g_item_append(pkt, val, reg, ex, k);
 }
 
 static void set_x(rg_layout_xref *x, float v)
 {
     if (v < 0.0f) v = 0.0f;
     if (v > 65535.0f) v = 65535.0f;
-    *x->x = (uint16_t)(v + 0.5f);
+    XW(x->x, (uint16_t)(v + 0.5f));
 }
 
 /* Sprites of a full-screen menu (laid out as one 4:3 element about the centre):
@@ -969,7 +962,6 @@ static void set_x(rg_layout_xref *x, float v)
  *     rows wins (the backdrop's translucent black shadow sprite, then its art).  bg 2: an overlay drawn over a full-screen scene capture (help sheets over
  *     a battle): its edge column (the dimmed margin) is stretched over the sides.
  * done[j] is set for every vertex handled here. */
-#define MAXAD 320
 #define MAXSTRIPS 32
 typedef struct strip_job {
     rg_layout_xref *a, *l, *r;     /* first-written vertex, left / right vertex */
@@ -1059,10 +1051,11 @@ static int strip_emit(const strip_job *sj, int nst, int nb, uint64_t *val, uint8
                     uint64_t t, xyz;
                     memcpy(&t, s0->tc, 8);
                     memcpy(&xyz, s0->x, 8);
-                    t = (t & ~(uint64_t)0x3FFF) | ((unsigned)(uv * 16.0f + 0.5f) & 0x3FFF);
-                    xyz = (xyz & ~(uint64_t)0xFFFF) | ((unsigned)(xv + 0.5f) & 0xFFFF);
+                    t = ad_u(t, s0->tck, (unsigned)(uv * 16.0f + 0.5f) & 0x3FFF);
+                    xyz = ad_x(xyz, (unsigned)(xv + 0.5f) & 0xFFFF);
                     val[k] = t;
                     reg[k++] = ((uint8_t *)s0->tc)[8];
+                    g_emit_ex[k] = item_ex(s0->x);
                     val[k] = xyz;
                     reg[k++] = ((uint8_t *)s0->x)[8];
                 }
@@ -1115,10 +1108,10 @@ static int rep_find(rg_layout_xref *xs, int n, float L, float w, uint8_t *rep, r
         rg_layout_xref *a = &xs[j], *b = &xs[j + 1];
         if (a->kind || b->kind || a->prim != 6 || b->prim != 6 || (a->vix & 1) || b->vix != a->vix + 1)
             continue;
-        rg_layout_xref *l = (float)*a->x <= (float)*b->x ? a : b, *r = l == a ? b : a;
-        if (l->tck == 1 && r->tck == 1 && l->ad && r->ad && *r->x > *l->x) {
-            float ya = (float)*a->y, yb = (float)*b->y;
-            sp[ns++] = (rep_spr){ j, (float)*l->x, (float)*r->x, ya < yb ? ya : yb, ya < yb ? yb : ya,
+        rg_layout_xref *l = XV(a->x) <= XV(b->x) ? a : b, *r = l == a ? b : a;
+        if (TCK_UV(l->tck) && TCK_UV(r->tck) && l->ad && r->ad && XV(r->x) > XV(l->x)) {
+            float ya = XV(a->y), yb = XV(b->y);
+            sp[ns++] = (rep_spr){ j, XV(l->x), XV(r->x), ya < yb ? ya : yb, ya < yb ? yb : ya,
                                   tc_get(l), tc_get(r) };
         }
         j++;
@@ -1215,8 +1208,8 @@ static int rep_emit_ordered(rg_layout_xref *xs, const rep_job *jobs0, int nj, fl
         int any = 0;
         for (int i = 0; i < nj; i++) {
             rg_layout_xref *a = &xs[jobs[i].o], *b = &xs[jobs[i].o + 1];
-            rg_layout_xref *l = (float)*a->x <= (float)*b->x ? a : b, *r = l == a ? b : a;
-            float ml = (float)*l->x, mr = (float)*r->x, tw = mr - ml;
+            rg_layout_xref *l = XV(a->x) <= XV(b->x) ? a : b, *r = l == a ? b : a;
+            float ml = XV(l->x), mr = XV(r->x), tw = mr - ml;
             if (tw < 16.0f)
                 continue;
             float xa = jobs[i].side ? mr + (float)(c - 1) * tw : ml - (float)c * tw;
@@ -1240,9 +1233,10 @@ static int rep_emit_ordered(rg_layout_xref *xs, const rep_job *jobs0, int nj, fl
                 uint64_t t, xyz;
                 memcpy(&t, s0->tc, 8);
                 memcpy(&xyz, s0->x, 8);
-                xyz = (xyz & ~(uint64_t)0xFFFF) | ((unsigned)(xv < 0.0f ? 0.0f : xv > 65535.0f ? 65535.0f : xv + 0.5f) & 0xFFFF);
+                xyz = ad_x(xyz, (unsigned)(xv < 0.0f ? 0.0f : xv > 65535.0f ? 65535.0f : xv + 0.5f) & 0xFFFF);
                 val[k] = t;
                 reg[k++] = ((uint8_t *)s0->tc)[8];
+                g_emit_ex[k] = item_ex(s0->x);
                 val[k] = xyz;
                 reg[k++] = ((uint8_t *)s0->x)[8];
             }
@@ -1272,9 +1266,9 @@ static int rep_emit(rg_layout_xref *xs, const rep_job *jobs, int nj, float L, fl
     }
     for (int i = 0; i < nj; i++) {
         rg_layout_xref *a = &xs[jobs[i].o], *b = &xs[jobs[i].o + 1];
-        rg_layout_xref *l = (float)*a->x <= (float)*b->x ? a : b, *r = l == a ? b : a;
+        rg_layout_xref *l = XV(a->x) <= XV(b->x) ? a : b, *r = l == a ? b : a;
         rg_layout_xref *kv = b;                      /* a sprite takes its second vertex's colour */
-        float ml = (float)*l->x, mr = (float)*r->x, tw = mr - ml;
+        float ml = XV(l->x), mr = XV(r->x), tw = mr - ml;
         if (tw < 16.0f)
             continue;
         if (kv->col && g_scan_rgbaq) {
@@ -1296,9 +1290,10 @@ static int rep_emit(rg_layout_xref *xs, const rep_job *jobs, int nj, float L, fl
                 uint64_t t, xyz;
                 memcpy(&t, s0->tc, 8);
                 memcpy(&xyz, s0->x, 8);
-                xyz = (xyz & ~(uint64_t)0xFFFF) | ((unsigned)(xv < 0.0f ? 0.0f : xv > 65535.0f ? 65535.0f : xv + 0.5f) & 0xFFFF);
+                xyz = ad_x(xyz, (unsigned)(xv < 0.0f ? 0.0f : xv > 65535.0f ? 65535.0f : xv + 0.5f) & 0xFFFF);
                 val[k] = t;
                 reg[k++] = ((uint8_t *)s0->tc)[8];
+                g_emit_ex[k] = item_ex(s0->x);
                 val[k] = xyz;
                 reg[k++] = ((uint8_t *)s0->x)[8];
             }
@@ -1348,6 +1343,8 @@ void rg_layout_menu_centred_task(const void *fn)
 
 static int menu_ctr_task(const void *t)
 {
+    if (t == (const void *)&g_loading_task)          /* (inswide) the loading screen: centred */
+        return 1;
     for (int i = 0; i < g_nctr; i++)
         if (g_ctr_task[i] == t)
             return 1;
@@ -1525,21 +1522,21 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
             continue;
         done[j] = done[j + 1] = 1;
         if (nrj && rep[j]) {                         /* a tile of a repeated frame strip: whole */
-            set_x(a, menu_map((float)*a->x, left, w, g_s, 0));
-            set_x(b, menu_map((float)*b->x, left, w, g_s, 0));
+            set_x(a, menu_map(XV(a->x), left, w, g_s, 0));
+            set_x(b, menu_map(XV(b->x), left, w, g_s, 0));
             j++;
             continue;
         }
         j++;
-        rg_layout_xref *l = (float)*a->x <= (float)*b->x ? a : b, *r = l == a ? b : a;
-        float xl = (float)*l->x, xr = (float)*r->x;
-        float ya = (float)*a->y, yb = (float)*b->y;
+        rg_layout_xref *l = XV(a->x) <= XV(b->x) ? a : b, *r = l == a ? b : a;
+        float xl = XV(l->x), xr = XV(r->x);
+        float ya = XV(a->y), yb = XV(b->y);
         float sy0 = ya < yb ? ya : yb, sy1 = ya < yb ? yb : ya;
         /* a background tile: at least an eighth of the screen each way */
         int sbg = bg && xr - xl >= 0.125f * w && sy1 - sy0 >= 0.125f * (bot - top);
         float ml = menu_map(xl, left, w, g_s, sbg);
         float mr = menu_map(xr, left, w, g_s, sbg);
-        int tck1 = l->tck == 1 && r->tck == 1;
+        int tck1 = TCK_UV(l->tck) && TCK_UV(r->tck);
         /* (2026-10-31) the menu's shading layer: one sprite covering exactly the 4:3 screen,
          * drawn over the backdrop with a low-detail texture magnified about 4-5x (every
          * full-screen menu has one: 103..129 texels over the 512-pixel screen; it darkens
@@ -1563,7 +1560,7 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
             continue;
         }
         float vis = xr > xl ? ((xr < RR ? xr : RR) - (xl > L ? xl : L)) / (xr - xl) : 1.0f;
-        int tcok = l->tck && r->tck && l->tck == r->tck;
+        int tcok = l->tck && r->tck && (TCK_UV(l->tck) ? 1 : l->tck) == (TCK_UV(r->tck) ? 1 : r->tck);
         if (!sbg && (vis < 0.5f || xr - xl < 0.25f * w)) {   /* mostly hidden / small: clip to the screen */
             float ul = tcok ? tc_get(l) : 0.0f, ur = tcok ? tc_get(r) : 0.0f;
             float cl = xl < L ? L : xl, cr = xr > RR ? RR : xr;
@@ -1614,7 +1611,7 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
         set_x(l, ml);
         set_x(r, mr);
         /* background piece: strips over the canvas it no longer covers */
-        if (!(tcok && l->tck == 1 && l->ad && r->ad) || !(mr > ml))
+        if (!(tcok && TCK_UV(l->tck) && l->ad && r->ad) || !(mr > ml))
             continue;
         float vy0 = sy0 > top ? sy0 : top, vy1 = sy1 < bot ? sy1 : bot;
         float ul = tc_get(l), ur = tc_get(r), kx = (ur - ul) / (mr - ml);
@@ -1707,16 +1704,19 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
     }
 }
 
-int rg_layout_packet(void *pkt, const void *caller)
+static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems);
+int rg_layout_items(void *pkt, const void *caller, void *items, int n)
+{
+    return layout_run(pkt, caller, (uint8_t *)items, n);
+}
+static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
 {
     PS2K_FPU_HOST_SCOPE; /* host float rules (ps2k_fpu.h) */
     static rg_layout_xref xs[8192];
     if (!g_active && !g_detect)
         return 0;
     log_open();
-    uint8_t *base = PK_PTR(uint8_t, pkt, PK_BASE);
-    uint8_t *cur = PK_PTR(uint8_t, pkt, PK_CUR);
-    if (!base || cur <= base)
+    if (!items)
         return 0;
     g_st.packets++;
     float cx = (float)*(int32_t *)((uint8_t *)pkt + PK_CX);
@@ -1745,14 +1745,14 @@ int rg_layout_packet(void *pkt, const void *caller)
     g_scan_ad = 0;
     g_scan_tex0 = 0;
     g_scan_rgbaq = NULL;
-    int n = scan_packet(base, cur, xs, (int)(sizeof xs / sizeof xs[0]));
+    int n = scan_items(items, nitems, xs, (int)(sizeof xs / sizeof xs[0]));
     if (n > (int)(sizeof xs / sizeof xs[0]))
         n = (int)(sizeof xs / sizeof xs[0]);
     float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
     int nv = 0;
     for (int j = 0; j < n; j++)
         if (xs[j].kind == 0) {
-            float v = (float)*xs[j].x, u = (float)*xs[j].y;
+            float v = XV(xs[j].x), u = XV(xs[j].y);
             if (v < x0) x0 = v;
             if (v > x1) x1 = v;
             if (u < y0) y0 = u;
@@ -1776,6 +1776,10 @@ int rg_layout_packet(void *pkt, const void *caller)
     }
     g_st.verts += nv > 0 ? (unsigned)nv : 0u;
     uintptr_t task = g_depth > 0 && g_depth <= MAXDEPTH ? (uintptr_t)g_task[g_depth - 1] : 0;
+    /* (inswide) the loading screen, drawn outside the task table: one centred pseudo task (a
+     * covering indexed picture makes it a menu task like any menu background) */
+    if (!task && g_loading && loading_on())
+        task = (uintptr_t)&g_loading_task;
     uint32_t ck = mix(mix(2166136261u, (uint32_t)task), (uint32_t)(uintptr_t)caller);
     /* a follow_begin bracket's packets count apart: the menu page's packets, all with the
      * followed anchor, would otherwise shift the n-th-packet identities (and so the filed
@@ -1853,12 +1857,28 @@ int rg_layout_packet(void *pkt, const void *caller)
          * stay on them (background tiles running past a screen edge too: their
          * vertices outside the screen are pinned to the canvas edge below); fades, dims
          * and scene captures (32/24/16-bit or untextured) keep covering the canvas */
-        if (menu_task((const void *)task) && indexed_psm(g_scan_psm)) {
+        /* (inswide) except in a scene menu task (rg_layout_menu_scene_task) that has drawn no
+         * covering background: its edge-to-edge bands (the INSMENU text-entry help band,
+         * x 0..512) keep covering the canvas instead of stopping at the 4:3 block's edge */
+        if (menu_task((const void *)task) && indexed_psm(g_scan_psm) &&
+            !(scene_task((const void *)task) && !bg_task((const void *)task))) {
             why = NULL;
             menu = 1;
         }
     } else if (!why && menu_task((const void *)task)) {
         menu = 1;
+    }
+    /* (inswide 2026-11-13) a piece entirely off the 4:3 screen inside a whole-screen widget
+     * (rg_layout_elem_begin from UiDrawWidgets_291910: a bar at least 0.85 of the screen wide):
+     * the 9-slice end caps of the INSECT battle's header bars (x -32..-16 / 528..544) sat off
+     * the screen at 4:3, while the bar's middle (-16..528) covers the canvas ("full", unmoved);
+     * squeezed about the centre the caps landed inside the canvas and broke the bar at 16:9 /
+     * 21:9.  Left unmoved they stay past the canvas edges like the middle reaching them.
+     * RG_LAYOUT_ELEM_OFFSCREEN=0: as before. */
+    if (!why && !menu && g_elem && nv > 0 && (x1 <= left + 16.0f || x0 >= left + w - 16.0f)) {
+        const char *e = getenv("RG_LAYOUT_ELEM_OFFSCREEN");
+        if (!(e && *e == '0'))
+            why = "elemoff";
     }
     if (!g_active)
         return 0;                            /* detection only (pillarboxed screen) */
@@ -1994,15 +2014,15 @@ int rg_layout_packet(void *pkt, const void *caller)
         g_st.moved++;
         for (int j = 0; j < n; j++)
             if (xs[j].kind == 0) {
-                float v = a + ((float)*xs[j].x - a) * k;
+                float v = a + (XV(xs[j].x) - a) * k;
                 if (v < 0.0f) v = 0.0f;
                 if (v > 65535.0f) v = 65535.0f;
-                *xs[j].x = (uint16_t)(v + 0.5f);
+                XW(xs[j].x, (uint16_t)(v + 0.5f));
                 if (doy && nv > 0) {
-                    float q = ym + ((float)*xs[j].y - ym) * ky;
+                    float q = ym + (XV(xs[j].y) - ym) * ky;
                     if (q < 0.0f) q = 0.0f;
                     if (q > 65535.0f) q = 65535.0f;
-                    *xs[j].y = (uint16_t)(q + 0.5f);
+                    XW(xs[j].y, (uint16_t)(q + 0.5f));
                 }
             }
         return k != 1.0f;
@@ -2027,14 +2047,15 @@ int rg_layout_packet(void *pkt, const void *caller)
     g_pk_task = (uintptr_t)caller;   /* strips: per drawing function */
     if (menu)
         menu_sprites(pkt, xs, n, left, w,
-                     tall && x1 - x0 >= 0.4f * w && indexed_psm(g_scan_psm) ? (g_capture_task == task ? 2 : 1) : 0,
+                     tall && x1 - x0 >= 0.4f * w && indexed_psm(g_scan_psm) && !(task == (uintptr_t)&g_loading_task && loading_mode() != 2)
+                         ? (g_capture_task == task ? 2 : 1) : 0,
                      done);
     for (int j = 0; j < n; j++) {
         rg_layout_xref *x = &xs[j];
         if (done[j])
             continue;
         if (x->kind == 0) {
-            float o = (float)*x->x;
+            float o = XV(x->x);
             float v = menu ? menu_map(o, left, w, sx, 0) : rg_layout_map(o, anchor, left, w, sx);
             /* stage 3: a menu piece that bleeds off the screen (title bars, frame
              * strips) keeps reaching the canvas edge: its vertices outside the screen
@@ -2047,12 +2068,12 @@ int rg_layout_packet(void *pkt, const void *caller)
                 v = left + w;
             if (v < 0.0f) v = 0.0f;
             if (v > 65535.0f) v = 65535.0f;
-            *x->x = (uint16_t)(v + 0.5f);
+            XW(x->x, (uint16_t)(v + 0.5f));
             if (ysc) {
-                float q = rg_layout_map((float)*x->y, yanchor, top, h, ue);
+                float q = rg_layout_map(XV(x->y), yanchor, top, h, ue);
                 if (q < 0.0f) q = 0.0f;
                 if (q > 65535.0f) q = 65535.0f;
-                *x->y = (uint16_t)(q + 0.5f);
+                XW(x->y, (uint16_t)(q + 0.5f));
             }
         } else {
             /* scissor (window pixels): only a rectangle narrower than the screen moves */
@@ -2083,7 +2104,7 @@ int rg_layout_packet(void *pkt, const void *caller)
         fprintf(g_log, "  ->");
         for (int j = 0; j < n && j < 24; j++)
             if (xs[j].kind == 0)
-                fprintf(g_log, " %.1f%s", ((float)*xs[j].x - left) / 16.0f, xs[j].prim == 6 ? "s" : "");
+                fprintf(g_log, " %.1f%s", (XV(xs[j].x) - left) / 16.0f, xs[j].prim == 6 ? "s" : "");
         fprintf(g_log, "\n");
     }
     return sx != 1.0f;

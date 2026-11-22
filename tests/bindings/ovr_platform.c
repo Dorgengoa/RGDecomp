@@ -128,13 +128,14 @@ static void guest(void *arg)
     t = bth_t0_count();
     BT_EQ(f, D_004810B0, 1);
     BT_EQ(f, (u32)D_004810B4, t);           /* T0_COUNT at the interrupt */
-    BT_EQ(f, bth_vif1_irq(), 0);            /* VIF1_FBRST = STC reached the VIF */
-    BT_EQ(f, bth_vif_writes() - w0, 1);
+    /* (emufinal flist, CENSUS R12) no VIF1_FBRST stall cancel: nothing stalls natively, so no VIF write */
+    BT_EQ(f, bth_vif1_irq(), 1);
+    BT_EQ(f, bth_vif_writes() - w0, 0);
     D_0047DF14 = -1;                        /* no sema: count only */
     bth_raise_intc(5);
     bth_poll();
     BT_EQ(f, D_004810B0, 2);
-    BT_EQ(f, bth_vif_writes() - w0, 1);
+    BT_EQ(f, bth_vif_writes() - w0, 0);
     BT_EQ(f, bth_sema_count(sema), 0);
     bth_remove_intc(5, id);
     bth_remove_intc(4, id4);

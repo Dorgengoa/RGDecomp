@@ -127,7 +127,7 @@ extern s32 GetDrawCtx_15de80(void);
 
 
 void SunLightDraw_293410(Halo *o, Cam *cam)
-{ RG_VU0_FRAME;
+{ 
     Mtx4 m __attribute__((aligned(16)));
     Vec4 pos __attribute__((aligned(16)));
     Vec4 at __attribute__((aligned(16)));

@@ -5,7 +5,7 @@
 # tools/fixtures/regen.py --exe EXE) and runs FIELDS fields.
 #   render_fx.sh NAME MODE EXE MILESTONE [SCALE] [FIELDS] [DUMP_FIELDS]
 #   MODE: emu | native | verify   (RG_RENDER)
-#   MILESTONE: title field battle battle_won town save_point saved, or boot:save1
+#   MILESTONE: title field battle battle_won town save_point saved, state:PATH@FIELD (mkstate.sh), or boot:save1
 #              (power-on with the game-save fixture, run_from.py --boot-save)
 # Output: out/nrender/runs/NAME/ (run.log, times.tsv, fNNNNN_display.png); prints the
 # native-render lines and the mean ms per field of the run (RG_FIELD_TIMES wall).
@@ -38,6 +38,13 @@ print(fxlib.FIXTURES / 'cards' / card, s, end)" "${ms#boot:}")
     [ -n "$RG_FX_SCRIPT" ] && script=$RG_FX_SCRIPT   # another boot script for the same card (same boot-end)
     rm -rf "$R/saves"; cp -r "$card" "$R/saves"
     RG_DATA='data' "$exe" --headless --fields $((bend + fields)) --saves "$W/saves" --input "$(cd "$(dirname "$script")" && pwd -W)/$(basename "$script")" $RG_FX_ARGS > "$R/run.log" 2>&1 ;;
+  state:*)
+    # (lane vkdirect) state:PATH@FIELD = a save state kept outside out/fixtures (made by tools/native/mkstate.sh
+    # with the golden route's input script), FIELDS after its field
+    sp=${ms#state:}; sf=${sp##*@}; sp=${sp%@*}
+    case $sp in EXE/*) sp="$(dirname "$(cygpath -u "$exe")")/${sp#EXE/}";; esac   # EXE/NAME: beside the exe (one state per exe)
+    mkdir -p "$R/saves"
+    RG_DATA='data' "$exe" --headless --fields $((sf + fields)) --saves "$W/saves" --input "$(cd $P/tools/trace/goldens && pwd -W)/newgame_save2.input.txt" --load-state "$(cd "$(dirname "$sp")" && pwd -W)/$(basename "$sp")" $RG_FX_ARGS > "$R/run.log" 2>&1 ;;
   *) python $P/tools/fixtures/run_from.py "$ms" --exe "$exe" --no-regen --run "$fields" > "$R/run.log" 2>&1 ;;
 esac
 echo "rc=$?" >> "$R/run.log"

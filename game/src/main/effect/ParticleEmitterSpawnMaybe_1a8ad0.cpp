@@ -1,19 +1,19 @@
 /* rgp:protos */
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 // build: mwcc b210 + -sdatathreshold 16 (the local f32 sc[4] initializer object @N must be in .sdata at 0x47E1B0)
 #pragma divbyzerocheck on
 #pragma optimization_level 3
 #include "types.h"
 #pragma vu0_mmi_reg_binding on
 typedef rg_u128 __attribute__((aligned(4))) rgvb_vz1a8ad0_t; /* rg:vu0bind vf0 */
-#define vz1a8ad0 RG_VU0_BIND_VF(0, rgvb_vz1a8ad0_t)
+/* #define vz1a8ad0 RG_VU0_BIND_VF(0, rgvb_vz1a8ad0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_va1a8ad0_t; /* rg:vu0bind vf1 */
-#define va1a8ad0 RG_VU0_BIND_VF(1, rgvb_va1a8ad0_t)
+/* #define va1a8ad0 RG_VU0_BIND_VF(1, rgvb_va1a8ad0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_vb1a8ad0_t; /* rg:vu0bind vf2 */
-#define vb1a8ad0 RG_VU0_BIND_VF(2, rgvb_vb1a8ad0_t)
+/* #define vb1a8ad0 RG_VU0_BIND_VF(2, rgvb_vb1a8ad0_t)  (rg:vu0plain: a local of each function) */
 
 
 typedef union V4_1a8ad0 {
@@ -248,46 +248,38 @@ static inline Part1a8ad0 *Alloc1a8ad0(Pool1a8ad0 *pool)
 // VU0 CopyVectorXYZ (d.xyz = s.xyz) via mwcc VU0 intrinsics, no asm code.
 // The `if (p) { p = (T)(s32)(u32)p; }` no-ops emit zero words but split the basic block before the
 // scheduler, standing in for the barrier the original inline asm block gave (s88m 1a8b lever).
-static inline void CopyXYZ1a8ad0(rg_vu0_state *rg_vu0_p_, void *s, void *d)
+static inline void CopyXYZ1a8ad0(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, void *s, void *d)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     if (d) { d = (void *)(s32)(u32)d; }
     rg_u128 *dd = (rg_u128 *)(u32)d;
     rg_u128 *ss = (rg_u128 *)(s32)(u32)s;
     ss = (rg_u128 *)(s32)ss;
-    va1a8ad0 = *dd;
-    vb1a8ad0 = *ss;
-    va1a8ad0 = _vaddbc(va1a8ad0, 0xE, vb1a8ad0, vz1a8ad0, 8);
-    *dd = va1a8ad0;
+    *rgp_vf1 = *dd;
+    *rgp_vf2 = *ss;
+    *rgp_vf1 = rgv_addbc(*rgp_vf1, RGV_XYZ, *rgp_vf2, RGV_VF0, RGV_FX);
+    *dd = *rgp_vf1;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 // third call site: retail forms &s before &d and loads d before s (volatile loads keep d first).
-static inline void CopyXYZb1a8ad0(rg_vu0_state *rg_vu0_p_, void *s, void *d)
+static inline void CopyXYZb1a8ad0(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, void *s, void *d)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     if (s) { s = (void *)(s32)(u32)s; }
     if (d) { d = (void *)(s32)(u32)d; }
     rg_u128 *dd = (rg_u128 *)(u32)d;
     rg_u128 *ss = (rg_u128 *)(s32)(u32)s;
     ss = (rg_u128 *)(s32)ss;
-    va1a8ad0 = *(volatile rg_u128 *)dd;
-    vb1a8ad0 = *(volatile rg_u128 *)ss;
-    va1a8ad0 = _vaddbc(va1a8ad0, 0xE, vb1a8ad0, vz1a8ad0, 8);
-    *dd = va1a8ad0;
+    *rgp_vf1 = *(volatile rg_u128 *)dd;
+    *rgp_vf2 = *(volatile rg_u128 *)ss;
+    *rgp_vf1 = rgv_addbc(*rgp_vf1, RGV_XYZ, *rgp_vf2, RGV_VF0, RGV_FX);
+    *dd = *rgp_vf1;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 extern "C" s32 ParticleEmitterSpawnMaybe_1a8ad0(Fx1a8ad0 *e, s32 heap, Inst1a8ad0 *inst, s32 a3, f32 dt)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     M4_1a8ad0 base __attribute__((aligned(16)));
     V4_1a8ad0 altScale __attribute__((aligned(16)));
     M4_1a8ad0 alt __attribute__((aligned(16)));
@@ -360,11 +352,11 @@ extern "C" s32 ParticleEmitterSpawnMaybe_1a8ad0(Fx1a8ad0 *e, s32 heap, Inst1a8ad
                 MtxIdentity_13d2e0(&bm);
                 {
                 B4_1a8ad0 *bmp = &bm;
-                CopyXYZ1a8ad0(&rg_vu0, &h[0], &bm.r[0]);
+                CopyXYZ1a8ad0(&vf1, &vf2, &h[0], &bm.r[0]);
                 if (bmp) { bmp = (B4_1a8ad0 *)(s32)(u32)bmp; }
-                CopyXYZ1a8ad0(&rg_vu0, &ctr, &bm.r[1]);
+                CopyXYZ1a8ad0(&vf1, &vf2, &ctr, &bm.r[1]);
                 if (bmp) { bmp = (B4_1a8ad0 *)(s32)(u32)bmp; }
-                CopyXYZb1a8ad0(&rg_vu0, &h[1], &bm.r[2]);
+                CopyXYZb1a8ad0(&vf1, &vf2, &h[1], &bm.r[2]);
                 if (bmp) { bmp = (B4_1a8ad0 *)(s32)(u32)bmp; }
                 MtxMul_13d240(&(*(R3_1a8ad0 *)(rgp_blk1 + 0x0)), bmp, D_0044AC40);
                 }

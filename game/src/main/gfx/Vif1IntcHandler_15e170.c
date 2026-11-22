@@ -18,7 +18,7 @@ s32 Vif1IntcHandler_15e170(s32 cause)
         if (D_0047DF14 >= 0) {
             D_004810B4 = ((s32)rg_logic_t0_count());
             iSignalSema(D_0047DF14);
-            rg_vif1_fbrst_w32(8);
+            HW_W32(0x10003C10u, 8);
         }
         D_004810B0++;
     }

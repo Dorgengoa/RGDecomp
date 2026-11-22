@@ -1,5 +1,6 @@
 /* rg-override: replaces game/src/main/gfx/RefractionCaptureFrame_13ffd0.c sha256 77a5d997020aabdd335b8c2b4d335a870d6fd575f8fd3262a6c0f30ce8e5ccf6
  * why: asm body (asmexclude); C port on the VU0 model, from the retail listing */
+/* (emufinal lane flist) frame-list records named through port/rg_fl.h (contract C3): no DMA tag is written. */
 #include "types.h"
 
 extern void NameTableNodeReset_15ada0(void *node);
@@ -11,39 +12,20 @@ extern void DrawEnvPush_144830(void *ctx);
 extern void DrawEnvSetFrame_1575e0(void *env, s32 fbp, s32 fbw, s32 psm, s32 fbmsk, s32 a5);
 extern s32 DrawEnvWritePacket_157460(void *env, void *dst);
 extern s32 MemStackAllocQw_14d950(void *stack, s32 nqw);
-extern void GsPktInit_13f7f0(void *pkt, void *stack, void *view);
-extern void GsPktBegin_13f7e0(void *pkt);
-extern void GsPktSetOriginMode_13e2f0(void *pkt, s32 mode);
-extern void GsPktEnableZTest_13e460(void *pkt, s32 v);
-extern void GsPktSetZWriteMask_13e430(void *pkt, s32 v);
-extern void GsPktSetZTest_13e450(void *pkt, s32 v);
-extern void GsPktSetAlphaBlend_13e500(void *pkt, s32 v);
-extern void GsPktSetBlendMode_13e4f0(void *pkt, s32 v);
-extern void GsPktEnableAlphaTest_13e4d0(void *pkt, s32 v);
-extern void GsPktSetTextured_13e400(void *pkt, s32 v);
-extern void GsPktOpenPrim_13f730(void *pkt, s32 prim);
-extern void GsPktSetRGBAQ_13ee40(void *pkt, s32 r, s32 g, s32 b, s32 a);
-extern void GsPktSetTexture_13ec00(void *pkt, void *tex);
-extern void GsPktSetUVFixed_13ed90(void *pkt, s32 u, s32 v);
-extern void GsPktSetXYZ_13ef10(void *pkt, s32 x, s32 y, s32 z);
-extern void GsPktClose_13f5b0(void *pkt);
-extern s32 GsPktEnd_13f790(void *pkt);
 
 /* DMA "call" tag template at _gp-0x7330 */
-extern rg_u128 D_0047DE40 __attribute__((section(".sdata")));
 /* texture name buffer passed to NameTableNodeSetImage (lui 0x46 / -0x75B0) */
 extern u8 D_00458A50[];
 
 /* ctx +0x0 = frame index, +0x4 = DMA chain cursor, +0x8[] = per-frame
    memory stacks (stack = entry + 8), +0x270 = draw-env stack pointer. */
+#include "port/rg_fl.h"   /* [port] (emufinal) the frame list: contract C3, port/rg_fl.h */
+#include "port/rg2d.h"
 static void rcf_add_call_tag(u8 *ctx, u32 addr)
 {
     u8 *p = *(u8 **)(ctx + 0x4);
-    __builtin_memcpy(p, &D_0047DE40, 16);
-    /* [port] address: retail dsll32 4 / dsrl32 4 (& 0x0FFFFFFF, the physical DMA address);
-       the port's DMA address is the host pointer, whole (docs/NATIVE-RENDER.md "DMA
-       addresses"; RG_HEAP_DMA_PLACEMENT 0 puts the heap anywhere) */
-    *(u32 *)(*(u8 **)(ctx + 0x4) + 4) = addr;
+    if (rg_fl_sub_empty(addr)) return;   /* [port] (cut9) */
+    rg_fl_sub(p, addr);
     *(u8 **)(ctx + 0x4) = *(u8 **)(ctx + 0x4) + 0x10;
 }
 
@@ -114,26 +96,26 @@ void RefractionCaptureFrame_13ffd0(void *ctxv, s32 lg)
     rcf_emit_env(ctx);
 
     pkt = ctx + 0x130;
-    GsPktInit_13f7f0(pkt, rcf_cur_stack(ctx), *(void **)(ctx + 0x270));
-    GsPktBegin_13f7e0(pkt);
-    GsPktSetOriginMode_13e2f0(pkt, 0);
-    GsPktEnableZTest_13e460(pkt, 0);
-    GsPktSetZWriteMask_13e430(pkt, 1);
-    GsPktSetZTest_13e450(pkt, 0);
-    GsPktSetAlphaBlend_13e500(pkt, 4);
-    GsPktSetBlendMode_13e4f0(pkt, 1);
-    GsPktEnableAlphaTest_13e4d0(pkt, 0);
-    GsPktSetTextured_13e400(pkt, 0);
-    GsPktSetTextured_13e400(pkt, 1);
-    GsPktOpenPrim_13f730(pkt, 6);
-    GsPktSetRGBAQ_13ee40(pkt, 0x80, 0x80, 0x80, 0x80);
-    GsPktSetTexture_13ec00(pkt, tex);
-    GsPktSetUVFixed_13ed90(pkt, 0, 0);
-    GsPktSetXYZ_13ef10(pkt, 0, 0, 0);
-    GsPktSetUVFixed_13ed90(pkt, tw, th);
-    GsPktSetXYZ_13ef10(pkt, fx, fy, 0);
-    GsPktClose_13f5b0(pkt);
-    r = GsPktEnd_13f790(pkt);
+    rg2d_init(pkt, rcf_cur_stack(ctx), *(void **)(ctx + 0x270));
+    rg2d_begin(pkt);
+    rg2d_origin_mode(pkt, 0);
+    rg2d_ztest_on(RG2D_H(pkt), 0);
+    rg2d_zwrite_mask(pkt, 1);
+    rg2d_ztest(pkt, 0);
+    rg2d_blend_on(pkt, 4);
+    rg2d_blend_mode(pkt, 1);
+    rg2d_atest_on(pkt, 0);
+    rg2d_textured(pkt, 0);
+    rg2d_textured(pkt, 1);
+    rg2d_prims(pkt, RG2D_SPRITE);
+    rg2d_rgbaq(pkt, 0x80, 0x80, 0x80, 0x80);
+    rg2d_texture_node(pkt, tex);
+    rg2d_uv16(pkt, 0, 0);
+    rg2d_xy16(pkt, 0, 0, 0);
+    rg2d_uv16(pkt, tw, th);
+    rg2d_xy16(pkt, fx, fy, 0);
+    rg2d_flush(pkt);
+    r = rg2d_end(pkt);
     if (r != 0)
         rcf_add_call_tag(ctx, (u32)r);
 

@@ -159,6 +159,22 @@ static void chain_done(dmac_state *d, sceDmaChan *c, uint32_t chcr, const rg_vif
     dmac_service(d);   /* what else the DMAC holds (PATH3), as after any VIF1 transfer */
 }
 
+/* (emufinal, port/rg_fl.h) the frame list's send (Vif1DmaStart_15e070): in the oracle twin the channel-1 chain send with
+ * the tags' transfer bit, as the game did (sceDmaGetChan(1), CHCR.TTE, sceDmaSend); returns the end of frame */
+int sceDmaSend(sceDmaChan *c, const void *tag);
+int rg_fl_send(unsigned int list)
+{
+    sceDmaChan *c = sceDmaGetChan(DMAC_VIF1);
+    vif_state *v = g_rg_dmac ? g_rg_dmac->vif[1] : NULL;
+    c->chcr |= DMAC_CHCR_TTE;
+    if (v) v->irq = 0;   /* (the INT the game's stall cancel cleared; nothing reads it but this) */
+    sceDmaSend(c, (const void *)(uintptr_t)list);
+    rg_dma_wait_idle(DMAC_VIF1);
+    /* (emufinal finish r2) the end of frame (the list's i bit) as the result: the caller completes it
+     * (rg_loop_complete); the model's own VIF1 interrupt line is left as it was (no game handler on it) */
+    return v && v->irq;
+}
+
 int sceDmaSend(sceDmaChan *c, const void *tag)
 {
     int ch = chan_of(c);

@@ -28,7 +28,7 @@ static inline void Clr(u8 *p, u32 n)
     }
 }
 
-extern "C" s32 SphereTriIntersectMaybe_17fb20(V17fb20 *arg0, V17fb20 *arg1, V17fb20 *arg2, V17fb20 *arg3) { RG_VU0_FRAME;
+extern "C" s32 SphereTriIntersectMaybe_17fb20(V17fb20 *arg0, V17fb20 *arg1, V17fb20 *arg2, V17fb20 *arg3) { 
     void * arg_h0;
 
     f32 rr;

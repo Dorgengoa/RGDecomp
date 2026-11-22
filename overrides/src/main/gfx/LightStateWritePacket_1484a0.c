@@ -11,6 +11,8 @@
 #include "vec.h"
 
 void nr_note_light(u32 ctx, u32 pkt);
+void nr_api3d_rows(u32 key, int row, int n, const void *rows, int flags);   /* (cut3d2) typed constants, nr_api3d.h */
+void nr_api3d_pkt_done(u32 pkt, int kind);   /* (cut3d3) RG_NR_API3D >= 9: the packet's VIF data is not sent */
 
 typedef struct {
     u128 q0;
@@ -128,6 +130,8 @@ s32 LightStateWritePacket_1484a0(Obj *o, u32 pkt)
         *tag = (q << 16) | 0x6C00001E;
         *hdr = q | 0x60000000;
     }
+    nr_api3d_rows((u32)pkt, 30, n - 1, start + 1, 1);
     nr_note_light((u32)o, (u32)pkt);
+    nr_api3d_pkt_done((u32)pkt, 0);
     return n;
 }

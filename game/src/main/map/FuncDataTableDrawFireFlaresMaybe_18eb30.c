@@ -170,7 +170,7 @@ static inline void Setup(s32 c) {
 }
 
 void FuncDataTableDrawFireFlaresMaybe_18eb30(s32 mtx, Lst *L, Seed *sd, Tbl *tbl, s32 ntbl)
-{ RG_VU0_FRAME;
+{ 
     Vec4 cpos __attribute__((aligned(16)));
     Vec4 v3A0 __attribute__((aligned(16)));
     Mtx m360 __attribute__((aligned(16)));

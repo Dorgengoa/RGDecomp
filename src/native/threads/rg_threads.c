@@ -20,12 +20,6 @@ int rg_threads_mode(void)
     if (g_mode < 0) {
         const char *e = getenv("RG_THREADS");
         g_mode = RG_THREADS_NATIVE;
-#if !RG_THREADS_ORACLE
-        /* native-only build: the EE kernel HLE is not linked (docs/NATIVE-THREADS.md) */
-        if (e && *e && strcmp(e, "native"))
-            fprintf(stderr, "rg_threads: RG_THREADS=%s: this build has the native kernel only; using native\n", e);
-        return g_mode;
-#endif
         if (e && !strcmp(e, "hle"))
             g_mode = RG_THREADS_HLE;
         else if (e && !strcmp(e, "service"))
@@ -52,11 +46,6 @@ void rg_threads_force_mode(int mode, const char *why)
     int old = rg_threads_mode();
     if (old == mode)
         return;
-#if !RG_THREADS_ORACLE
-    fprintf(stderr, "rg_threads: RG_THREADS=%s needed (%s), but this build has the native kernel only\n",
-            mode_name(mode), why ? why : "");
-    abort();
-#endif
     fprintf(stderr, "rg_threads: RG_THREADS=%s -> %s (%s)\n", mode_name(old), mode_name(mode), why ? why : "");
     g_mode = mode;
 }
@@ -100,10 +89,6 @@ int rg_threads_service(int tid, int (*wait)(void *arg), void (*step)(void *arg),
                        const char *name)
 {
     rg_threads_log_at_exit();
-#if !RG_THREADS_ORACLE
-    (void)tid; (void)wait; (void)step; (void)allowed; (void)name;
-    return 0; /* service threads are the HLE's (RG_THREADS=service) */
-#else
     if (rg_threads_mode() != RG_THREADS_SERVICE)
         return 0;
     if (!allowed) {
@@ -122,7 +107,6 @@ int rg_threads_service(int tid, int (*wait)(void *arg), void (*step)(void *arg),
     if (getenv("RG_THREADS_LOG"))
         fprintf(stderr, "rg_threads: %s (thread %d) runs as a native service step\n", name ? name : "?", tid);
     return 1;
-#endif
 }
 
 void rg_threads_get_stats(rg_threads_stats *out)

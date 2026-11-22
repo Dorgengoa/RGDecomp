@@ -89,7 +89,6 @@ void rg_mv_to_rgba(const rg_mvframe *f, uint32_t *rgba, int stride_px, uint8_t a
  * RGBA32 blocks of 1024 bytes, block row-major inside, blocks in COLUMN-major order
  * (x outer, y inner), i.e. exactly what sceMpegGetPicture's CSC output looks like.
  * dst must hold (w/16)*(h/16)*1024 bytes. */
-void rg_mv_to_ps2_blocks(const rg_mvframe *f, uint8_t *dst, uint8_t alpha);
 /* Hash of a frame's Y,Cb,Cr planes (FNV-1a 64 over the visible area, Y then Cb then Cr). */
 uint64_t rg_mv_frame_hash(const rg_mvframe *f);
 

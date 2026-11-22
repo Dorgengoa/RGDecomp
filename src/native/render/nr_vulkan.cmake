@@ -58,20 +58,21 @@ file(MAKE_DIRECTORY ${_rg_vk_gen})
 # entry  stage  source  extra-defines  [name]   (the native device's shader set of nr_d3d11.cpp)
 set(_rg_vk_entries
   "VS_quad|vs|gs_util.hlsl"
-  "PS_load_color|ps|gs_util.hlsl"
-  "CS_load_phase|cs|gs_util.hlsl"
-  "PS_load_depth|ps|gs_util.hlsl"
-  "PS_load_depth|ps|gs_util.hlsl|GS_DEPTH_RT=1|PS_load_depth_rt"
   "PS_copy_depth|ps|gs_util.hlsl"
-  "PS_display|ps|gs_util.hlsl"
-  "CS_wb_color|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_wb_depth|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_merge|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_clut|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_l2l_read|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_l2l_write|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_xfer|cs|gs_util.hlsl|GS_MEM_RW_PASS=1"
-  "CS_decode|cs|gs_draw.hlsl|GS_DECODE=1"
+  "PS_copy_color|ps|gs_util.hlsl"   # (emufinal tex) target copies as draws (nr_vulkan.cpp copy_draw)
+  # (gsm stage B) the native device's store (gs_store.hlsli); no GS local-memory image shaders (CS_xfer, CS_wb_*, ...)
+  "PS_load_color|ps|gs_util.hlsl|GS_STORE=1|PS_store_load_color"
+  "PS_load_depth|ps|gs_util.hlsl|GS_STORE=1|PS_store_load_depth"
+  "PS_load_depth|ps|gs_util.hlsl|GS_DEPTH_RT=1 GS_STORE=1|PS_store_load_depth_rt"
+  "PS_display|ps|gs_util.hlsl|GS_STORE=1|PS_store_display"
+  "CS_decode|cs|gs_draw.hlsl|GS_DECODE=1 GS_STORE=1|CS_store_decode"
+  "CS_clut|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1|CS_store_pal"
+  "CS_store_wb_color|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1"
+  "CS_store_wb_depth|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1"
+  "CS_store_copy|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1"
+  "CS_store_compose|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1"
+  "CS_store_read|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1"
+  "CS_store_scatter|cs|gs_util.hlsl|GS_MEM_RW_PASS=1 GS_STORE=1"
   "PS_resample|ps|gs_post.hlsl"
   "PS_fxaa|ps|gs_post.hlsl"
   "PS_sharpen|ps|gs_post.hlsl"
@@ -86,6 +87,11 @@ set(_rg_vk_entries
   # (gfxperf9) $RG_VK_CLR: the ordered-view back end reading the colour as an input attachment (local read)
   "PS_nr|ps|nr_draw.hlsl|NR_CROV=1 NR_CLR=1|PS_nr_cl"
   "PS_nr|ps|nr_draw.hlsl|NR_CROV=1 NR_ZROV=1 NR_CLR=1|PS_nr_czl"
+  # (lane vkdirect 2026-11-14) graphics.pipeline = direct: depth through a D32 attachment (NR_ZDSV, as
+  # nr_d3d11.cpp's PS_nr_zd) and the direct immediates (NR_DIRECT, PS_nr_d / PS_nr_dzd)
+  "PS_nr|ps|nr_draw.hlsl|NR_ZDSV=1|PS_nr_zd"
+  "PS_nr|ps|nr_draw.hlsl|NR_DIRECT=1|PS_nr_d"
+  "PS_nr|ps|nr_draw.hlsl|NR_DIRECT=1 NR_ZDSV=1|PS_nr_dzd"
   # ray tracing (docs/RAYTRACING.md): the mesh pipeline with a world position and a ray-query shadow
   # term (SM 6.5, SPV_KHR_ray_query); used only with graphics.raytracing on a capable device
   "VS_nr|vs|nr_draw.hlsl|NR_RT=1|VS_nr_rt"
@@ -93,7 +99,9 @@ set(_rg_vk_entries
   "PS_nr|ps|nr_draw.hlsl|NR_RT=1|PS_nr_rt"
   "PS_nr|ps|nr_draw.hlsl|NR_RT=1 NR_ZROV=1|PS_nr_zrt"
   # (rtnext) the half-resolution GI pass (docs/RAYTRACING.md "RT12")
-  "CS_rtgi|cs|nr_draw.hlsl|NR_RT=1|CS_rtgi")
+  "CS_rtgi|cs|nr_draw.hlsl|NR_RT=1|CS_rtgi"
+  # (rt13c) the GI history's a-trous pass after a camera cut (docs/RAYTRACING.md "RT13b")
+  "CS_rtgif|cs|nr_draw.hlsl|NR_RT=1|CS_rtgif")
 set(_rg_vk_headers)
 foreach(e IN LISTS _rg_vk_entries)
   string(REPLACE "|" ";" _l "${e}")
@@ -130,7 +138,7 @@ foreach(e IN LISTS _rg_vk_entries)
             -fvk-b-shift 0 all -fvk-t-shift 16 all -fvk-s-shift 32 all -fvk-u-shift 48 all
             -Wno-ambig-lit-shift ${_extra} -O3 -T ${_stage}_${_sm} -E ${_entry} ${_defs} -Vn g_spv_${_name} -Fh ${_out}
             ${_rg_vk_src}/${_src}
-    DEPENDS ${_rg_vk_src}/${_src} ${_rg_vk_src}/gs_common.hlsli
+    DEPENDS ${_rg_vk_src}/${_src} ${_rg_vk_src}/gs_common.hlsli ${_rg_vk_src}/gs_store.hlsli ${_rg_vk_src}/nr_mesh.hlsli
     COMMENT "dxc -spirv ${_name}"
     VERBATIM)
   list(APPEND _rg_vk_headers ${_out})

@@ -32,10 +32,13 @@
 #else
 #include <dirent.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h> /* _NSGetExecutablePath */
+#endif
 #endif
 
 #include "nr_gs.h"      /* nr_gs_movie, nr_gs_fields */
-#include "nr_gsmem.h"
+#include "nr_texconv.h"
 
 #ifdef __clang__   /* (vendored headers' -Wextra noise; clang reports some at the end of the file) */
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
@@ -90,6 +93,9 @@ static std::string tex_root()
 #ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)sizeof buf);
     if (!n || n >= sizeof buf) return "textures";
+#elif defined(__APPLE__)
+    uint32_t n = (uint32_t)sizeof buf; /* macOS (docs/MACOS.md) */
+    if (_NSGetExecutablePath(buf, &n) != 0) return "textures";
 #else
     ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) return "textures";
@@ -209,7 +215,7 @@ static const BlkTab *blk_tab(int psm)
     psm &= 63;
     if (!have[psm].load(std::memory_order_acquire)) {
         BlkTab &t = tab[psm];
-        int bpp = nr_psm_bpp(psm);
+        int bpp = nr_tc_bpp(psm);
         uint32_t bwk = 8, bhk = 8;
         if (psm == CT16 || psm == CT16S) { bwk = 16; bhk = 8; }
         else if (psm == T8) { bwk = 16; bhk = 16; }
@@ -219,7 +225,7 @@ static const BlkTab *blk_tab(int psm)
         for (uint32_t y = 0; y < bhk; y++)
             for (uint32_t x = 0; x < bwk; x++) {
                 uint32_t w, m, sh;
-                nr_px_word(psm, 0, 4, x, y, &w, &m, &sh);
+                nr_tc_word(psm, 0, 4, x, y, &w, &m, &sh);
                 t.word[y * bwk + x] = (uint8_t)(w & 63u);
                 t.shift[y * bwk + x] = (uint8_t)sh;
                 t.mask = m >> sh;
@@ -538,6 +544,7 @@ struct Entry {
 /* per decoded texture (dec_key: the registers, the content keys and the CLUT) */
 struct KEnt {
     int named = 0;             /* 1 named, -1 cannot be named (unknown blocks / format) */
+    uint16_t tries = 0;        /* (integ9) owner-keyed and not nameable yet: draws that tried again */
     bool dump_wait = false;    /* named while a movie played (dump mode 1): dumped at a later draw outside one */
     Name name;
     Entry *rep = NULL;
@@ -578,8 +585,11 @@ struct DumpJob {
 static void decode_blocks(const DumpJob &j, std::vector<uint32_t> &out, int *W, int *H);
 struct State {
     int dump = 0, replace = 0;
-    std::vector<uint8_t> mem;      /* the shadow: GS local memory as the transfers wrote it */
+    /* (gsm stage C) the shadow, sparse: per 256-byte block its bytes as the transfers wrote them (NULL: zeros, or a
+     * block an upload covers whole: g_blk_ref); no 4 MB copy of local memory */
+    std::vector<uint8_t *> blk;
     std::vector<uint8_t> known;    /* per 256-byte block: 1 = the shadow holds it */
+    uint64_t blk_n = 0, blk_max = 0, n_dev_blocks = 0;   /* blocks allocated now / at most; blocks read from the store */
     std::string root;              /* textures/<serial> */
     std::unordered_map<Name, Pack, NameHash> pack;
     std::unordered_map<std::string, std::string> alias;   /* rg-aliases.txt: name -> file */
@@ -598,7 +608,6 @@ struct State {
     size_t up_budget = 0;               /* backends' upload bytes per frame (0: whole images at once) */
     int readback = 1;                   /* $RG_TEXREP_READBACK: 0 none, 1 blocks a local copy wrote, 2 all */
     uint8_t why[16384] = {};            /* an unknown block: 1 a target write-back, 2 a local copy */
-    std::vector<uint8_t> rb;            /* (the mirror read's buffer) */
     uint64_t n_readback = 0, n_readback_blocks = 0;
     double t_readback = 0;
     std::atomic<int> ndone{ 0 };
@@ -621,6 +630,29 @@ struct State {
     int log = 0;   /* $RG_TEXREP_LOG=1: one line per loaded replacement */
 };
 static State *S;
+static const uint8_t g_zero_blk[256] = {};
+static inline const uint8_t *blk_rd(uint32_t b) { const uint8_t *q = S->blk[b & 16383u]; return q ? q : g_zero_blk; }
+static inline uint8_t *blk_wr(uint32_t b)
+{
+    uint8_t *&q = S->blk[b & 16383u];
+    if (!q) {
+        q = (uint8_t *)calloc(1, 256);
+        if (!q) abort();
+        if (++S->blk_n > S->blk_max) S->blk_max = S->blk_n;
+    }
+    return q;
+}
+static inline void blk_free(uint32_t b)
+{
+    uint8_t *&q = S->blk[b & 16383u];
+    if (!q) return;
+    free(q);
+    q = NULL;
+    S->blk_n--;
+}
+/* word w (byte address / 4) of the shadow */
+static inline uint32_t sw_get(uint32_t w) { return ((const uint32_t *)blk_rd(w >> 6))[w & 63u]; }
+static inline uint32_t &sw_ref(uint32_t w) { return ((uint32_t *)blk_wr(w >> 6))[w & 63u]; }
 
 static double now_s()
 {
@@ -773,7 +805,6 @@ static void shadow_write(const gs_mem_rect &rc, int psm, const uint8_t *data, ui
 {
     const BlkTab *bt = blk_tab(psm);
     const uint32_t bwk = bt->bwk, bhk = bt->bhk, msk = bt->mask;
-    uint32_t *mw = (uint32_t *)S->mem.data();
     if (cx1 > rc.w) cx1 = rc.w;
     for (uint32_t py = cy0; py < cy1; py++) {
         uint32_t i = py * rc.w + cx0;
@@ -783,7 +814,7 @@ static void shadow_write(const gs_mem_rect &rc, int psm, const uint8_t *data, ui
         for (uint32_t px = cx0; px < cx1 && i < npx; px++, i++) {
             uint32_t x = (rc.x + px) & 2047u, bxk = x / bwk;
             if (bxk != bx_last) {
-                base = (nr_px_addr(psm, rc.bp, rc.bw ? rc.bw : 1, x & ~(bwk - 1), y & ~(bhk - 1), NULL) >> 2) & 0xFFFC0u;
+                base = (nr_tc_addr(psm, rc.bp, rc.bw ? rc.bw : 1, x & ~(bwk - 1), y & ~(bhk - 1), NULL) >> 2) & 0xFFFC0u;
                 bx_last = bxk;
             }
             uint32_t e = x & (bwk - 1), w = base + wrow[e], v;
@@ -793,14 +824,15 @@ static void shadow_write(const gs_mem_rect &rc, int psm, const uint8_t *data, ui
             else if (BPP == 8) v = data[i];
             else v = (data[i >> 1] >> ((i & 1) * 4)) & 15u;
             uint32_t sh = srow[e], m = msk << sh;
-            mw[w] = (mw[w] & ~m) | ((v << sh) & m);
+            uint32_t &mv = sw_ref(w);
+            mv = (mv & ~m) | ((v << sh) & m);
         }
     }
 }
 static void shadow_write_any(const gs_mem_rect &rc, const uint8_t *data, uint32_t npx, uint32_t cx0, uint32_t cy0,
                              uint32_t cx1, uint32_t cy1)
 {
-    switch (nr_psm_bpp(rc.psm)) {
+    switch (nr_tc_bpp(rc.psm)) {
     case 32: shadow_write<32>(rc, rc.psm, data, npx, cx0, cy0, cx1, cy1); break;
     case 24: shadow_write<24>(rc, rc.psm, data, npx, cx0, cy0, cx1, cy1); break;
     case 16: shadow_write<16>(rc, rc.psm, data, npx, cx0, cy0, cx1, cy1); break;
@@ -859,21 +891,46 @@ static void materialize_all()
 static inline uint32_t rd(int psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
 {
     uint32_t w, m, sh;
-    nr_px_word(psm, bp, bw, x, y, &w, &m, &sh);
-    return (((const uint32_t *)S->mem.data())[w] & m) >> sh;
+    nr_tc_word(psm, bp, bw, x, y, &w, &m, &sh);
+    return (sw_get(w) & m) >> sh;
 }
 /* every block the w x h texture at (bp, bw, psm) touches is in the shadow */
 /* the device's mirror read (nr_texrep_set_reader): blocks the GPU wrote, read back once when a
  * texture over them is named (PCSX2 names such textures from its memory too) */
-static int (*g_reader)(void *user, const uint32_t *runs, int nruns, uint8_t *vram);
+static int (*g_reader)(void *user, const uint32_t *runs, int nruns, uint8_t *out);   /* (out: the runs packed) */
 static void *g_reader_user;
+/* (gsm stage C) blocks bl (sorted, unique) read from the store into the shadow: known */
+static bool blk_fetch(const std::vector<uint32_t> &bl)
+{
+    if (bl.empty()) return true;
+    if (!g_reader) return false;
+    double t0 = now_s();
+    std::vector<uint32_t> runs;   /* (byte offset, length) pairs of consecutive blocks */
+    for (uint32_t b : bl) {
+        if (!runs.empty() && runs[runs.size() - 2] + runs.back() == b * 256u) runs.back() += 256u;
+        else { runs.push_back(b * 256u); runs.push_back(256u); }
+    }
+    std::vector<uint8_t> got(bl.size() * 256u);
+    bool ok = g_reader(g_reader_user, runs.data(), (int)(runs.size() / 2), got.data()) != 0;
+    if (ok)
+        for (size_t i = 0; i < bl.size(); i++) {
+            const uint32_t b = bl[i];
+            blk_drop(b);
+            memcpy(blk_wr(b), got.data() + i * 256u, 256);
+            S->known[b] = 1;
+        }
+    S->n_readback++;
+    S->n_readback_blocks += bl.size();
+    S->t_readback += now_s() - t0;
+    return ok;
+}
 static bool tex_known(int psm, uint32_t bp, uint32_t bw, int w, int h)
 {
     const BlkTab *bt = blk_tab(psm);
     std::vector<uint32_t> miss;
     for (int y = 0; y < h; y += (int)bt->bhk)
         for (int x = 0; x < w; x += (int)bt->bwk) {
-            uint32_t a = nr_px_addr(psm, bp, bw, (uint32_t)x, (uint32_t)y, NULL), b = (a >> 8) & 16383u;
+            uint32_t a = nr_tc_addr(psm, bp, bw, (uint32_t)x, (uint32_t)y, NULL), b = (a >> 8) & 16383u;
             if (!S->known[b]) {
                 if (S->readback < 2 && S->why[b] != 2) return false;   /* (a render result: no stable name) */
                 miss.push_back(b);
@@ -883,26 +940,9 @@ static bool tex_known(int psm, uint32_t bp, uint32_t bw, int w, int h)
         }
     if (miss.empty()) return true;
     if (!g_reader || !S->readback) return false;
-    double t0 = now_s();
     std::sort(miss.begin(), miss.end());
     miss.erase(std::unique(miss.begin(), miss.end()), miss.end());
-    std::vector<uint32_t> runs;   /* (byte offset, length) pairs of consecutive blocks */
-    for (uint32_t b : miss) {
-        if (!runs.empty() && runs[runs.size() - 2] + runs.back() == b * 256u) runs.back() += 256u;
-        else { runs.push_back(b * 256u); runs.push_back(256u); }
-    }
-    if (S->rb.empty()) S->rb.assign(4u << 20, 0);
-    bool ok = g_reader(g_reader_user, runs.data(), (int)(runs.size() / 2), S->rb.data()) != 0;
-    if (ok)
-        for (uint32_t b : miss) {
-            blk_drop(b);
-            memcpy(S->mem.data() + (size_t)b * 256u, S->rb.data() + (size_t)b * 256u, 256);
-            S->known[b] = 1;
-        }
-    S->n_readback++;
-    S->n_readback_blocks += miss.size();
-    S->t_readback += now_s() - t0;
-    return ok;
+    return blk_fetch(miss);
 }
 /* GS colour -> RGBA8 (GS alpha), TEXA for 24 / 16 bits */
 static inline uint32_t c16(uint32_t v, uint64_t texa)
@@ -948,13 +988,13 @@ static uint64_t data_hash(int psm, uint32_t bp, uint32_t bw, int w, int h, int v
         XXH3_64bits_reset(&st);
         for (int by = 0; by < nby; by++)
             for (int bx = 0; bx < nbx; bx++) {
-                uint32_t a = nr_px_addr(psm, bp, bw, (uint32_t)bx * bt->bwk, (uint32_t)by * bt->bhk, NULL) & ~255u & 0x3FFFFFu;
-                XXH3_64bits_update(&st, S->mem.data() + a, 256);
+                uint32_t a = nr_tc_addr(psm, bp, bw, (uint32_t)bx * bt->bwk, (uint32_t)by * bt->bhk, NULL) & ~255u & 0x3FFFFFu;
+                XXH3_64bits_update(&st, blk_rd(a >> 8), 256);
             }
         return XXH3_64bits_digest(&st);
     }
     std::vector<uint8_t> buf;
-    int bpp = nr_psm_bpp(psm);
+    int bpp = nr_tc_bpp(psm);
     {
         /* the texels row by row at their storage size (4-bit: two per byte, low nibble first) */
         size_t rowb = ((size_t)w * (bpp == 24 ? 32 : bpp) + 7) / 8;
@@ -1026,8 +1066,8 @@ static void tex_blocks(uint64_t tex0, std::vector<uint8_t> &out)
     out.resize((size_t)nbx * nby * 256);
     for (int by = 0; by < nby; by++)
         for (int bx = 0; bx < nbx; bx++) {
-            uint32_t a = nr_px_addr(psm, bp, bw, (uint32_t)bx * bt->bwk, (uint32_t)by * bt->bhk, NULL) & ~255u & 0x3FFFFFu;
-            memcpy(out.data() + ((size_t)by * nbx + bx) * 256, S->mem.data() + a, 256);
+            uint32_t a = nr_tc_addr(psm, bp, bw, (uint32_t)bx * bt->bwk, (uint32_t)by * bt->bhk, NULL) & ~255u & 0x3FFFFFu;
+            memcpy(out.data() + ((size_t)by * nbx + bx) * 256, blk_rd(a >> 8), 256);
         }
 }
 /* the texture as RGBA8 (GS alpha) for a dump, from its blocks in raster order (the bytes the
@@ -1080,7 +1120,7 @@ static void raw_dump(const std::string &path, uint64_t tex0, uint64_t texa, cons
     std::vector<uint8_t> pg(512, 0);
     const BlkTab *bt = blk_tab(psm);
     for (int y = 0; y < h; y += (int)bt->bhk)
-        for (int x = 0; x < w; x += (int)bt->bwk) pg[(nr_px_addr(psm, bp, bw, (uint32_t)x, (uint32_t)y, NULL) >> 13) & 511u] = 1;
+        for (int x = 0; x < w; x += (int)bt->bwk) pg[(nr_tc_addr(psm, bp, bw, (uint32_t)x, (uint32_t)y, NULL) >> 13) & 511u] = 1;
     uint32_t np = 0;
     for (uint8_t v : pg) np += v;
     fwrite("RGTX", 1, 4, f);
@@ -1093,7 +1133,7 @@ static void raw_dump(const std::string &path, uint64_t tex0, uint64_t texa, cons
         if (pg[p]) {
             for (uint32_t b = p * 32u; b < p * 32u + 32u; b++) blk_materialize(b);
             fwrite(&p, 4, 1, f);
-            fwrite(S->mem.data() + (size_t)p * 8192u, 1, 8192, f);
+            for (uint32_t b = p * 32u; b < p * 32u + 32u; b++) fwrite(blk_rd(b), 1, 256, f);
         }
     fclose(f);
 }
@@ -1174,9 +1214,9 @@ static void release_reps()
 static void free_shadow()
 {
     for (uint32_t b = 0; b < 16384; b++) blk_drop(b);
-    std::vector<uint8_t>().swap(S->mem);
+    for (uint32_t b = 0; b < (uint32_t)S->blk.size(); b++) blk_free(b);
+    std::vector<uint8_t *>().swap(S->blk);
     std::vector<uint8_t>().swap(S->known);
-    std::vector<uint8_t>().swap(S->rb);
 }
 
 /* one texture's dump (dump mode): queued for the dump threads unless written before */
@@ -1243,10 +1283,10 @@ int nr_texrep_config(int dump, int replace)
     /* dump turned on: textures named before (replacement only / an earlier dump session) are
      * looked at again (a texture is dumped when it is named) */
     if (dump && !S->dump) S->ents.clear();
-    if ((dump || replace) && S->mem.empty()) {
-        S->mem.assign(4u << 20, 0);
+    if ((dump || replace) && S->blk.empty()) {
+        S->blk.assign(16384, NULL);
         S->known.assign(16384, 1);   /* (never written = zero, as on the PS2 at power-on; GPU writes unknown) */
-        fresh = 1;
+        fresh = 1;   /* (the caller marks every block the device's: nr_texrep_reload) */
     }
     if (replace && !S->replace) {
         index_pack();
@@ -1263,9 +1303,9 @@ int nr_texrep_config(int dump, int replace)
 
 void nr_texrep_xfer(const gs_mem_rect *rc0, const uint8_t *data, uint32_t npx)
 {
-    if (!S || S->mem.empty()) return;
+    if (!S || S->blk.empty()) return;
     gs_mem_rect rc = *rc0;
-    int psm = rc.psm, bpp = nr_psm_bpp(psm);
+    int psm = rc.psm, bpp = nr_tc_bpp(psm);
     if (!bpp || !rc.w || !rc.h || !npx) return;
     if (!rc.bw) rc.bw = 1;
     if ((uint64_t)npx > (uint64_t)rc.w * rc.h) npx = rc.w * rc.h;
@@ -1278,7 +1318,7 @@ void nr_texrep_xfer(const gs_mem_rect *rc0, const uint8_t *data, uint32_t npx)
     Xf *x = NULL;
     for (uint32_t yb = rc.y & ~(bhk - 1); yb < rc.y + rows; yb += bhk)
         for (uint32_t xb = rc.x & ~(bwk - 1); xb < rc.x + rc.w; xb += bwk) {
-            uint32_t b = (nr_px_addr(psm, rc.bp, rc.bw, xb & 2047u, yb & 2047u, NULL) >> 8) & 16383u;
+            uint32_t b = (nr_tc_addr(psm, rc.bp, rc.bw, xb & 2047u, yb & 2047u, NULL) >> 8) & 16383u;
             S->known[b] = 1;
             bool full = fullfmt && xb >= rc.x && xb + bwk <= rc.x + rc.w && yb >= rc.y && yb + bhk <= rc.y + full_rows;
             if (!full) {
@@ -1321,7 +1361,7 @@ void nr_texrep_gpu_write(uint32_t bp, uint32_t bw, int psm, int x0, int y0, int 
     if (bw == 0) bw = 1;
     for (int by = y0 / bhk; by <= (y1 - 1) / bhk && y1 > y0; by++)
         for (int bx = x0 / bwk; bx <= (x1 - 1) / bwk && x1 > x0; bx++) {
-            uint32_t b = (nr_px_addr(psm, bp, bw, (uint32_t)(bx * bwk), (uint32_t)(by * bhk), NULL) >> 8) & 16383u;
+            uint32_t b = (nr_tc_addr(psm, bp, bw, (uint32_t)(bx * bwk), (uint32_t)(by * bhk), NULL) >> 8) & 16383u;
             S->known[b] = 0;
             S->why[b] = copy ? 2 : 1;
             blk_drop(b);
@@ -1330,35 +1370,35 @@ void nr_texrep_gpu_write(uint32_t bp, uint32_t bw, int psm, int x0, int y0, int 
 
 int nr_texrep_copy(const gs_mem_rect *s, uint32_t dbp, uint32_t dbw, int dpsm, uint32_t dx, uint32_t dy)
 {
-    if (!S || S->mem.empty() || !s->w || !s->h) return 0;
+    if (!S || S->blk.empty() || !s->w || !s->h) return 0;
     int spsm = s->psm;
-    if (!known_psm(spsm) || !known_psm(dpsm) || nr_psm_bpp(spsm) != nr_psm_bpp(dpsm)) return 0;
+    if (!known_psm(spsm) || !known_psm(dpsm) || nr_tc_bpp(spsm) != nr_tc_bpp(dpsm)) return 0;
     uint32_t sbw = s->bw ? s->bw : 1;
     if (!dbw) dbw = 1;
     double t0 = now_s();
-    uint32_t *mw = (uint32_t *)S->mem.data();
     /* the source as the shadow holds it (every block known), then the destination written pixel
      * by pixel (the GS's own addressing, 2048 wrap); a destination block wholly written is known */
     std::vector<uint32_t> px((size_t)s->w * s->h);
     for (uint32_t y = 0; y < s->h; y++)
         for (uint32_t x = 0; x < s->w; x++) {
             uint32_t w, m, sh;
-            nr_px_word(spsm, s->bp, sbw, (s->x + x) & 2047u, (s->y + y) & 2047u, &w, &m, &sh);
+            nr_tc_word(spsm, s->bp, sbw, (s->x + x) & 2047u, (s->y + y) & 2047u, &w, &m, &sh);
             uint32_t b = (w >> 6) & 16383u;
             if (!S->known[b]) { S->t_xfer += now_s() - t0; return 0; }
             blk_materialize(b);
-            px[(size_t)y * s->w + x] = (mw[w] & m) >> sh;
+            px[(size_t)y * s->w + x] = (sw_get(w) & m) >> sh;
         }
     static uint16_t cnt[16384];
     std::vector<uint32_t> touched;
     for (uint32_t y = 0; y < s->h; y++)
         for (uint32_t x = 0; x < s->w; x++) {
             uint32_t w, m, sh;
-            nr_px_word(dpsm, dbp, dbw, (dx + x) & 2047u, (dy + y) & 2047u, &w, &m, &sh);
+            nr_tc_word(dpsm, dbp, dbw, (dx + x) & 2047u, (dy + y) & 2047u, &w, &m, &sh);
             uint32_t b = (w >> 6) & 16383u;
             if (!cnt[b]) { touched.push_back(b); blk_materialize(b); }
             cnt[b]++;
-            mw[w] = (mw[w] & ~m) | ((px[(size_t)y * s->w + x] << sh) & m);
+            uint32_t &mv = sw_ref(w);
+            mv = (mv & ~m) | ((px[(size_t)y * s->w + x] << sh) & m);
         }
     const BlkTab *bt = blk_tab(dpsm);
     for (uint32_t b : touched) {
@@ -1372,28 +1412,75 @@ int nr_texrep_copy(const gs_mem_rect *s, uint32_t dbp, uint32_t dbw, int dpsm, u
 
 void nr_texrep_load_all(const uint8_t *vram)
 {
-    if (!S || S->mem.empty()) return;
-    for (uint32_t b = 0; b < 16384; b++) blk_drop(b);
-    memcpy(S->mem.data(), vram, 4u << 20);
+    if (!S || S->blk.empty()) return;
+    for (uint32_t b = 0; b < 16384; b++) {
+        blk_drop(b);
+        blk_free(b);
+        for (uint32_t k = 0; k < 256; k++)
+            if (vram[(size_t)b * 256u + k]) { memcpy(blk_wr(b), vram + (size_t)b * 256u, 256); break; }
+    }
+    memset(S->known.data(), 1, S->known.size());
+}
+void nr_texrep_reload(void)
+{
+    if (!S || S->blk.empty() || !g_reader) return;
+    /* (gsm stage C) local memory through the reader, 64 KB at a time (no 4 MB copy): blocks that are not all zero kept */
+    std::vector<uint8_t> c(65536);
+    for (uint32_t a = 0; a < (4u << 20); a += 65536u) {
+        const uint32_t run[2] = { a, 65536u };
+        if (!g_reader(g_reader_user, run, 1, c.data())) memset(c.data(), 0, c.size());
+        for (uint32_t k = 0; k < 256; k++) {
+            const uint32_t b = a / 256u + k;
+            blk_drop(b);
+            blk_free(b);
+            const uint8_t *q = c.data() + (size_t)k * 256u;
+            for (uint32_t i = 0; i < 256; i++)
+                if (q[i]) { memcpy(blk_wr(b), q, 256); S->n_dev_blocks++; break; }
+        }
+    }
     memset(S->known.data(), 1, S->known.size());
 }
 
-int nr_texrep_name(uint64_t tex0, uint64_t texa, const uint16_t *clut, char *out, size_t n)
+/* (emurt tex) the names keep their definition: the texture reference as the numbers the names were made of (HD packs
+ * name their files by them) */
+static int tr_log2(uint32_t v) { int l = 0; while (l < 15 && (1u << l) < v) l++; return l; }
+static uint64_t tr_tex0(const nr_texref *t)
 {
+    return (uint64_t)(t->base & 0x3FFFu) | ((uint64_t)(((uint32_t)t->stride >> 6) & 0x3Fu) << 14) |
+           ((uint64_t)(nr_tf_to_game(t->fmt) & 0x3Fu) << 20) | ((uint64_t)tr_log2(t->w) << 26) | ((uint64_t)tr_log2(t->h) << 30) |
+           ((uint64_t)(t->pal.base & 0x3FFFu) << 37) | ((uint64_t)(nr_tf_to_game(t->pal.fmt) & 0xFu) << 51) |
+           ((uint64_t)(t->pal.layout & 1u) << 55) | ((uint64_t)(t->pal.offset & 0x1Fu) << 56);
+}
+static uint64_t tr_texa(const nr_texalpha *a)
+{
+    return a ? (uint64_t)a->alpha0 | ((uint64_t)(a->black_clear & 1u) << 15) | ((uint64_t)a->alpha1 << 32) : 0;
+}
+int nr_texrep_name(const nr_texref *tex, const nr_texalpha *ta, const uint16_t *clut, char *out, size_t n)
+{
+    const uint64_t tex0 = tr_tex0(tex), texa = tr_texa(ta);
     Name nm;
-    if (!S || S->mem.empty() || !make_name(tex0, texa, clut, &nm)) return 0;
+    if (!S || S->blk.empty() || !make_name(tex0, texa, clut, &nm)) return 0;
     snprintf(out, n, "%s", name_str(nm).c_str());
     return 1;
 }
 
-const NrRepImg *nr_texrep_draw(const uint32_t key[8], uint64_t tex0, uint64_t texa, const uint16_t *clut, int clut_known)
+const NrRepImg *nr_texrep_draw(const uint32_t key[8], const nr_texref *tex, const nr_texalpha *ta, const uint16_t *clut, int clut_known)
 {
+    const uint64_t tex0 = tr_tex0(tex), texa = tr_texa(ta);
     if (!S || !(S->dump || S->replace)) return NULL;
     collect();
     K7 k;
     memcpy(k.v, key, sizeof k.v);
     KEnt &ke = S->ents[k];
     double t = now_s();
+    /* (integ9 2026-11-15) an owner key (key[7] bit 0, nr_dev.cpp tx_resolve) names the uploads, not the pages'
+     * state: the same key comes back every frame, and the shadow may know the blocks at a later draw (the
+     * next non-elided upload shadows them again).  Page keys keep the one decision. */
+    if (ke.named == -1 && (key[7] & 1u) && ke.tries < 2000) {
+        ke.tries++;
+        ke.named = 0;
+        S->n_unnamed--;
+    }
     if (!ke.named) {
         KEnt &e = ke;
         struct Tm { double t0; ~Tm() { S->t_name += now_s() - t0; } } tm_{ now_s() };
@@ -1456,7 +1543,7 @@ const NrRepImg *nr_texrep_draw(const uint32_t key[8], uint64_t tex0, uint64_t te
     return e.img ? &e.img->rep : NULL;
 }
 
-void nr_texrep_set_reader(int (*fn)(void *user, const uint32_t *runs, int nruns, uint8_t *vram), void *user)
+void nr_texrep_set_reader(int (*fn)(void *user, const uint32_t *runs, int nruns, uint8_t *out), void *user)
 {
     g_reader = fn;
     g_reader_user = user;
@@ -1538,6 +1625,8 @@ void nr_texrep_stats(FILE *f)
             (unsigned long long)S->n_toggles, S->t_xfer, S->t_name, (unsigned long long)S->n_readback,
             (unsigned long long)S->n_readback_blocks, S->t_readback, (unsigned long long)S->up_frames, S->up_mb, S->up_ms, S->up_max_ms,
             S->up_max_mb, (double)S->up_budget / 1048576.0, pct(0.50), pct(0.95), pct(0.99), over4);
+    fprintf(f, "texture replacement: shadow blocks (256 B) %llu now, %llu at most; %llu non-zero blocks taken from the store at mode-on / state loads (gsm stage C)%s",
+            (unsigned long long)S->blk_n, (unsigned long long)S->blk_max, (unsigned long long)S->n_dev_blocks, "\n");
 }
 
 } /* extern "C" */

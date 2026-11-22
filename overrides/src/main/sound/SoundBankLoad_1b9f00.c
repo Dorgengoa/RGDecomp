@@ -3,7 +3,8 @@
  *      sequence of the pack to the native engine (rg_audio_game_seq copies it) instead
  *      of IOP heap + SIF DMA + an SK register block; the slot keeps no IOP address
  *      (a28[j] = 0, so the release path frees nothing on the IOP) and the engine's id in
- *      a2C[j] as before.  hle: the original; compare: both, ids checked. */
+ *      a2C[j] as before.  (emufinal av, R18) the IOP heap + SIF DMA + SK block branch
+ *      (RG_AUDIO=hle/compare) is gone. */
 /* rgp:protos */
 #define RGP_SELF_GetChan 1
 #define RGP_SELF_GetSlot 1
@@ -221,17 +222,8 @@ s32 SoundBankLoad_1b9f00(s32 ch, void *def, Heap *heap)
             slot->a24[j] = 0;
             slot->a28[j] = 0;
             slot->a2C[j] = -1;
-            if (*pa != 0 && B[(u32)j] > 0 && rg_audio_mode() == RG_AUDIO_NATIVE) {
+            if (*pa != 0 && B[(u32)j] > 0) {
                 slot->a2C[j] = rg_audio_game_seq((const void *)*pa, (unsigned)B[(u32)j]);
-            } else if (*pa != 0 && B[(u32)j] > 0) {
-                slot->a28[j] = IopHeapAllocLocked_1c22d0(B[(u32)j] + 4);
-                if (slot->a28[j] != 0) {
-                    SifDmaSendSync_1c21e0(*pa, (slot->a28[j] + 3) & ~3, *(pb = &B[j]));
-                    slot->a2C[j] = SoundSendCmd_1b6cc0(3, 3, -1, (slot->a28[j] + 3) & ~3, *pb);
-                    if (rg_audio_mode() == RG_AUDIO_COMPARE) {
-                        rg_audio_game_compare(3, slot->a2C[j], rg_audio_game_seq((const void *)*pa, (unsigned)*pb));
-                    }
-                }
             }
             slot->a24[(u32)j] = ((s32)MemStackStrDup_14cff0(C[(u32)j], heap));
         }

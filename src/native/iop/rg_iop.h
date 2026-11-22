@@ -83,6 +83,24 @@ int rg_iop_census_write(FILE *f);
  * $RG_IOP_CENSUS file.  quiet: only write the file. */
 void rg_iop_report(int quiet);
 
+/* RG_IOP_NATIVE_ONLY_CONSTANTS (emufinal av r3, R15): a native-only build has no IOP / SIF HLE, so
+ * there is no mode to switch and nothing for the HLE census to count: rg_iop.c compiles to nothing
+ * there and the names below are constants / no-ops (the run-time switch, RG_IOP_CENSUS, RG_IOP_ASSERT
+ * and the "rg_iop: mode ..." shutdown line exist only in builds with the oracle compiled in).  The
+ * native host file service (rg_iop_fio.h) is unchanged. */
+#if !RG_IOP_ORACLE
+#define rg_iop_mode() RG_IOP_MODE_NATIVE
+#define rg_iop_requested_mode() RG_IOP_MODE_NATIVE
+#define rg_iop_set_mode(mode) ((void)(mode))
+#define rg_iop_count_api(name, id) ((void)(name), (void)(id))
+#define rg_iop_count_hle(name, id) ((void)(name), (void)(id))
+#define rg_iop_unconverted(name, id) ((void)(name), (void)(id))
+#define rg_iop_unconverted_total() ((uint64_t)0)
+#define rg_iop_hle_total() ((uint64_t)0)
+#define rg_iop_hle_total_native() ((uint64_t)0)
+#define rg_iop_report(quiet) ((void)(quiet))
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -221,11 +221,44 @@ struct GpuNrDraw {
      * with this RGBA8 mip chain (any size, same normalised coordinates) instead of the decoded
      * texture; the backend caches it by rep->id */
     const struct NrRepImg *rep;
+    /* graphics.pipeline = direct (lane direct 2026-11-13, docs/NATIVE-RENDER.md "Direct pipeline"): an
+     * immediate draw through the conventional pipeline only (colour attachment + fixed-function blend,
+     * depth attachment, alpha test by discard; never crov).  The shader (PS_nr_d / PS_nr_dzd) outputs
+     * the premultiplied source term and the factor F = C / 128 (SV_Target1); cb row 1.x holds its
+     * flags (nr_draw.hlsl DR_*; bit 8 = the alpha-fail draw).  Blend: result = S (op) Cd * d_dst.
+     * A backend without the direct shaders ignores these fields (the plain output-merger path).
+     *   d_dst: 0 zero, 1 one, 2 F, 3 1 - F, 4 Ad (x 255/128 not available: Ad / 255), 5 1 - Ad
+     *   d_op:  0 S + Cd*k, 1 Cd*k - S, 2 S - Cd*k
+     *   d_src: 0 one, 1 Ad / 255 (S x dest alpha), 2 1 - Ad / 255, 3 Cd (S x dest colour)
+     *   d_dst_sw / d_op_sw: the same for runs with A and B swapped (GpuNrDraw.runs)
+     *   d_pass2: a second draw of the same vertices with cb row 1.x = d_fl2, blend d_dst2 / d_op2,
+     *            depth write d_zwrite2 and colour mask d_cmask2 (AFAIL: the pixels failing the alpha
+     *            test; blend factor above 1: the pixels with As > 0x80)
+     *   d_twice: the draw is made twice (blend factor Ad on a GS alpha scale of 0x80 = 1: Ad / 255
+     *            twice = Ad / 128) */
+    int direct;
+    int d_dst, d_op, d_src, d_dst_sw, d_op_sw;
+    int d_pass2, d_zwrite2, d_dst2, d_op2;
+    uint32_t d_cmask2, d_fl2;
+    int d_twice;
+    /* (lane vkdirect 2026-11-14) graphics.pipeline = direct is in force for this draw's frame (every
+     * draw, meshes too; `direct` above is set only for the immediates the direct shaders draw).  The
+     * Vulkan backend keeps depth targets as real depth attachments (D32) while it is set: no ordered
+     * depth view.  D3D11 does not read it (its depth twin serves both modes) */
+    int direct_mode;
 };
 
 /* GpuBackend::prof_tag categories (interpolated passes, nr_iprec.cpp) */
 enum GpuProfTag { GPT_GAME = 0, GPT_SAVE, GPT_PRE, GPT_CREATE, GPT_CLEAR, GPT_LOAD, GPT_COPY, GPT_REINT, GPT_MESH, GPT_IM,
                   GPT_RESTORE, GPT_COMPOSE_PASS, GPT_COMPOSE, GPT_N };
+
+/* (gsm stage B) GPU_GS_IMAGE: the backend keeps the 4 MB GS local-memory image (the GS-model renderer, src/gpu
+ * gpu_core.cpp: the oracle's).  The native-only device (RG_NATIVE_ONLY) has none: its store is GpuBackend::store_* */
+#if defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY
+#define GPU_GS_IMAGE 0
+#else
+#define GPU_GS_IMAGE 1
+#endif
 
 class GpuBackend {
 public:
@@ -238,7 +271,10 @@ public:
     /* depth targets are tested and written through an ordered view in the
      * pixel shader (no DSV): any depth test is allowed with GpuDraw.rov */
     virtual bool zrov() const { return false; }
-    /* ---- the 4 MB local-memory mirror ---- */
+    /* graphics.pipeline = direct (GpuNrDraw.direct) is drawn by this backend (else the mode stays exact) */
+    virtual bool nr_direct_ok() const { return false; }
+#if GPU_GS_IMAGE
+    /* ---- the 4 MB local-memory mirror (the GS-model renderer only) ---- */
     virtual void mirror_upload(uint32_t off, uint32_t len, const uint8_t *src) = 0;
     /* copies [off, off+len) for every run into vram (the CPU copy) */
     virtual void mirror_download(const uint32_t *runs, int nruns, uint8_t *vram) = 0;
@@ -248,22 +284,89 @@ public:
      * false: the core downloads instead. */
     virtual bool can_merge() const { return false; }
     virtual void mirror_merge(uint32_t w0, uint32_t n, const uint32_t *dm) { (void)w0; (void)n; (void)dm; }
+#endif
+    /* ---- (gsm stage B) the native device's store (src/native/render/nr_texreg.h, shaders/gs_store.hlsli): one
+     * buffer holding the registry's tables and the writers' data, never an image of local memory ----
+     * store_grow: (re)make it cap bytes, contents kept; store_put: nruns byte ranges (dst, len, offset in blob);
+     * store_wb: target id's rect as stored values into the store at off (row-major, a word per pixel: a write-back
+     * writer's rows); store_copy: a local->local copy's source read through the store into rows at off (u as mem_copy);
+     * store_compose: block b's words from its writers into off; store_read: nw words from word w0 to the host (waits) */
+    virtual bool store_grow(uint32_t cap) { (void)cap; return false; }
+    virtual void store_put(const uint32_t *runs, uint32_t nruns, const uint8_t *blob, uint32_t nblob)
+    {
+        (void)runs; (void)nruns; (void)blob; (void)nblob;
+    }
+    /* (perf lane) prev (or NULL): a depth write-back's old values straight from the previous write-back's rows, (data
+     * offset, x0, y0, row width) (tr_rows_prev), instead of through the store's table (whose entries may be unsent) */
+    virtual bool store_wb(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r, uint32_t off, const uint32_t *prev)
+    {
+        (void)id; (void)bp; (void)bw; (void)psm; (void)r; (void)off; (void)prev;
+        return false;
+    }
+    virtual bool store_copy(const uint32_t u[3][4], uint32_t off) { (void)u; (void)off; return false; }
+    virtual void store_compose(uint32_t block, uint32_t off) { (void)block; (void)off; }
+    virtual bool store_read(uint32_t w0, uint32_t nw, uint32_t *out) { (void)w0; (void)nw; (void)out; return false; }
+    /* (gsm stage C) len bytes of the store buffer itself at off to the host (waits; a state save's writer data) */
+    virtual bool store_get(uint32_t off, uint32_t len, uint8_t *out) { (void)off; (void)len; (void)out; return false; }
+    /* the readers served from the store instead of the image: 1 target loads, 2 texture decodes, 4 palettes,
+     * 16 host reads and early copies, 32 display circuits without a target; store_pre(store_pre_user) runs before
+     * each such read (the device's tr_flush) */
+    enum { SR_LOAD = 1, SR_DECODE = 2, SR_PAL = 4, SR_HOST = 16, SR_DISP = 32 };
+    int store_rd = 0;
+    void (*store_pre)(void *) = 0;
+    void *store_pre_user = 0;
+    void spre() { if (store_pre) store_pre(store_pre_user); }
+    /* (perf lane) store_runs_dirty(runs, n): nonzero when one of the byte runs' blocks has a pending store write
+     * (nr_texreg tr_runs_dirty; set with store_pre); an early copy flushes (spre) only then.  Unset: always */
+    int (*store_runs_dirty)(const uint32_t *runs, int nruns) = 0;
+    void spre_runs(const uint32_t *runs, int nruns) { if (!store_runs_dirty || store_runs_dirty(runs, nruns)) spre(); }
+    /* the bytes of byte runs (offset, length) of GS local memory as the store's writers make them, into out at the
+     * same offsets (host reads, texture replacement); false: no store */
+    bool store_bytes(const uint32_t *runs, int nruns, uint8_t *out)
+    {
+        static uint32_t w[16384];
+        for (int i = 0; i < nruns; i++) {
+            uint32_t a = runs[2 * i] & ~3u;
+            const uint32_t e = (runs[2 * i] + runs[2 * i + 1] + 3u) & ~3u;
+            while (a < e) {
+                const uint32_t n = (e - a) / 4u < 16384u ? (e - a) / 4u : 16384u;
+                if (!store_read(a / 4u, n, w)) return false;
+                const uint32_t lo = a > runs[2 * i] ? a : runs[2 * i], hi = a + n * 4u < runs[2 * i] + runs[2 * i + 1] ? a + n * 4u : runs[2 * i] + runs[2 * i + 1];
+                for (uint32_t k = lo; k < hi; k++) out[k] = ((const uint8_t *)w)[k - a];
+                a += n * 4u;
+            }
+        }
+        return true;
+    }
     /* ---- render targets (native size; the backend applies the scale) ---- */
     virtual int rt_create(int depth, int w, int h) = 0;
     virtual void rt_resize(int id, int w, int h) = 0;   /* keeps contents */
     virtual void rt_destroy(int id) = 0;
     /* clear a target to 0 (colour) / far (depth); replay targets only */
     virtual void rt_clear(int id) { (void)id; }
-    /* mirror -> target, rectangle in native pixels */
+    /* local memory -> target, rectangle in native pixels (native-only device: read through the store) */
     virtual void rt_load(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) = 0;
-    /* target -> mirror */
+#if GPU_GS_IMAGE
+    /* target -> mirror (native-only device: store_wb) */
     virtual void rt_writeback(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) = 0;
+#endif
+    /* (cut10) texels -> colour target: rectangle r (native pixels) gets px (r | g << 8 | b << 16 | a << 24, rows of
+     * r.x1 - r.x0), each texel over its scale x scale sub-samples -- what rt_load writes from the mirror, without the
+     * mirror.  false: not supported (the caller loads from the mirror) */
+    virtual bool rt_load_px(int id, const GpuRect &r, const uint32_t *px) { (void)id; (void)r; (void)px; return false; }
     /* target -> target at the internal resolution: the native rect sr of src to (dx, dy) of
      * dst (same kind of target; false: not supported, the caller keeps the mirror's copy) */
     virtual bool rt_copy(int dst, int dx, int dy, int src, const GpuRect &sr)
     {
         (void)dst; (void)dx; (void)dy; (void)src; (void)sr;
         return false;
+    }
+    /* (fimage2) n copies src[i] rect sr[i] -> (dx[i], dy[i]) of dst whose destination rectangles do not overlap one another
+     * (the backend may issue them without ordering between them); false: one refused (the ones before it may be done) */
+    virtual bool rt_copy_batch(int dst, int n, const int *src, const GpuRect *sr, const int *dx, const int *dy)
+    {
+        for (int i = 0; i < n; i++) if (!rt_copy(dst, dx[i], dy[i], src[i], sr[i])) return false;
+        return true;
     }
     /* colour target -> colour target as another format over the same memory, at the internal
      * resolution (docs/NATIVE-RENDER.md checkpoint 12): sub-sample by sub-sample, src (stored
@@ -286,7 +389,8 @@ public:
     virtual void set_clut_part(const GpuClutCB &c, const uint8_t *own) { (void)own; set_clut(c); }
     virtual bool clut_load_gpu(const uint32_t u[3][4]) { (void)u; return false; }
     virtual bool clut_read(GpuClutCB *out) { (void)out; return false; }
-    /* local->local copy in the mirror (CS_l2l_read / _write; native-only device, checkpoint 10):
+#if GPU_GS_IMAGE
+    /* local->local copy in the mirror (CS_l2l_read / _write; checkpoint 10; native-only device: store_copy):
      * u = (sbp, sbw, spsm, sx) (sy, w, h, dbp) (dbw, dpsm, dx, dy) */
     virtual bool mem_copy(const uint32_t u[3][4]) { (void)u; return false; }
     /* host->local transfers into the mirror on the GPU (CS_xfer): their bytes (each transfer
@@ -298,7 +402,9 @@ public:
         (void)bytes; (void)nbytes; (void)desc; (void)ndesc; (void)npx;
         return false;
     }
+    /* the GS-exact draw (reads its texture from the mirror) */
     virtual void draw(const GpuDraw &d) = 0;
+#endif
     /* submit the queued commands to the GPU now (lets the GPU work while
      * the CPU goes on; nothing waits) */
     virtual void kick() = 0;
@@ -357,9 +463,14 @@ public:
     /* any thread: create the GPU copy of a native mesh ahead of its first draw (gpu.h
      * gpu_nr_mesh_prewarm) */
     virtual void nr_mesh_prewarm(const gpu_nr_mesh &m) { (void)m; }
+    /* (cut3d4) GS thread: drop the GPU copy of native mesh id (gpu.h gpu_nr_mesh_release); the
+     * counters: GPU copies alive, their vertex + index bytes, copies released by this call */
+    virtual void nr_mesh_release(uint32_t id) { (void)id; }
+    uint64_t n_nr_mesh_live = 0, n_nr_mesh_live_bytes = 0, n_nr_mesh_rel = 0;
     /* decoded-texture counters (gpu_stats.tex_decodes / tex_decode_hits) */
     uint64_t n_decodes = 0, n_decode_hits = 0;
     uint64_t n_nr_tex = 0, n_nr_mesh = 0, n_nr_blend_approx = 0, n_nr_mesh_pre = 0;
+    uint64_t n_nr_tex_look = 0;   /* (apicut3) decoded-texture cache lookups (nr_tex_get) */
     uint64_t n_rt_pool_hits = 0;   /* rt_create served from the target pool (no D3D allocation) */
 };
 

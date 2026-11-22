@@ -26,7 +26,7 @@ extern f32 D_0047D274;
 extern f32 D_0047D27C;
 
 void ProjectileOnMapHit_317bf0(void *arg0, void *arg1, int rgp_a2)
-{ RG_VU0_FRAME;
+{ 
     u8 sp70[0x10] __attribute__((aligned(16)));
     u8 sp60[0x10] __attribute__((aligned(16)));
     u8 sp50[0x10] __attribute__((aligned(16)));

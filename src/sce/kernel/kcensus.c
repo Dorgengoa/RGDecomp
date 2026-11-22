@@ -21,7 +21,6 @@
 #include "ps2k.h"
 #include "kcensus.h"
 
-#if RG_THREADS_ORACLE /* the whole recorder (RG_NATIVE_ONLY: compiled out) */
 
 int rg_kcensus_on;
 static FILE *g_f;
@@ -92,4 +91,3 @@ void rg_kcensus_flush(void)
     if (g_f)
         fflush(g_f);
 }
-#endif /* RG_THREADS_ORACLE */

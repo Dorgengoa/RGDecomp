@@ -323,6 +323,9 @@ int ps2k_enable_intc(int cause, int isr);
 int ps2k_disable_intc(int cause, int isr);
 int ps2k_enable_dmac(int ch, int isr);
 int ps2k_disable_dmac(int ch, int isr);
+/* rg-game's table (RG_NATIVE_ONLY): a VBlank phase function (0 = VBLANK_START, 1 = VBLANK_END) set
+ * directly, NULL clears it; 0 or PS2K_ERR (the phase has another function).  No id, no chain. */
+int rg_nk_vblank_phase(int phase, ps2k_handler_fn fn);
 /* DI / EI on the current context's EIE.  Return the previous EIE (1/0).
  * EI in thread context is a delivery point. */
 int ps2k_di(void);
@@ -360,6 +363,11 @@ uint64_t ps2k_usec_to_cycles(uint32_t usec);
 int      ps2k_hw_claims(uint32_t addr); /* 1 if ps2k models this register */
 uint32_t ps2k_hw_read32(uint32_t addr);
 void     ps2k_hw_write32(uint32_t addr, uint32_t value);
+/* the native table's frame line clock (the game's T0 as plain calls: rg_logic_time.c; rg-game has no
+ * register door, emufinal kern r4) */
+uint32_t rg_nk_line_count(void);
+void     rg_nk_line_set(uint32_t count);
+void     rg_nk_line_mode(uint32_t mode);
 #define PS2K_T0_COUNT   0x10000000u
 #define PS2K_T0_MODE    0x10000010u
 #define PS2K_T0_COMP    0x10000020u

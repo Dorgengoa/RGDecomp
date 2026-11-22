@@ -3,7 +3,7 @@
  *      block built in game memory (self->unk124) is mixed into the engine's port
  *      directly (rg_audio_game_pcm_mix) instead of SIF DMA to the IOP staging buffer +
  *      the 0x8090 mixer RPC, and the "IOP staging allocated" check no longer applies.
- *      hle: the original; compare: both (the HLE's result is used).
+ *      (emufinal av, R18) the SIF DMA + 0x8090 RPC branch (RG_AUDIO=hle/compare) is gone.
  *      P6 source volumes (docs/NATIVE-AUDIO.md "Source volumes"): before each block the
  *      engine is told which stream file the port plays (the stream manager channel whose
  *      slot is this port: name at +0, slot id at +0x80, StreamChanGetName /
@@ -54,12 +54,8 @@ typedef struct Strm {
 } Strm;
 
 extern "C" {
-s32 SoundRpcCall_1bc5e0(int, int, ...);
-void SifDmaSendSync_1c21e0(s16 *, s32, s32);
 extern f32 D_0047D1D4;
 extern s32 D_0047E20C;
-extern s32 D_004814D8;
-extern s32 D_004814DC;
 }
 
 extern "C" void *GetStreamMgr_207ea0(void);
@@ -116,7 +112,6 @@ extern "C" s32 SoundStreamSlotSendToIopMaybe_1bd760(Strm *self) {
     f32 x1;
     f32 h;
     f32 c;
-    s32 native;
 
     if (self->unkF0 == 0) {
         return 0;
@@ -151,11 +146,7 @@ extern "C" s32 SoundStreamSlotSendToIopMaybe_1bd760(Strm *self) {
     if ((fr << 13) / (s32)rate < (s32)self->unk11C) {
         return 0;
     }
-    native = rg_audio_mode() != RG_AUDIO_HLE && rg_audio_pcm_native();
-    if (D_004814D8 == 0 && !(native && rg_audio_mode() == RG_AUDIO_NATIVE)) {
-        return 0;
-    }
-    if (SoundRpcCall_1bc5e0(0x80A0, 1, self->unk0) <= 0) {
+    if (rg_audio_pcm_free_blocks(self->unk0) <= 0) { /* (emufinal av, R18) the mixer call, direct */
         return 0;
     }
     pos = (u32)self->unk104 >> 1;
@@ -246,9 +237,6 @@ extern "C" s32 SoundStreamSlotSendToIopMaybe_1bd760(Strm *self) {
     if (self->unk104 == self->unk100) {
         self->unk108 = 1;
     }
-    if (!(native && rg_audio_mode() == RG_AUDIO_NATIVE)) {
-        SifDmaSendSync_1c21e0(self->unk124, D_004814DC, self->unk11C);
-    }
     g = 1.0f;
     if (hw->unk14 == 1) {
         g = D_0047D1D4;
@@ -260,15 +248,6 @@ extern "C" s32 SoundStreamSlotSendToIopMaybe_1bd760(Strm *self) {
     x1 = g * self->unk78;
     x1 = c * (h * x1);
     fm = 0x7FFF;
-    if (native && rg_audio_mode() == RG_AUDIO_NATIVE) {
-        tag_source(self->unk0);
-        return rg_audio_game_pcm_mix(self->unk0, self->unk124, (s32)(fm * x0), (s32)(fm * x1)) > 0 ? 1 : 0;
-    }
-    if (native) { /* compare: the engine first (the RPC may advance time), same block */
-        rg_audio_game_pcm_mix(self->unk0, self->unk124, (s32)(fm * x0), (s32)(fm * x1));
-    }
-    if (SoundRpcCall_1bc5e0(0x8090, 4, self->unk0, (s32)(u32)D_004814DC, (s32)(fm * x0), (s32)(fm * x1)) == 0) {
-        return 0;
-    }
-    return 1;
+    tag_source(self->unk0);
+    return rg_audio_game_pcm_mix(self->unk0, self->unk124, (s32)(fm * x0), (s32)(fm * x1)) > 0 ? 1 : 0;
 }

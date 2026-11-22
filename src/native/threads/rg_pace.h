@@ -3,8 +3,8 @@
  * "Paced mode").
  *
  * Four clocks: host time, VBlank time, logic tick, audio time.  The frame driver's fixed step
- * is the VBlank phase (one NTSC field, 2,460,060 bus cycles = 1/59.94 s, exact: the kernel's
- * PS2K_FIELD_SUB); the game's logic tick runs on its own 1- / 2-VBlank interval inside those
+ * is the VBlank phase (one NTSC field: 16,683,349.609375 ns, the oracle's 59.94 Hz field, exactly the
+ * loop's); the game's logic tick runs on its own 1- / 2-VBlank interval inside those
  * phases, so a phase is never shorter or longer than retail's.  Host time only decides HOW
  * MANY phases are due: a bounded fixed-step accumulator.
  *
@@ -34,7 +34,7 @@ extern "C" {
 #define RG_PACE_RETAIL 0
 #define RG_PACE_HOST   1
 
-/* one VBlank phase in units of 1/2304 ns: 2,460,060 cycles * 15625 (1e9/147.456e6 = 15625/2304) */
+/* one VBlank phase in units of 1/2304 ns (16,683,349.609375 ns * 2304) */
 #define RG_PACE_FIELD_U 38438437500ull
 #define RG_PACE_HIST    9 /* phases-per-present histogram: 0..7, 8+ */
 

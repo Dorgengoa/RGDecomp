@@ -12,9 +12,9 @@
 /*rgp*/
 
 void MatFromQuatFull_13c4c0(Mtx4 *m, void *rgp_a1)
-{ RG_VU0_FRAME;
+{ 
     MatFromQuat_13c440(m, (void *)rgp_a1);
     { /* [port] vu0asm: asm block -> VU0 model */
-rg_vu0_sqc2(0, (char *)(m) + 0x30); /* sqc2 vf0, 0x30(m) */
+rgv_st((char *)(m) + 0x30, RGV_VF0); /* sqc2 vf0, 0x30(m) */
 }
 }

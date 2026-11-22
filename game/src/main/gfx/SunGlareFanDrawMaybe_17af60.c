@@ -2,12 +2,12 @@
 #define RGP_SELF_SunGlareFanDrawMaybe_17af60 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #pragma optimization_level 3
 #include "types.h"
 #pragma vu0_mmi_reg_binding on
 typedef rg_s128 __attribute__((aligned(4))) rgvb_vz17af60_t; /* rg:vu0bind vf0 */
-#define vz17af60 RG_VU0_BIND_VF(0, rgvb_vz17af60_t)
+/* #define vz17af60 RG_VU0_BIND_VF(0, rgvb_vz17af60_t)  (rg:vu0plain: a local of each function) */
 
 
 typedef struct V4_17af60 {
@@ -54,7 +54,7 @@ extern f32 D_0047D5D0;
 extern f32 D_0047D1FC;
 
 void SunGlareFanDrawMaybe_17af60(V4_17af60 *pos, V4_17af60 *col, Flags17af60 *flags)
-{ RG_VU0_FRAME;
+{ 
     V4_17af60 v __attribute__((aligned(16)));
     V4_17af60 pts[12] __attribute__((aligned(16)));
     V4_17af60 saved[12] __attribute__((aligned(16)));
@@ -98,7 +98,7 @@ void SunGlareFanDrawMaybe_17af60(V4_17af60 *pos, V4_17af60 *col, Flags17af60 *fl
     p = (V4_17af60 *)(s32)(u32)pts;
     p = (V4_17af60 *)(s32)p;
     if (p) { p = (V4_17af60 *)(s32)(u32)p; }
-    *(rg_s128 *)p = vz17af60;
+    *(rg_s128 *)p = RGV_VF0;
     for (i = 0; i < 11; i++) {
         a = D_0047D1FC * ((f32)(i - 1) / 8.0f);
         p = &pts[i];

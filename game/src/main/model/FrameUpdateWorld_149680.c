@@ -9,7 +9,7 @@
 #define RGP_SELF_Vu0ScaleMatrix 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 /* VU0 code as mwcc intrinsics (no inline-assembly blocks): file-scope VU0 register bindings under
  * vu0_mmi_reg_binding. Retail's inline-assembly blocks were scheduling barriers; the empty
@@ -18,58 +18,54 @@
 #pragma optimization_level 3
 #pragma vu0_mmi_reg_binding on
 typedef rg_u128 __attribute__((aligned(4))) rgvb_vz149680_t; /* rg:vu0bind vf0 */
-#define vz149680 RG_VU0_BIND_VF(0, rgvb_vz149680_t)
+/* #define vz149680 RG_VU0_BIND_VF(0, rgvb_vz149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v1_149680_t; /* rg:vu0bind vf1 */
-#define v1_149680 RG_VU0_BIND_VF(1, rgvb_v1_149680_t)
+/* #define v1_149680 RG_VU0_BIND_VF(1, rgvb_v1_149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v2_149680_t; /* rg:vu0bind vf2 */
-#define v2_149680 RG_VU0_BIND_VF(2, rgvb_v2_149680_t)
+/* #define v2_149680 RG_VU0_BIND_VF(2, rgvb_v2_149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v3_149680_t; /* rg:vu0bind vf3 */
-#define v3_149680 RG_VU0_BIND_VF(3, rgvb_v3_149680_t)
+/* #define v3_149680 RG_VU0_BIND_VF(3, rgvb_v3_149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_v4_149680_t; /* rg:vu0bind vf4 */
-#define v4_149680 RG_VU0_BIND_VF(4, rgvb_v4_149680_t)
+/* #define v4_149680 RG_VU0_BIND_VF(4, rgvb_v4_149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_va149680_t; /* rg:vu0bind vf10 */
-#define va149680 RG_VU0_BIND_VF(10, rgvb_va149680_t)
+/* #define va149680 RG_VU0_BIND_VF(10, rgvb_va149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef float __attribute__((aligned(4))) rgvb_q149680_t; /* rg:vu0bind Q */
-#define q149680 RG_VU0_BIND_Q(rgvb_q149680_t)
+/* #define q149680 RG_VU0_BIND_Q(rgvb_q149680_t)  (rg:vu0plain: a local of each function) */
 
 typedef volatile rg_u128 VQ149680;
 
 #define SPLIT149680(p, T) if (p) { p = (T *)(s32)(u32)p; }
 
 /* d = s * diag(v.x, v.y, v.z, 1) */
-static inline void Vu0ScaleMatrix(rg_vu0_state *rg_vu0_p_, void *d0, void *v0, void *s0)
+static inline void Vu0ScaleMatrix(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf4, rg_u128 *rgp_vf10, void *d0, void *v0, void *s0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149680 *d = (VQ149680 *)(s32)d0;
     VQ149680 *v = (VQ149680 *)(s32)v0;
     VQ149680 *s = (VQ149680 *)(s32)s0;
     v = (VQ149680 *)(s32)v;
     SPLIT149680(d, VQ149680)
-    va149680 = *v;
-    v1_149680 = s[0];
-    v2_149680 = s[1];
-    v3_149680 = s[2];
-    v4_149680 = s[3];
+    *rgp_vf10 = *v;
+    *rgp_vf1 = s[0];
+    *rgp_vf2 = s[1];
+    *rgp_vf3 = s[2];
+    *rgp_vf4 = s[3];
     SPLIT149680(d, VQ149680)
-    v1_149680 = _vmulbc(v1_149680, 0xF, v1_149680, va149680, 8);
-    v2_149680 = _vmulbc(v2_149680, 0xF, v2_149680, va149680, 4);
-    v3_149680 = _vmulbc(v3_149680, 0xF, v3_149680, va149680, 2);
+    *rgp_vf1 = rgv_mulbc(*rgp_vf1, RGV_XYZW, *rgp_vf1, *rgp_vf10, RGV_FX);
+    *rgp_vf2 = rgv_mulbc(*rgp_vf2, RGV_XYZW, *rgp_vf2, *rgp_vf10, RGV_FY);
+    *rgp_vf3 = rgv_mulbc(*rgp_vf3, RGV_XYZW, *rgp_vf3, *rgp_vf10, RGV_FZ);
     SPLIT149680(d, VQ149680)
-    d[0] = v1_149680;
-    d[1] = v2_149680;
-    d[2] = v3_149680;
-    d[3] = v4_149680;
+    d[0] = *rgp_vf1;
+    d[1] = *rgp_vf2;
+    d[2] = *rgp_vf3;
+    d[3] = *rgp_vf4;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 typedef union V4_149680 {
@@ -124,105 +120,81 @@ extern f32 D_0047DE74;
 extern f32 D_0047DE78;
 extern f32 D_0047DE7C;
 
-static inline void ScaleLoad(rg_vu0_state *rg_vu0_p_, void *v0, void *s0)
+static inline void ScaleLoad(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf4, rg_u128 *rgp_vf10, void *v0, void *s0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149680 *v = (VQ149680 *)(s32)v0;
     VQ149680 *s = (VQ149680 *)(s32)s0;
     v = (VQ149680 *)(s32)v;
     SPLIT149680(s, VQ149680)
-    va149680 = *v;
-    v1_149680 = s[0];
-    v2_149680 = s[1];
-    v3_149680 = s[2];
-    v4_149680 = s[3];
+    *rgp_vf10 = *v;
+    *rgp_vf1 = s[0];
+    *rgp_vf2 = s[1];
+    *rgp_vf3 = s[2];
+    *rgp_vf4 = s[3];
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
-static inline void ScaleMul(rg_vu0_state *rg_vu0_p_)
+static inline void ScaleMul(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf10)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
-    v1_149680 = _vmulbc(v1_149680, 0xF, v1_149680, va149680, 8);
-    v2_149680 = _vmulbc(v2_149680, 0xF, v2_149680, va149680, 4);
-    v3_149680 = _vmulbc(v3_149680, 0xF, v3_149680, va149680, 2);
+    *rgp_vf1 = rgv_mulbc(*rgp_vf1, RGV_XYZW, *rgp_vf1, *rgp_vf10, RGV_FX);
+    *rgp_vf2 = rgv_mulbc(*rgp_vf2, RGV_XYZW, *rgp_vf2, *rgp_vf10, RGV_FY);
+    *rgp_vf3 = rgv_mulbc(*rgp_vf3, RGV_XYZW, *rgp_vf3, *rgp_vf10, RGV_FZ);
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
-static inline void InvScaleLoad(rg_vu0_state *rg_vu0_p_, void *v0, void *s0)
+static inline void InvScaleLoad(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf4, rg_u128 *rgp_vf10, void *v0, void *s0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149680 *v = (VQ149680 *)(u32)v0;
     VQ149680 *s = (VQ149680 *)(u32)s0;
     v = (VQ149680 *)(s32)v;
-    va149680 = *v;
-    v1_149680 = s[0];
-    v2_149680 = s[1];
-    v3_149680 = s[2];
-    v4_149680 = s[3];
+    *rgp_vf10 = *v;
+    *rgp_vf1 = s[0];
+    *rgp_vf2 = s[1];
+    *rgp_vf3 = s[2];
+    *rgp_vf4 = s[3];
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
-static inline void InvScaleMul(rg_vu0_state *rg_vu0_p_)
+static inline void InvScaleMul(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf10, float *rgp_q)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
-    q149680 = _vdiv(q149680, vz149680, 1, va149680, 8);
-    v1_149680 = _vmulf(v1_149680, 0xF, v1_149680, q149680);
-    q149680 = _vdiv(q149680, vz149680, 1, va149680, 4);
-    v2_149680 = _vmulf(v2_149680, 0xF, v2_149680, q149680);
-    q149680 = _vdiv(q149680, vz149680, 1, va149680, 2);
-    v3_149680 = _vmulf(v3_149680, 0xF, v3_149680, q149680);
+    *rgp_q = rgv_div(RGV_VF0, RGV_FW, *rgp_vf10, RGV_FX);
+    *rgp_vf1 = rgv_muls(*rgp_vf1, RGV_XYZW, *rgp_vf1, *rgp_q);
+    *rgp_q = rgv_div(RGV_VF0, RGV_FW, *rgp_vf10, RGV_FY);
+    *rgp_vf2 = rgv_muls(*rgp_vf2, RGV_XYZW, *rgp_vf2, *rgp_q);
+    *rgp_q = rgv_div(RGV_VF0, RGV_FW, *rgp_vf10, RGV_FZ);
+    *rgp_vf3 = rgv_muls(*rgp_vf3, RGV_XYZW, *rgp_vf3, *rgp_q);
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
-static inline void StoreMatrix(rg_vu0_state *rg_vu0_p_, void *d0)
+static inline void StoreMatrix(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, rg_u128 *rgp_vf3, rg_u128 *rgp_vf4, void *d0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149680 *d = (VQ149680 *)(s32)d0;
-    d[0] = v1_149680;
-    d[1] = v2_149680;
-    d[2] = v3_149680;
-    d[3] = v4_149680;
+    d[0] = *rgp_vf1;
+    d[1] = *rgp_vf2;
+    d[2] = *rgp_vf3;
+    d[3] = *rgp_vf4;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
-static inline void LoadScaleVec(rg_vu0_state *rg_vu0_p_, void *v0)
+static inline void LoadScaleVec(rg_u128 *rgp_vf10, void *v0)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     VQ149680 *v = (VQ149680 *)(s32)v0;
     v = (VQ149680 *)(s32)v;
-    va149680 = *v;
+    *rgp_vf10 = *v;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 #define MS if (mode) { mode = (s32)(u32)mode; }
 #define XS SPLIT149680(x, Xf149680)
 
 void FrameUpdateWorld_149680(Xf149680 *x, s32 mode)
-{ RG_VU0_FRAME;
+{  rg_u128 v1_149680 = 0; rg_u128 v2_149680 = 0; rg_u128 v3_149680 = 0; rg_u128 v4_149680 = 0; rg_u128 vf10 = 0; float vq = 0.0f;
     M4_149680 m __attribute__((aligned(16)));
     V4_149680 ps __attribute__((aligned(16)));
     V4_149680 s __attribute__((aligned(16)));
@@ -271,11 +243,11 @@ void FrameUpdateWorld_149680(Xf149680 *x, s32 mode)
         }
         if (x->parent == NULL) {
             if (x->scale != NULL) {
-                ScaleLoad(&rg_vu0, x->scale, &m);
+                ScaleLoad(&v1_149680, &v2_149680, &v3_149680, &v4_149680, &vf10, x->scale, &m);
                 XS
-                ScaleMul(&rg_vu0);
+                ScaleMul(&v1_149680, &v2_149680, &v3_149680, &vf10);
                 XS
-                StoreMatrix(&rg_vu0, &x->world);
+                StoreMatrix(&v1_149680, &v2_149680, &v3_149680, &v4_149680, &x->world);
             } else {
                 x->world.r[0].q = m.r[0].q;
                 x->world.r[1].q = m.r[1].q;
@@ -287,23 +259,23 @@ void FrameUpdateWorld_149680(Xf149680 *x, s32 mode)
             ps.v.x = VecLength_13d4a0(&x->parent->world.r[0]);
             ps.v.y = VecLength_13d4a0(&x->parent->world.r[1]);
             ps.v.z = VecLength_13d4a0(&x->parent->world.r[2]);
-            InvScaleLoad(&rg_vu0, &ps, &x->parent->world);
+            InvScaleLoad(&v1_149680, &v2_149680, &v3_149680, &v4_149680, &vf10, &ps, &x->parent->world);
             XS
-            InvScaleMul(&rg_vu0);
+            InvScaleMul(&v1_149680, &v2_149680, &v3_149680, &vf10, &vq);
             XS
-            StoreMatrix(&rg_vu0, &x->world);
+            StoreMatrix(&v1_149680, &v2_149680, &v3_149680, &v4_149680, &x->world);
             if (x->scale != NULL) {
                 VecMul_13bd40(&ps, &ps, x->scale);
             }
             MatMul33_13d180(&x->world, &x->world, &m);
-            LoadScaleVec(&rg_vu0, &ps);
+            LoadScaleVec(&vf10, &ps);
             MS
             v1_149680 = x->world.r[0].q;
             v2_149680 = x->world.r[1].q;
             v3_149680 = x->world.r[2].q;
             v4_149680 = x->world.r[3].q;
             MS
-            ScaleMul(&rg_vu0);
+            ScaleMul(&v1_149680, &v2_149680, &v3_149680, &vf10);
             MS
             x->world.r[0].q = v1_149680;
             x->world.r[1].q = v2_149680;
@@ -338,7 +310,7 @@ void FrameUpdateWorld_149680(Xf149680 *x, s32 mode)
             a.r[2].v.z = cz;
             a.r[0].v.z = -cx;
             a.r[2].v.x = cx;
-            Vu0ScaleMatrix(&rg_vu0, &a, &s, &a);
+            Vu0ScaleMatrix(&v1_149680, &v2_149680, &v3_149680, &v4_149680, &vf10, &a, &s, &a);
             x->world.r[0].q = a.r[0].q;
             x->world.r[1].q = a.r[1].q;
             x->world.r[2].q = a.r[2].q;
@@ -355,7 +327,7 @@ void FrameUpdateWorld_149680(Xf149680 *x, s32 mode)
             sceVu0OuterProduct(&b.r[0], &up, &b.r[2]);
             VecNormalize_13bd90(&b.r[0], &b.r[0]);
             sceVu0OuterProduct(&b.r[1], &b.r[2], &b.r[0]);
-            Vu0ScaleMatrix(&rg_vu0, &b, &s, &b);
+            Vu0ScaleMatrix(&v1_149680, &v2_149680, &v3_149680, &v4_149680, &vf10, &b, &s, &b);
             x->world.r[0].q = b.r[0].q;
             x->world.r[1].q = b.r[1].q;
             x->world.r[2].q = b.r[2].q;

@@ -73,6 +73,7 @@ typedef enum rg_action {
     RG_ACT_UI_UP = RG_ACT_GAME_COUNT, RG_ACT_UI_DOWN, RG_ACT_UI_LEFT, RG_ACT_UI_RIGHT,
     RG_ACT_UI_ACCEPT, RG_ACT_UI_BACK, RG_ACT_UI_PAGE_PREV, RG_ACT_UI_PAGE_NEXT,
     RG_ACT_UI_OVERLAY,       /* open / close the settings overlay */
+    RG_ACT_UI_FREE_CAMERA,   /* free camera on / off (docs/INPUT.md "Free camera") */
     RG_ACT_COUNT
 } rg_action;
 
@@ -423,6 +424,9 @@ void rg_chord_init(rg_chord *c);
 int rg_chord_set(rg_chord *c, const rg_binding *b, int n);
 /* input.overlay_chord, input.overlay_chord_hold, input.min_press_fields. */
 void rg_chord_from_settings(rg_chord *c, const rg_settings *s);
+/* input.free_camera_chord (empty unless input.free_camera is on), the overlay chord's hold
+ * time and input.min_press_fields (docs/INPUT.md "Free camera"). */
+void rg_freecam_chord_from_settings(rg_chord *c, const rg_settings *s);
 /* The settings validator: a binding list of at most RG_CHORD_MAX pad: buttons
  * (empty = off). */
 int rg_chord_validate(const char *text, char *norm, size_t normcap, char *err, size_t errcap, void *user);

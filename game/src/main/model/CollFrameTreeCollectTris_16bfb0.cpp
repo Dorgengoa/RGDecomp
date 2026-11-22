@@ -1,4 +1,4 @@
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #include "vec.h"
 
@@ -7,16 +7,16 @@
  * block boundary the retail assembly block made; opt_propagation off keeps pm in a register. */
 #pragma vu0_mmi_reg_binding on
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m0_16bfb0_t; /* rg:vu0bind vf10 */
-#define m0_16bfb0 RG_VU0_BIND_VF(10, rgvb_m0_16bfb0_t)
+/* #define m0_16bfb0 RG_VU0_BIND_VF(10, rgvb_m0_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m1_16bfb0_t; /* rg:vu0bind vf11 */
-#define m1_16bfb0 RG_VU0_BIND_VF(11, rgvb_m1_16bfb0_t)
+/* #define m1_16bfb0 RG_VU0_BIND_VF(11, rgvb_m1_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m2_16bfb0_t; /* rg:vu0bind vf12 */
-#define m2_16bfb0 RG_VU0_BIND_VF(12, rgvb_m2_16bfb0_t)
+/* #define m2_16bfb0 RG_VU0_BIND_VF(12, rgvb_m2_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 typedef rg_u128 __attribute__((aligned(4))) rgvb_m3_16bfb0_t; /* rg:vu0bind vf13 */
-#define m3_16bfb0 RG_VU0_BIND_VF(13, rgvb_m3_16bfb0_t)
+/* #define m3_16bfb0 RG_VU0_BIND_VF(13, rgvb_m3_16bfb0_t)  (rg:vu0plain: a local of each function) */
 
 
 class Handler {
@@ -56,7 +56,7 @@ s32 CollFrameTreeCollectTris_16bfb0(Node0016bfb0 *arg0, s32 arg1, u8 *arg2, Vec4
 #pragma optimization_level 3
 #pragma opt_propagation off
 extern "C" s32 CollFrameTreeCollectTris_16bfb0(Node0016bfb0 *arg0, s32 arg1, u8 *arg2, Vec4 *arg3, s32 arg4)
-{ RG_VU0_FRAME;
+{  rg_u128 m0_16bfb0 = 0; rg_u128 m1_16bfb0 = 0; rg_u128 m2_16bfb0 = 0; rg_u128 m3_16bfb0 = 0;
     Mtx4 m110 __attribute__((aligned(16)));
     Mtx4 mD0 __attribute__((aligned(16)));
     Vec4 vC0 __attribute__((aligned(16)));

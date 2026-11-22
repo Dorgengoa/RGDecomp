@@ -26,7 +26,7 @@ extern f32 D_0047F8F4;
 extern f32 D_0047F8F8;
 extern f32 D_0047F8FC;
 
-s32 CollSegmentVsPlanesMaybe_364520(u8 *arr, s32 n, Vec4 *p0, Vec4 *p1, s32 arg4, Vec4 *nrm, f32 *dist) { RG_VU0_FRAME;
+s32 CollSegmentVsPlanesMaybe_364520(u8 *arr, s32 n, Vec4 *p0, Vec4 *p1, s32 arg4, Vec4 *nrm, f32 *dist) { 
     Hit h __attribute__((aligned(16)));
     Vec4 e __attribute__((aligned(16)));
     Vec4 d __attribute__((aligned(16)));

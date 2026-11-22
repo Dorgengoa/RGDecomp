@@ -2,7 +2,7 @@
 #define RGP_SELF_VecLengthSq_1cb470 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 typedef rg_u128 u128;
 
@@ -15,7 +15,7 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_v4_1cb470_t; /* rg:vu0bind vf4 */
-#define v4_1cb470 RG_VU0_BIND_VF(4, rgvb_v4_1cb470_t)
+/* #define v4_1cb470 RG_VU0_BIND_VF(4, rgvb_v4_1cb470_t)  (rg:vu0plain: a local of each function) */
 
 
 #pragma optimization_level 1
@@ -23,14 +23,14 @@ typedef u128 __attribute__((aligned(4))) rgvb_v4_1cb470_t; /* rg:vu0bind vf4 */
 #pragma opt_common_subs on
 
 f32 VecLengthSq_1cb470(u128 *a, u128 *b)
-{ RG_VU0_FRAME;
+{  rg_u128 v4_1cb470 = 0;
     f32 r;
 
     if (b) { a = (u128 *)(s32)(u32)a; }
     v4_1cb470 = *a;
-    _vmul(v4_1cb470, 0xE, v4_1cb470, v4_1cb470);
-    _vaddbc(v4_1cb470, 8, v4_1cb470, v4_1cb470, 4);
-    _vaddbc(v4_1cb470, 8, v4_1cb470, v4_1cb470, 2);
+    v4_1cb470 = rgv_mul(v4_1cb470, RGV_XYZ, v4_1cb470, v4_1cb470);
+    v4_1cb470 = rgv_addbc(v4_1cb470, RGV_X, v4_1cb470, v4_1cb470, RGV_FY);
+    v4_1cb470 = rgv_addbc(v4_1cb470, RGV_X, v4_1cb470, v4_1cb470, RGV_FZ);
     b = *(u128 **)&v4_1cb470;
     r = *(f32 *)&v4_1cb470;
     if (a) { r = -(-r); }

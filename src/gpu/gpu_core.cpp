@@ -310,9 +310,7 @@ struct gpu_renderer {
     uint64_t im_asat_prims;
     uint64_t im_crov_prims;
     /* replay (gpu_nr_replay_*): offscreen colour / depth pair, scratch GS state */
-    int rp_c, rp_z, rp_w, rp_h;
     gs_state *rp_gs;
-    std::vector<uint32_t> rp_buf;
     std::vector<uint32_t> lz_rgba;   /* a texture decoded from a pending transfer */
     uint64_t lz_key[9];              /* lazy_before_draw: the state last checked */
 };
@@ -2819,7 +2817,6 @@ static int on_clut_load(void *user, gs_state *gs, const gs_mem_rect *rc, int csm
     return 1;
 }
 
-static void replay_free(gpu_renderer *r);
 
 /* hooks.xfer_clean (gs.h, redundant upload elision): local memory holds the
  * newest data of rc's pages, so a transfer that would write the bytes gs->vram
@@ -2945,7 +2942,6 @@ gpu_renderer *gpu_create(const gpu_config *cfg, char *err, size_t errcap)
     RG_X64_VA_FENCE(0);
     if (!be) return NULL;
     gpu_renderer *r = new gpu_renderer();
-    r->rp_c = r->rp_z = -1;
     r->cfg = c;
     r->scale = c.scale;
     r->be = be;
@@ -3063,7 +3059,6 @@ void gpu_destroy(gpu_renderer *r)
     if (r->filt_log) fclose(r->filt_log);
     free(r->merge_mask);
     for (Rt &t : r->rts) r->be->rt_destroy(t.id);
-    replay_free(r);
     free(r->rp_gs);
     delete r->be;
     delete r;
@@ -3463,7 +3458,6 @@ int gpu_set_scale(gpu_renderer *r, int scale)
         for (Rt &t : r->rts) r->be->rt_destroy(t.id);
         r->rts.clear();
     }
-    replay_free(r);
     r->be->set_scale(scale);
     r->scale = scale;
     r->cfg.scale = scale;
@@ -4143,6 +4137,18 @@ void gpu_nr_mesh_prewarm(gpu_renderer *r, const gpu_nr_mesh *m)
     if (r && m) r->be->nr_mesh_prewarm(*m);
 }
 
+/* (cut3d4) */
+void gpu_nr_mesh_release(gpu_renderer *r, uint32_t id)
+{
+    if (r) r->be->nr_mesh_release(id);
+}
+void gpu_nr_mesh_gpu_bytes(const gpu_renderer *r, uint64_t out[3])
+{
+    out[0] = r ? r->be->n_nr_mesh_live : 0;
+    out[1] = r ? r->be->n_nr_mesh_live_bytes : 0;
+    out[2] = r ? r->be->n_nr_mesh_rel : 0;
+}
+
 int gpu_nr_submit(gpu_renderer *r, const gpu_nr_draw *nd)
 {
     gs_state *gs = r->gs;
@@ -4508,71 +4514,7 @@ int gpu_nr_im_submit_swap(gpu_renderer *r, const gs_vertex *v, int nprim, int ty
     return drawn ? 0 : 1;
 }
 
-/* ---- re-rendering a retained frame (gpu.h "replay", docs/NATIVE-RENDER.md
- * "Replay") ---- */
+/* ---- the last native draw's decoded-texture key (gpu.h) ---- */
 void gpu_nr_last_texkey(const gpu_renderer *r, uint32_t key[8]) { memcpy(key, r->nr_last_key, sizeof r->nr_last_key); }
-
-static void replay_free(gpu_renderer *r)
-{
-    if (r->rp_c >= 0) r->be->rt_destroy(r->rp_c);
-    if (r->rp_z >= 0) r->be->rt_destroy(r->rp_z);
-    r->rp_c = r->rp_z = -1;
-}
-
-int gpu_nr_replay_begin(gpu_renderer *r, int w, int h)
-{
-    if (!r->gs || w <= 0 || h <= 0 || w > 2048 || h > 2048) return -1;
-    sw_restore(r);
-    flush_batch(r);
-    if (r->rp_c < 0 || r->rp_w != w || r->rp_h != h) {
-        replay_free(r);
-        r->rp_c = r->be->rt_create(0, w, h);
-        r->rp_z = r->be->rt_create(1, w, h);
-        r->rp_w = w;
-        r->rp_h = h;
-        if (r->rp_c < 0 || r->rp_z < 0) { replay_free(r); return -1; }
-    }
-    r->be->rt_clear(r->rp_c);
-    r->be->rt_clear(r->rp_z);
-    return 0;
-}
-
-int gpu_nr_replay_draw(gpu_renderer *r, const gpu_nr_draw *nd, const uint64_t *regs, const uint32_t *texkey)
-{
-    if (!r->gs || r->rp_c < 0) return -1;
-    if (!r->rp_gs) r->rp_gs = (gs_state *)malloc(sizeof(gs_state));
-    if (!r->rp_gs) return -1;
-    /* the GS state of the item: its registers over a copy of the live state
-     * (only reg[] is read for a native draw's pipeline) */
-    memcpy(r->rp_gs, r->gs, sizeof(gs_state));
-    memcpy(r->rp_gs->reg, regs, sizeof r->rp_gs->reg);
-    Key k;
-    Derived d;
-    make_key(r, r->rp_gs, &k);
-    derive(r, r->rp_gs, k, &d);
-    if (d.skip || d.alias) return 1;
-    GpuNrDraw g;
-    nr_fill(r, k, d, regs[GS_XYOFFSET_1 + d.ctx], nd, r->rp_c, r->rp_w, r->rp_h, r->rp_h, d.need_depth ? r->rp_z : -1, g);
-    if (g.tme) {
-        /* the decoded texture the original draw used, by its content key; the
-         * renderer's cache only (local memory may hold anything now) */
-        memcpy(g.dec_key, texkey, sizeof g.dec_key);
-        g.tex_cached_only = 1;
-    }
-    return r->be->nr_draw(g) ? 0 : -1;
-}
-
-int gpu_nr_replay_end(gpu_renderer *r, uint64_t *hash)
-{
-    if (r->rp_c < 0) return -1;
-    GpuRect rc = { 0, 0, r->rp_w, r->rp_h };
-    size_t n = (size_t)r->rp_w * r->scale * (size_t)r->rp_h * r->scale;
-    r->rp_buf.resize(n);
-    if (r->be->rt_read(r->rp_c, rc, r->rp_buf.data()) != 0) return -1;
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < n; i++) h = (h ^ r->rp_buf[i]) * 1099511628211ull;
-    *hash = h;
-    return 0;
-}
 
 } /* extern "C" */

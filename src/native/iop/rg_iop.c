@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* (emufinal av r3, R15) the mode switch and the HLE census exist only with the oracle compiled in;
+ * a native-only build gets the constants in rg_iop.h (RG_IOP_NATIVE_ONLY_CONSTANTS) and no code here. */
+#if RG_IOP_ORACLE
+
 static struct {
     int mode_set;
     int mode;
@@ -207,3 +211,6 @@ void rg_iop_report(int quiet)
                 rg_iop_native() ? "native" : "hle", (unsigned long long)g_hle_total,
                 (unsigned long long)g_hle_native, (unsigned long long)g_api_total, (unsigned long long)g_unconv);
 }
+#else
+typedef int rg_iop_native_only_unit; /* (no code: ISO C wants a non-empty unit) */
+#endif /* RG_IOP_ORACLE */

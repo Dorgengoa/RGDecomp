@@ -4,7 +4,7 @@
   unit   rg-timing-tests writes a record over synthetic game memory; every
          source's words are checked, then `timing.py build` and `align` read it
   demo   rg-runtime-demo with RG_TIMING: one VblankStart per field keyed by
-         the game counter, CD and pad reads from the SDK HLE, a clean end
+         the game counter, a clean end
   --control (unit): expects one tick too many -> must fail (WILL_FAIL test)
 """
 import argparse
@@ -90,8 +90,10 @@ def unit(args):
     check([(r["k"], r["a"][0]) for r in ol] == [("entry", 2), ("ret", 2), ("entry", 3), ("ret", 3)],
           "OverlayLoad entry/ret with the loader index")
     check(ol and ol[0]["d"][0] == 0xFFFFFFFF and ol[0]["pair"] == ol[1]["pair"], "OverlayLoad words + pairing")
-    cd = fn("sceCdRead")
-    check(len(cd) == 1 and cd[0]["a"][:2] == [1234, 3], "sceCdRead lsn, sectors")
+    # (emufinal fix r4) file reads are the native file service's (FsRead: d = offset lo/hi, length, size, got, handle)
+    cd = fn("FsRead")
+    check(len(cd) == 1 and cd[0]["d"][0] == 2048 and cd[0]["d"][2] == 6144 and cd[0]["d"][4] == 6144
+          and cd[0].get("file", "").upper().endswith("T.BIN"), "FsRead offset, length, file")
     mo = fn("MovieOpen")
     check(len(mo) == 1 and mo[0]["path"].endswith("NONE.PSS;1"), "MovieOpen with the path")
     check(len(fn("MovieShutdown")) == 1, "MovieShutdown")
@@ -151,8 +153,9 @@ def demo(args):
     cnts = [x["cnt"] for x in vb]
     per = [(b - a) & 0xFFFFFFFF for a, b in zip(cnts, cnts[1:])]
     check(per and all(p == per[0] or abs(p - 4920120) <= 1 for p in per), "cnt = EE cycles: 4,920,120 per field")
-    check(any(x["fn"] == "sceCdRead" for x in recs), "sceCdRead records from the SDK HLE")
-    check(any(x["fn"] == "scePadRead" for x in recs), "scePadRead records from the SDK HLE")
+    # (emufinal fix r4) no sceCdRead / scePadRead records: the demo guest is an SDK-style program (libcdvd HLE + the
+    # tests/padmc libpad fixture) and the trace's SDK HLE read hooks went with the RG_NATIVE_DEVSVC fold (the game's
+    # reads are FsRead, unit test above; pad reads come from rg_gamepad's hook)
     s = timing.build(out, timing.Syms(os.path.join(args.tmp, "no-asm")), os.path.join(args.tmp, "demo"))
     check(s["vblank"]["median_cycles"] in (4920120, 4920121), "timing.py summary: VBlank period %s" % s["vblank"])
     print("demo: %d records, %d VblankStart" % (len(recs), len(vb)))

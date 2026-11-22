@@ -9,6 +9,8 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_loop.h" /* rg-override: C2 kernel boundary */
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
 #include "port/native_threads.h" /* rg-override */
 
 /* Spin until D_004810C4 has advanced `b` past `a`, signalling the IOP each
@@ -17,9 +19,6 @@
 extern s32 D_004810C4;
 extern s32 D_004810C0;
 extern s32 D_0047DF18;
-extern s32 DisableIntr_120660(void);
-extern void EnableIntr_1206b0(void);
-extern s32 WaitSema(s32 sema);
 
 void WaitVsyncCount_15de90(s32 a, s32 b)
 {
@@ -35,11 +34,11 @@ void WaitVsyncCount_15de90(s32 a, s32 b)
         if (D_004810C4 - a >= b) {
             break;
         }
-        t = DisableIntr_120660();
+        t = rg_loop_mask();
         D_004810C0 = 1;
         if (t != 0) {
-            EnableIntr_1206b0();
+            rg_loop_unmask();
         }
-        WaitSema(D_0047DF18);
+        rg_sync_wait(D_0047DF18);
     }
 }

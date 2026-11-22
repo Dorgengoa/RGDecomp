@@ -27,7 +27,7 @@ extern f32 D_0047D2A4;
 typedef struct F4 { f32 a, b, c, d; } F4;
 extern F4 D_0047F900 __attribute__((section(".sdata")));
 
-void EvMapObjPointStep_3642d0(Obj *o, s32 a, s32 b, f32 t) { RG_VU0_FRAME;
+void EvMapObjPointStep_3642d0(Obj *o, s32 a, s32 b, f32 t) { 
     Vec4 g __attribute__((aligned(16)));
     Vec4 old __attribute__((aligned(16)));
     Vec4 hp __attribute__((aligned(16)));

@@ -57,6 +57,8 @@ static const char *const k_cblind_l[] = { "Off", "Protanopia (red-weak)", "Deute
                                           "Tritanopia (blue-weak)" };
 static const char *const k_shadow[] = { "original", "enhanced" };   /* (p6left) gpu_enhance.shadow_res 0 / 1 */
 static const char *const k_shadow_l[] = { "Original (192x192 buffer)", "Enhanced (internal resolution)" };
+static const char *const k_pipeline[] = { "exact", "direct" };   /* (lane direct) gpu_enhance.direct 0 / 1 */
+static const char *const k_pipeline_l[] = { "Exact (PS2 pixel pipeline)", "Direct (GPU blending, faster)" };
 static const char *const k_rt[] = { "off", "shadows", "shadows_ao", "shadows_ao_refl" };   /* (debug colours: $RG_RT=2, docs/RAYTRACING.md; shadows_ao = gpu_config 3, shadows_ao_refl = 4 (rt5)) */
 static const char *const k_rt_l[] = { "Off", "Shadows", "Shadows + AO", "Shadows + AO + reflections" };
 static const char *const k_rte[] = { "off", "on", "overlay" };   /* (rt8) gpu_config.rt_emissive 0 / 1 / 2 */
@@ -203,6 +205,12 @@ static const rg_setting_def k_core[] = {
       .help = "the soft character shadows (the plane shadows' blur buffer): enhanced draws the PS2's 192x192 blur buffer at the internal resolution (up to 2x; smooth edges, the same softness); original keeps the PS2's buffer, magnified. Drawing only",
       .flags = ORIG, .def_i = 0, .orig_i = 0,
       .enum_names = k_shadow, .enum_labels = k_shadow_l, .enum_count = N(k_shadow) },
+    /* (lane direct 2026-11-13) docs/NATIVE-RENDER.md "Direct pipeline"; $RG_NR_DIRECT=0/1 overrides it.
+     * (emufinal tex, USER 2026-11-18) default direct; exact stays an option and the Original preset's value */
+    { .id = "graphics.pipeline", .type = RG_SET_ENUM, .label = "Pixel pipeline",
+      .help = "exact reproduces the PS2's pixel pipeline bit for bit (blending, alpha and depth tests computed as the Graphics Synthesizer does); direct uses the graphics card's own blending and depth buffer for every draw: faster, most of all with frame interpolation and high internal resolutions, with small differences in some blended effects. Drawing only. Default direct; Exact = Original",
+      .flags = ORIG, .def_i = 1, .orig_i = 0,
+      .enum_names = k_pipeline, .enum_labels = k_pipeline_l, .enum_count = N(k_pipeline) },
     /* docs/RAYTRACING.md (RT2: shown in the menu, off by default); Vulkan + a ray-query capable
      * device only (x64 builds: the 32-bit NVIDIA driver exposes no ray tracing) */
     { .id = "graphics.raytracing", .type = RG_SET_ENUM, .label = "Ray tracing",

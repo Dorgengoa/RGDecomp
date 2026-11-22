@@ -6,7 +6,7 @@
  * Scenario (game vbl counter V):
  *   V=10  baseline, no flip yet; interval 2, game mode -1
  *   V=11  flip 11 (main thread: tick 1); overlay 2 load observed
- *   V=13  flip 13 (tick 2); interval 1, scene locked; CD read; pad read
+ *   V=13  flip 13 (tick 2); interval 1, scene locked; a native file service read (FsRead, counted as a CD read)
  *   V=14  flip 14 from thread 5 (loadscreen: tick 3); game mode 11
  *   V=15  movie open (overlay 3 resident) + flip 15 (moviemodal: tick 4)
  *   V=16  movie close; wrappers start: GfxEndFrame enter/leave (tick 5, by
@@ -22,7 +22,7 @@
 #include "rg_trace.h"
 #include "rg_timing.h"
 #include "ovl.h"
-#include "libcdvd.h"
+#include "rg_fs.h"     /* (emufinal fix r4) the game's file reads: the native file service */
 #include "libpad.h"
 #include "movie_game.h"
 
@@ -51,6 +51,14 @@ static void kwait(int tid)
     extern void rg_timing_test_ktrace(const ps2k_trace_rec *r);
     rg_timing_test_ktrace(&r);
 }
+
+#ifdef _WIN32
+#include <direct.h>
+static void rg_timing_mkdir(const char *d) { (void)_mkdir(d); }
+#else
+#include <sys/stat.h>
+static void rg_timing_mkdir(const char *d) { (void)mkdir(d, 0777); }
+#endif
 
 int main(int argc, char **argv)
 {
@@ -142,9 +150,20 @@ int main(int argc, char **argv)
     put(g_db, 0x24, 1);
     put(g_scn, 0x5E14, 1);
     {
-        sceCdRMode m = {0, 0, 0, 0};
-        static uint8_t buf[2048];
-        sceCdRead(1234, 3, buf, &m);           /* observer fires before the drive */
+        /* (emufinal fix r4) the SDK CD read and its trace hook are gone (RG_NATIVE_DEVSVC fold): the game reads by
+         * name / offset through rg_fs, whose read hook records "FsRead".  A one-file data folder next to the record. */
+        static char dir[1024];
+        static uint8_t buf[6144], img[8192];
+        FILE *df;
+        int h;
+        snprintf(dir, sizeof dir, "%s.fsdata", argv[1]);
+        rg_timing_mkdir(dir);
+        snprintf((char *)buf, sizeof buf, "%s/T.BIN", dir);
+        df = fopen((const char *)buf, "wb");
+        if (!df || fwrite(img, 1, sizeof img, df) != sizeof img) { fprintf(stderr, "cannot write %s\n", (const char *)buf); return 1; }
+        fclose(df);
+        if (rg_fs_mount(dir) < 1 || (h = rg_fs_open("cdrom0:\\T.BIN;1")) < 0) { fprintf(stderr, "rg_fs mount %s\n", dir); return 1; }
+        rg_fs_read_fill(h, 2048, buf, sizeof buf);   /* the hook records before the caller sees the data */
     }
     rg_timing_vblank(3);
 

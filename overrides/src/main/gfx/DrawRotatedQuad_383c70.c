@@ -10,6 +10,7 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg2d.h"
 /* rg-override: widescreen stage 1 (src/settings/rg_aspect.h) */
 extern float rg_aspect_d(void);
 extern float rg_hud_xscale(void);
@@ -160,14 +161,14 @@ void DrawRotatedQuad_383c70(void *dst, Rc *r, s32 a2, s32 a3, f32 cx, f32 cy, f3
     if (cnt[cur] < 3) {
         return;
     }
-    GsPktOpenPrim_13f730(dst, 5);
-    GsPktSetTexture_13ec00(dst, a2);
-    GsPktSetRGBAQVec_13edd0(dst, a3);
+    rg2d_prims(dst, RG2D_TRIFAN);
+    rg2d_texture_node(dst, a2);
+    rg2d_rgbaq_v(dst, (const float *)(a3));
     m = cnt[cur];
     v = buf[cur];
     for (i = 0; i < m; i++, v++) {
-        GsPktSetUV_13ed60(dst, v->x, v->y);
-        GsPktSetXYZf_13f060(dst, v->u, v->v, 0.0f);
+        rg2d_uv(dst, v->x, v->y);
+        rg2d_xyf(dst, v->u, v->v, 0.0f);
     }
-    GsPktClose_13f5b0(dst);
+    rg2d_flush(dst);
 }

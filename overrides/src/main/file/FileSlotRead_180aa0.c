@@ -9,7 +9,9 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
 #include "port/native_fs.h"
+#define sceRead_11bf70 rg_fio_read
 #pragma divbyzerocheck on
 
 typedef struct Entry {
@@ -35,12 +37,9 @@ typedef struct CdMode {
     u8 pad;
 } CdMode;
 
-extern void WaitSema(s32);
-extern void SignalSema(s32);
 extern s32 sceRead_11bf70(s32, void *, u32);
 /*rgp*/
 /*rgp*/
-extern void DelayThread_117618(s32);
 extern s32 D_0047E028;
 extern s32 D_004811C4;
 extern s32 D_004811DC;
@@ -76,7 +75,7 @@ s32 FileSlotRead_180aa0(s32 fd, void *buf, u32 size) {
         return -1;
     }
     if (D_0047E028 >= 0) {
-        WaitSema(D_0047E028);
+        rg_sync_wait(D_0047E028);
     }
     D_004811C4++;
     switch (e->type) {
@@ -122,7 +121,7 @@ s32 FileSlotRead_180aa0(s32 fd, void *buf, u32 size) {
         break;
     }
     if (D_0047E028 >= 0) {
-        SignalSema(D_0047E028);
+        rg_sync_signal(D_0047E028);
     }
     D_004811C4--;
     return n;

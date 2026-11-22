@@ -165,19 +165,17 @@ static int t_color(void)
     memset(cr, 240, sizeof cr);
     rg_mv_to_rgba(&f, px, 32, 0);
     CHECK((px[0] & 0xFF) >= 250 && ((px[0] >> 8) & 0xFF) <= 3 && ((px[0] >> 16) & 0xFF) <= 3, "red = %08x", px[0]);
-    /* PS2 block order: 16x16 blocks, column-major (x outer, y inner) */
+    /* linear rows (the movie texture's layout, emufinal av R19): quadrant (qx, qy) -> Y 16 + 100 qx + 50 qy */
     for (int j = 0; j < 32; j++)
         for (int i = 0; i < 32; i++) y[j * 32 + i] = (uint8_t)(16 + (i / 16) * 100 + (j / 16) * 50);
     memset(cb, 128, sizeof cb);
     memset(cr, 128, sizeof cr);
-    uint8_t blk[4 * 1024];
-    rg_mv_to_ps2_blocks(&f, blk, 0x80);
-    /* block k: k=0 (0,0) -> Y 16; k=1 (x0,y1) -> 66; k=2 (x1,y0) -> 116; k=3 -> 166 */
-    int want[4] = {16, 66, 116, 166};
+    rg_mv_to_rgba(&f, px, 32, 0x80);
+    int want[4] = {16, 66, 116, 166}; /* (0,0) (0,1) (1,0) (1,1) */
     for (int k = 0; k < 4; k++) {
-        int r = blk[k * 1024], ex = (298 * (want[k] - 16) + 128) >> 8;
-        CHECK(r == ex && blk[k * 1024 + 3] == 0x80, "block %d red %d expected %d", k, r, ex);
-        CHECK(!memcmp(blk + k * 1024, blk + k * 1024 + 4 * 37, 4), "block %d not uniform", k);
+        uint32_t v = px[(k & 1) * 16 * 32 + (k >> 1) * 16];
+        int r = (int)(v & 0xFF), ex = (298 * (want[k] - 16) + 128) >> 8;
+        CHECK(r == ex && (v >> 24) == 0x80, "quadrant %d red %d expected %d", k, r, ex);
     }
     return 0;
 }

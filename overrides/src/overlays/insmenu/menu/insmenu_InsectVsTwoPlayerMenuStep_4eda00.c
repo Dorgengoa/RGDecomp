@@ -1,8 +1,8 @@
 /* rg-override: replaces game/src/overlays/insmenu/menu/insmenu_InsectVsTwoPlayerMenuStep_4eda00.c sha256 d15f2843027be406429850d5e9bdc1491b74975701e5871cd2e33ad415c27386
  * why: the online battle (src/game/rg_insnet_ui.c): after the mode list's Online Battle row connected
  * the players, each loads their own data here (the retail load screens) and this step opens the
- * flow's next dialog ("Your rival is here!") or relaunches into the session; in a session it
- * says when the connection was lost.  Retail otherwise */
+ * flow's next dialog ("Your rival is here!") or starts the battle when both said yes.
+ * Retail otherwise */
 /* rgp:protos */
 #define RGP_SELF_insmenu_InsectVsTwoPlayerMenuStep_4eda00 1
 #include "port/game_protos.h"
@@ -78,12 +78,10 @@ extern void rg_insnet_ui_answer(int id, int yes);
 extern int rg_insnet_ui_want(void);
 extern const char *rg_insnet_ui_entry_initial(void);
 extern void rg_insnet_ui_entry_done(const char *text, int ok);
-extern void rg_insnet_ui_relaunch(void);
-extern int rg_insnet_lost_notice(void);
-extern int rg_insnet_session(void);
-extern void rg_insnet_session_left(void);
+extern void rg_insnet_ui_go(void);
 extern int rg_insnet_ui_entry_pending(void);
-extern void rg_insnet_ui_entry_setup(void *entry);
+extern void rg_addrpad_open(void *entry);
+extern int rg_addrpad_frame(void *entry);
 extern int rg_insnet_ui_dialog_id(void);
 extern int rg_insnet_ui_ctx(void);
 extern void rg_insnet_ui_cancel(void);
@@ -91,8 +89,8 @@ extern int rg_insnet_ui_blocks_menu(void);
 extern void rg_insnet_ui_set_top_row(int row);
 extern int rg_insnet_ui_top_row(void);
 extern int rg_insnet_ui_take_ctrl_done(void);
+extern void rg_insnet_ui_top_labels(int show);
 typedef struct RgEntry { s32 widgets; u8 pad04[0xE2]; s16 fieldE6; u8 padE8[0x15E]; u8 setup_done; } RgEntry;   /* the text entry (rg-override) */
-static s32 rg_entry_filled;   /* the last address put in after the entry's setup */
 extern RgEntry *D_00484104;
 extern u8 D_00484360;          /* gp - 0xE10: the text entry is up (update / draw) */
 /* rg-override: open one of our dialogs the way 0x133 (back) opens the game's */
@@ -113,21 +111,10 @@ s32 insmenu_InsectVsTwoPlayerMenuStep_4eda00(s32 p1, s32 p2, s32 p3, s32 p4, s32
     u8 hit;
 
     if (rg_insnet_ui_entry_pending()) {
-        /* rg-override: the address entry is up; 1 = cancelled, 2 = confirmed (as
-         * insmenu_InsectVsPwEntryWait_4f77c0 / Result_4f7610 read it) */
+        /* rg-override: the address pad is up (src/game/rg_textentry.c) */
         D_00484304 = 1;
-        if (D_00484104 != 0 && D_00484104->setup_done) {
-            /* our title (each frame: the entry's states set theirs) and, once, the last address */
-            UiSetTextString_28f510(D_00484104->widgets, 3, (int)(__SIZE_TYPE__)rg_insnet_ui_text(0x7011), 0);
-            UiSetTextCenteredX_28f300(D_00484104->widgets, 3, 0x100, 0);
-            if (!rg_entry_filled) {
-                rg_entry_filled = 1;
-                TextEntryBuildTemplateText_4356d0(D_00484104, 0, (void *)rg_insnet_ui_entry_initial());
-            }
-        }
-        if (D_00484104 == 0 || D_00484104->fieldE6 == 1 || D_00484104->fieldE6 == 2) {
-            D_00484360 = 0;
-            rg_insnet_ui_entry_done(D_00484104 ? (const char *)D_00484104 + 0x30 : "", D_00484104 && D_00484104->fieldE6 == 2);
+        if (rg_addrpad_frame(D_00484104)) {
+            D_00484360 = 0;   /* closed: the result went to rg_insnet_ui_entry_done */
         }
         return 1;
     }
@@ -170,25 +157,18 @@ s32 insmenu_InsectVsTwoPlayerMenuStep_4eda00(s32 p1, s32 p2, s32 p3, s32 p4, s32
             return 1;
         }
         if (rg_w == -1) {
-            /* the address entry: the game's own text entry (generic mode 1), opened as
-             * insmenu_InsectVsPwEntryOpen_4f7810 opens it for a password */
+            /* the address pad: the game's text entry with an address palette, opened as
+             * insmenu_InsectVsPwEntryOpen_4f7810 opens it for a password (src/game/rg_textentry.c) */
             D_00484304 = 1;
             insmenu_InsectVsTwoPlayerPanelFadeOut_4f1bc0();
             if (D_00484104 != 0) {
-                /* the password entry's layout (its palette has letters AND digits), our
-                 * 21-cell template; the title and the last address go in once it is set up */
                 D_00484360 = 1;
-                TextEntrySetMode_436450(D_00484104, (long long)(0));
-                rg_insnet_ui_entry_setup(D_00484104);
-                D_00484104->setup_done = 0;
-                rg_entry_filled = 0;
-                TextEntrySetState_434410(D_00484104, 0x6D61, 1);
-                D_00484104->fieldE6 = 0;
+                rg_addrpad_open(D_00484104);
             }
             return 1;
         }
         if (rg_w == -2) {
-            rg_insnet_ui_relaunch();   /* both said yes: the session starts */
+            rg_insnet_ui_go();   /* both said yes: the battle starts (rg_insnet_ui.c) */
             return 1;
         }
         if (rg_insnet_ui_blocks_menu()) {

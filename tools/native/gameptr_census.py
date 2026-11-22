@@ -39,10 +39,17 @@ ALLOW = {
     ("nr_scene.c", "clip_note"): "the draw context struct (lives as long as the game)",
     ("nr_scene.c", "clip_note_emu"): "the same draw context flag as clip_note (ctx+0x3CCC, record time; "
                                      "counter only, lives as long as the game)",
-    ("nr_im.c", "nr_im_end_prim"): "writes the marker over the packet just finished (build time)",
+    ("nr_imm.c", "nr_imm_end_prim"): "names the session's list records at its place (a key for rg_fl_list_of: nothing is "
+                                      "read or written there)",
     ("nr_fx.c", "words"): "RG_NR_FXCENSUS: records an address, no read",
+    ("nr_fx.c", "rg_fl_sub_next"): "build time: names the nested-list record at the draw context's live list "
+                                    "cursor (ctx+4) the caller is building (DmaPktAddCallTag_141b80's place)",
+    ("nr_fx.c", "rg_fl_sub_next_ifset"): "the same as rg_fl_sub_next (DmaPktAddCallTagIfSet_141bb0's place)",
+    ("nr_texstore.c", "nr_texstore_upload_game"): "the game's texels at the address its upload packet named, read at "
+                                                "once by nr_texstore_upload (build time)",
+    ("nr_scene.c", "nr_api3d_pkt_done"): "names the emptied packet's nested-list end at its place (rg_fl_sub_end: a "
+                                         "key for the frame list, nothing is read or written there)",
     ("nr_mem.c", "nr_game_ptr"): "the checked translation itself",
-    ("nr_mem.c", "nr_poison_stack"): "writes the poison after nr_game_ptr accepted the range",
 }
 
 FUNC_RE = re.compile(r"^(?:static\s+|inline\s+|extern\s+)*[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*\([^;]*$")

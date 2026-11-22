@@ -1,48 +1,35 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* The frame's draw list without the DMAC / VIF1 models (docs/NATIVE-RENDER.md "Frame chain
- * walker").
+/* The frame list (contract E2, port/rg_fl.h; docs/NATIVE-RENDER.md "Frame list (emurt)").
  *
- * GfxEndFrame_141c20 hands the frame's DMA chain to Vif1DmaStart_15e070, which kicks it on
- * DMA channel 1 (sceDmaSend, tag transfer on).  With the native renderer every VU1 program of
- * the frame is native (model meshes, shadow volumes, line strands, refraction, composite;
- * "VU1 off the default path"), so what the chain still carries for the hardware is only GS
- * input: the VIF DIRECT packets (material / environment state, texture uploads, the native
- * draw markers, immediate records' markers).  The walker reads the chain once on the EE at the
- * send, like the DMAC would (CNT / NEXT / REF / REFS / REFE / CALL / RET / END, the two VIF
- * words of every tag, then its data), parses the VIF command stream for sizes, and hands the
- * DIRECT payloads, in order, to the GS input the VIF would have fed (one buffer per chain).
- * Every other VIF command (UNPACK, MPG, STCYCL / BASE / OFFSET / ITOP / STMOD / MSKPATH3 /
- * STMASK / STROW / STCOL / MARK, and a still-emulated VU program start) goes to the fwd sink
- * whole: the runtime hands it to the VIF1 / VU1 models while they are linked (VU memory stays
- * exact for a fallback program; the DIRECT data before a program start is fed first), and a
- * build without VU1 passes NULL: dropped.  NOP / FLUSH* are dropped.
+ * The frame's draw list is a set of typed records (struct nr_cmd kinds: draw state, primitive batches, uploads,
+ * copies, palettes, the display, markers, typed 3D draws, nested lists, list ends) named by their producers.  A record
+ * is kept under its game list PLACE (where the game's list cursor stood when the game named it): the place is only a
+ * hash key and an ordering key.  A list is the run of records from its first place in the game's list order (the
+ * places ascending) up to its end record; a nested list is a child record naming the first place of another list and
+ * runs where the child record stands.  So the records run in the order the game laid its list out, without any list
+ * memory or size arithmetic.  The send (rg_fl_send, called by the game's list start Vif1DmaStart_15e070) runs the
+ * frame's list.
  *
- * Left to the DMAC (counted): a scratchpad / bad address, an invalid VIF code, a payload left
- * open at the end, more than 2^20 tags (a validation pass runs first; nothing is fed unless the
- * whole chain is walkable).
- *
- * The kernel sees what the DMAC model makes it see: the channel-1 completion (D_STAT.CIS1),
- * and for the VIF i-bit (the end-of-frame NOP) the VIF1 interrupt posted one cycle after the
- * kick (dmac.c vif_irq: Vif1IntcHandler_15e170 latches T0 after GfxEndFrame's reset).  The
- * caller (libdma.c sceDmaSend) applies those; nr_fx_walk reports them.
- *
- * RG_NR_FX=0: every chain through the DMAC / VIF models (the comparison twin). */
+ * emurt (lane scene): the encoded record words of the earlier list, the successor rule computed from a record's size,
+ * the nested-list return places and the NRCL save-state versions 1-4 are gone; every producer names typed records
+ * (the word decoder of the transition, nr_fx_compat.c, is deleted).  A renderer record runs through the immediate-draw
+ * worker queue (nr_imm_queue), an upload through the texture store (nr_texstore_run_cmd), in list order. */
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "nr.h"
-#include "nr_im.h"
-#include "nr_mem.h"
-#include "nr_lnrm.h"
-
-
-static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-
-static struct {
-    uint64_t chains, walked, qwords, direct_qw, unpack_w, mpg_w, tags, irq, vu_starts, vu_chains;
-    uint64_t f_addr, f_vif, f_open, f_tags;
-} g_st;
+#include "nr_imm.h"   /* (emurt integ) nr_imm_rec_from_game, nr_imm_queue (gsin E3) */
+#include "nr_texstore.h"   /* (emurt gsin r1) nr_texstore_run_cmd: an upload at its place */
+#include "nr_api3d.h"   /* order tokens, census counters */
+#include "nr_cmd.h"
+#include "nr_fx.h"
+#include "../../../include/port/rg_fl.h"   /* (rg_native_render has no include/ on its path) */
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+#include "nr_oracle_gs.h"   /* (lane orc) the oracle twin's consumer of the list */
+#endif
+int nr_imm_on(void);   /* (emurt integ) gsin E3 switch (old level / flag queries) */
 
 int nr_fx_on(void)
 {
@@ -54,412 +41,486 @@ int nr_fx_on(void)
     return on;
 }
 
-enum { FX_OK = 0, FX_ADDR, FX_VIF, FX_OPEN, FX_TAGS };
-
-typedef struct walker {
-    int exec;               /* 0: the validation pass (no side effects), 1: run */
-    uint32_t cl, wl;
-    uint32_t need;          /* payload words of the current command still to consume */
-    int kind;               /* the current command: K_DROP, K_DIRECT, K_VU */
-    int irq, err, vu_starts;
-    nr_fx_sink sink, fwd;
-    void *user, *fwd_user;
-    uint8_t *buf;           /* DIRECT payloads not yet handed to the GS, in order */
-    uint32_t len, cap;
-    uint32_t *vb;           /* the VU command being collected (code + payload) */
-    uint32_t vn, vcap;
-    uint64_t direct_bytes;
-    uint32_t dstart, dqw;   /* the DIRECT payload being collected: its offset in buf, qwords */
-} walker;
-enum { K_DROP = 0, K_DIRECT, K_VU };
-
-static uint32_t unpack_words(uint32_t code, uint32_t cl, uint32_t wl)
+/* the list runs whenever the native renderer mode is on (the shipping default).  (fixer r1) The oracle twin keeps and
+ * runs the same typed list (as emufinal's oracle did through its chain adapter): its game files name records only
+ * (no list words are written into game memory any more), so without the list its frames never end and the game
+ * stalls at the title.  Its immediate-draw records are not drawn there (nr_imm.c has no device in that build). */
+int nr_cl_on(void)
 {
-    uint32_t cmd = (code >> 24) & 0x7F, vn = (cmd >> 2) & 3, vl = cmd & 3;
-    uint32_t num = (code >> 16) & 0xFF, n, bits;
-    if (num == 0) num = 256;
-    if (wl <= cl || cl == 0) n = num;                       /* skipping write (or CL 0: treated as 1:1) */
-    else n = cl * (num / wl) + (num % wl < cl ? num % wl : cl);   /* filling write: CL of every WL from data */
-    bits = n * (vn + 1) * (32u >> vl);
-    return (bits + 31) / 32;
+    static int m = -1;
+#if defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY
+    if (m < 0) m = nr_imm_on() ? 1 : 0;
+#else
+    if (m < 0) m = (nr_orc_on() || nr_mode() == NR_NATIVE) ? 1 : 0;   /* (lane orc) the GS-model adapter runs it in both modes */
+#endif
+    return m;
+}
+int nr_cmd_typed(void) { return nr_cl_on() == 1; }
+
+/* ---- the records ------------------------------------------------------------------------------------------------ */
+static struct {
+    fl_rec *v;
+    uint32_t n, cap;
+    uint32_t *hk, *hs;          /* the index by place: place, generation stamp (slot valid when hs == gen) */
+    int32_t *hv;
+    uint32_t hcap, gen, list;
+    uint32_t (*pay)[16];        /* upload payloads (fl_rec.pay = 1 + index) */
+    uint32_t pn, pcap;
+    uint32_t *ord;              /* the run's order: record indices by place */
+    uint32_t ocap;
+    uint64_t begun, runs, run_recs, run_children, run_ends, run_draws, run_cmds, run_marks, child_empty, empty_named,
+             fb_foreign, fb_missing, fb_bad, fb_deep, ss_loaded, ss_skipped, ss_refused, puts, put_kind[16], put_fail;
+    uint32_t miss_place, miss_n;
+} g_fl;
+static struct { uint64_t lists, fails, frame_ends; } g_snd;
+
+static uint32_t fl_h(uint32_t a) { return (a >> 4) * 2654435761u; }
+static int32_t fl_find(uint32_t a)
+{
+    uint32_t i;
+    if (!g_fl.hcap || !g_fl.gen) return -1;
+    for (i = fl_h(a) & (g_fl.hcap - 1);; i = (i + 1) & (g_fl.hcap - 1)) {
+        if (g_fl.hs[i] != g_fl.gen) return -1;
+        if (g_fl.hk[i] == a) return g_fl.hv[i];
+    }
+}
+static int fl_hgrow(void)
+{
+    uint32_t nc = g_fl.hcap ? g_fl.hcap * 2 : 16384, k, i;
+    uint32_t *hk = (uint32_t *)calloc(nc, 4), *hs = (uint32_t *)calloc(nc, 4);
+    int32_t *hv = (int32_t *)calloc(nc, 4);
+    if (!hk || !hs || !hv) { free(hk); free(hs); free(hv); return -1; }
+    for (k = 0; k < g_fl.n; k++) {
+        for (i = fl_h(g_fl.v[k].place) & (nc - 1); hs[i] == g_fl.gen; i = (i + 1) & (nc - 1)) {}
+        hk[i] = g_fl.v[k].place; hs[i] = g_fl.gen; hv[i] = (int32_t)k;
+    }
+    free(g_fl.hk); free(g_fl.hs); free(g_fl.hv);
+    g_fl.hk = hk; g_fl.hs = hs; g_fl.hv = hv; g_fl.hcap = nc;
+    return 0;
+}
+/* the record at place (a new one, or the one already there: the game rewrote that list slot) */
+fl_rec *nr_fl_slot(uint32_t a)
+{
+    int32_t k;
+    uint32_t i;
+    if (!g_fl.gen) g_fl.gen = 1;   /* (a record before the first begin: a state loaded inside a frame) */
+    k = fl_find(a);
+    if (k >= 0) return &g_fl.v[k];
+    if (g_fl.n * 2 >= g_fl.hcap && fl_hgrow()) { g_fl.put_fail++; return NULL; }
+    if (g_fl.n == g_fl.cap) {
+        uint32_t nc = g_fl.cap ? g_fl.cap * 2 : 8192;
+        fl_rec *nv = (fl_rec *)realloc(g_fl.v, (size_t)nc * sizeof *nv);
+        if (!nv) { g_fl.put_fail++; return NULL; }
+        g_fl.v = nv; g_fl.cap = nc;
+    }
+    for (i = fl_h(a) & (g_fl.hcap - 1); g_fl.hs[i] == g_fl.gen; i = (i + 1) & (g_fl.hcap - 1)) {}
+    g_fl.hk[i] = a; g_fl.hs[i] = g_fl.gen; g_fl.hv[i] = (int32_t)g_fl.n;
+    memset(&g_fl.v[g_fl.n], 0, sizeof g_fl.v[0]);
+    g_fl.v[g_fl.n].place = a;
+    return &g_fl.v[g_fl.n++];
+}
+uint32_t nr_fl_generation(void) { return g_fl.gen; }
+const fl_rec *nr_fl_at(uint32_t place) { int32_t k = fl_find(place); return k < 0 ? NULL : &g_fl.v[k]; }
+/* keep an upload's payload (the E1 arguments; M1: the upload command's four qwords) with its record */
+int nr_fl_payload(fl_rec *r, const void *data, uint32_t bytes)
+{
+    if (bytes > 64) return -1;
+    if (g_fl.pn == g_fl.pcap) {
+        uint32_t nc = g_fl.pcap ? g_fl.pcap * 2 : 1024;
+        uint32_t (*nv)[16] = (uint32_t (*)[16])realloc(g_fl.pay, (size_t)nc * 64);
+        if (!nv) return -1;
+        g_fl.pay = nv; g_fl.pcap = nc;
+    }
+    memset(g_fl.pay[g_fl.pn], 0, 64);
+    memcpy(g_fl.pay[g_fl.pn], data, bytes);
+    r->pay = ++g_fl.pn;
+    return 0;
+}
+void nr_fl_count(const fl_rec *r) { g_fl.puts++; g_fl.put_kind[r->kind & 15]++; }
+
+void nr_cl_begin(uint32_t list)
+{
+    if (!nr_cl_on()) return;
+    g_fl.gen++;
+    if (!g_fl.gen) {   /* (stamps wrapped: clear) */
+        if (g_fl.hs) memset(g_fl.hs, 0, (size_t)g_fl.hcap * 4);
+        g_fl.gen = 1;
+    }
+    g_fl.n = 0;
+    g_fl.pn = 0;
+    g_fl.list = list;
+    g_fl.begun++;
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+    if (nr_orc_on()) nr_orc_frame_begin();   /* (lane orc) */
+#endif
 }
 
-static int grow(void **p, uint32_t *cap, uint32_t want, uint32_t unit, uint32_t first)
+/* an empty list: its first record is a plain end (no frame end); a nested list need not be named for it */
+static int fl_empty(uint32_t target)
 {
-    uint32_t nc = *cap ? *cap : first;
-    void *nb;
-    if (want <= *cap) return 0;
-    while (nc < want) nc *= 2;
-    nb = realloc(*p, (size_t)nc * unit);
-    if (!nb) return -1;
-    *p = nb;
-    *cap = nc;
+    const fl_rec *r;
+    if (nr_cl_on() <= 0) return 0;
+    r = nr_fl_at(target);
+    if (r && r->kind == FL_END && !(r->flags & (FL_F_IRQ | FL_F_STOP))) { g_fl.empty_named++; return 1; }
     return 0;
 }
 
-/* DIRECT payloads: drawing packets as immediate records, the rest to the GS input (nr_im.h
- * nr_im_gif_stream, checkpoint 9); RG_NR_FXIM=0: all of it to the GS input */
-static nr_gif_split g_gi;
-static int fxim_on(void)
+/* ---- contract E2: typed records ------------------------------------------------------------------------------- */
+rg_fl_list *rg_fl_list_of(void *game_place) { return (rg_fl_list *)game_place; }
+static void put_typed(uint32_t place, const nr_cmd *c)
+{
+    fl_rec *r;
+    if (!nr_cmd_typed() || !place || !c) return;
+    r = nr_fl_slot(place);
+    if (!r) return;
+    r->pay = 0;
+    r->flags = (c->flags & NR_RECF_LAST) ? FL_F_LAST : 0;
+    r->id = c->id;
+    r->aux = 0;
+    switch (c->kind) {
+    case NR_CMD_STATE: case NR_CMD_PRIMS: case NR_CMD_DISPLAY: case NR_CMD_COPY: case NR_CMD_PALETTE:
+        r->kind = FL_REC; break;
+    case NR_CMD_UPLOAD:
+        r->kind = FL_UPLOAD;
+        if (nr_fl_payload(r, c->u.raw, c->n ? c->n : 64)) r->kind = FL_BAD;
+        break;
+    case NR_CMD_MARKER: r->kind = c->id ? FL_REC : FL_MARK; break;
+    case NR_CMD_DRAW3D: r->kind = FL_DRAW; break;
+    case NR_CMD_LIST_END:
+        r->kind = FL_END;
+        if (c->flags & NR_RECF_FRAME_END) r->flags |= FL_F_IRQ | FL_F_STOP;
+        break;
+    default: r->kind = FL_BAD; break;
+    }
+    nr_fl_count(r);
+}
+void rg_fl_put(rg_fl_list *list, const nr_cmd *rec) { put_typed((uint32_t)(uintptr_t)list, rec); }
+void rg_fl_child(rg_fl_list *list, rg_fl_list *child)
+{
+    fl_rec *r;
+    if (!nr_cmd_typed() || !list) return;
+    r = nr_fl_slot((uint32_t)(uintptr_t)list);
+    if (!r) return;
+    r->kind = FL_CHILD; r->flags = 0; r->id = (uint32_t)(uintptr_t)child; r->aux = 0; r->pay = 0;
+    nr_fl_count(r);
+}
+
+/* ---- the game-facing names (port/rg_fl.h C3), as typed records ------------------------------------------------- */
+static void put_simple(void *place, uint16_t kind, uint16_t flags, uint32_t id)
+{
+    fl_rec *r;
+    if (!nr_cmd_typed() || !place) return;
+    r = nr_fl_slot((uint32_t)(uintptr_t)place);
+    if (!r) return;
+    r->kind = kind; r->flags = flags; r->id = id; r->aux = 0; r->pay = 0;
+    nr_fl_count(r);
+}
+void rg_fl_draw(void *list_place, unsigned int order_token) { put_simple(list_place, FL_DRAW, 0, order_token); }
+void rg_fl_sub(void *list_place, unsigned int sublist_id) { put_simple(list_place, FL_CHILD, 0, sublist_id); }
+/* the end of the frame is carried by the list's end record (rg_fl_end): the send that runs it raises the completion */
+void rg_fl_end_frame(void) {}
+void rg_fl_begin(unsigned int list) { nr_cl_begin(list); }
+int rg_fl_sub_empty(unsigned int sublist_id) { return fl_empty(sublist_id); }
+void rg_fl_sub_end(void *list_place, unsigned int payload_qw) { (void)payload_qw; put_simple(list_place, FL_END, 0, 0); }
+void rg_fl_none(void *list_place) { put_simple(list_place, FL_MARK, 0, 0); }
+void rg_fl_state(void *list_place, const unsigned long long *ad, int n, int last)
+{
+    uint32_t id;
+    if (!nr_cmd_typed() || !nr_imm_on() || !list_place || n < 1 || n > 16) return;
+    id = nr_imm_rec_from_game((const uint64_t *)ad, n, 0);
+    if (!id) return;
+    put_simple(list_place, FL_REC, last ? FL_F_LAST : 0, id);
+}
+/* DmaPktPushQword: the qword a model / effect emitter pushes is a list record only when it is an order token (built by
+ * nr_api3d_token in its locals): a typed draw */
+int rg_fl_qword(void *list_place, const void *qw)
+{
+    uint32_t id;
+    if (!nr_cmd_typed() || !qw || !nr_api3d_token_of(qw, &id)) return 0;
+    put_simple(list_place, FL_DRAW, 0, id);
+    return 1;
+}
+void rg_fl_end(void *list_place) { put_simple(list_place, FL_END, FL_F_IRQ | FL_F_STOP, 0); }
+/* a nested list at a draw context's list cursor (the 32-bit place at ctx + 4), the cursor moved past the record; an
+ * empty nested list is not named and the cursor stays (DmaPktAddCallTag_141b80's body: the game's cursor step) */
+void rg_fl_sub_next(void *ctx, unsigned int sublist_id)
+{
+    uint32_t cur;
+    if (fl_empty(sublist_id)) return;
+    memcpy(&cur, (uint8_t *)ctx + 4, 4);
+    put_simple((void *)(uintptr_t)cur, FL_CHILD, 0, sublist_id);
+    cur += 16;
+    memcpy((uint8_t *)ctx + 4, &cur, 4);
+}
+/* the same when sublist_id != 0 (else nothing, returns 0); returns the cursor (DmaPktAddCallTagIfSet_141bb0's body) */
+unsigned int rg_fl_sub_next_ifset(void *ctx, unsigned int sublist_id)
+{
+    uint32_t cur;
+    if (!sublist_id) return 0;
+    if (!fl_empty(sublist_id)) {
+        memcpy(&cur, (uint8_t *)ctx + 4, 4);
+        put_simple((void *)(uintptr_t)cur, FL_CHILD, 0, sublist_id);
+        cur += 16;
+        memcpy((uint8_t *)ctx + 4, &cur, 4);
+    }
+    memcpy(&cur, (uint8_t *)ctx + 4, 4);
+    return cur;
+}
+
+/* ---- save states (hook "nr_cl", src/game/rg_game_ss.c): a state is taken between fields, usually inside a frame whose
+ * list is half named; its records go with it.  Format (version 5): magic, version, record size, list, count, records;
+ * payload count, (record index, 64 bytes) per payload.  Versions 1-4 (encoded record words) are
+ * refused with a message (memory-card saves are not affected). */
+#define FL_SS_MAGIC 0x4C43524Eu   /* "NRCL" */
+#define FL_SS_VERSION 5u
+static uint32_t ss_npay(void)
+{
+    uint32_t i, m = 0;
+    for (i = 0; i < g_fl.n; i++) m += g_fl.v[i].pay != 0;
+    return m;
+}
+size_t nr_cl_ss_size(void) { return 20 + (size_t)g_fl.n * sizeof(fl_rec) + 4 + (size_t)ss_npay() * 68; }
+int nr_cl_ss_save(void *buf, size_t cap)
+{
+    uint32_t h[5], m = ss_npay(), i;
+    size_t need = nr_cl_ss_size(), o;
+    if (cap < need) return -1;
+    h[0] = FL_SS_MAGIC; h[1] = FL_SS_VERSION; h[2] = (uint32_t)sizeof(fl_rec); h[3] = g_fl.list; h[4] = g_fl.n;
+    memcpy(buf, h, 20);
+    if (g_fl.n) memcpy((uint8_t *)buf + 20, g_fl.v, (size_t)g_fl.n * sizeof(fl_rec));
+    o = 20 + (size_t)g_fl.n * sizeof(fl_rec);
+    memcpy((uint8_t *)buf + o, &m, 4); o += 4;
+    for (i = 0; m && i < g_fl.n; i++)
+        if (g_fl.v[i].pay) {
+            memcpy((uint8_t *)buf + o, &i, 4);
+            memcpy((uint8_t *)buf + o + 4, g_fl.pay[g_fl.v[i].pay - 1], 64);
+            o += 68;
+        }
+    return (int)need;
+}
+void nr_cl_ss_pre_load(void) { g_fl.list = 0; g_fl.n = 0; g_fl.pn = 0; if (g_fl.gen) g_fl.gen++; if (!g_fl.gen) g_fl.gen = 1; }
+int nr_cl_ss_load(const void *buf, size_t n)
+{
+    uint32_t h[5], i, m = 0, k, ix;
+    size_t o;
+    if (n < 20) return 0;
+    memcpy(h, buf, 20);
+    if (h[0] != FL_SS_MAGIC) { g_fl.ss_skipped++; return 0; }
+    if (h[1] != FL_SS_VERSION) {
+        g_fl.ss_refused++;
+        fprintf(stderr, "nr: this save state holds a frame list of version %u (encoded record words); this exe keeps "
+                        "typed frame-list records (version %u) and cannot load it -- memory-card saves are not affected\n", h[1], FL_SS_VERSION);
+        return -1;
+    }
+    if (h[2] != sizeof(fl_rec) || n < 20 + (size_t)h[4] * sizeof(fl_rec)) { g_fl.ss_skipped++; return 0; }
+    if (nr_cl_on() <= 0) return 0;
+    nr_cl_ss_pre_load();
+    for (i = 0; i < h[4]; i++) {
+        fl_rec t, *d;
+        memcpy(&t, (const uint8_t *)buf + 20 + (size_t)i * sizeof(fl_rec), sizeof t);
+        d = nr_fl_slot(t.place);
+        if (d) { *d = t; d->pay = 0; }
+    }
+    o = 20 + (size_t)h[4] * sizeof(fl_rec);
+    if (n >= o + 4) memcpy(&m, (const uint8_t *)buf + o, 4);
+    o += 4;
+    for (k = 0; k < m && n >= o + 68; k++, o += 68) {
+        fl_rec t;
+        int32_t d;
+        memcpy(&ix, (const uint8_t *)buf + o, 4);
+        if (ix >= h[4]) continue;
+        memcpy(&t, (const uint8_t *)buf + 20 + (size_t)ix * sizeof(fl_rec), sizeof t);
+        d = fl_find(t.place);
+        if (d >= 0) (void)nr_fl_payload(&g_fl.v[d], (const uint8_t *)buf + o + 4, 64);
+    }
+    g_fl.list = h[3];
+    g_fl.ss_loaded++;
+    return 0;
+}
+
+static int g_consumer;   /* runtime.c: nr_fl_set_consumer (a renderer consumes the list) */
+void nr_fl_set_consumer(int on) { g_consumer = on; }
+/* (fixer r1) the run below is in both builds: rg-game's rg_fl_send calls it; the oracle twin's libdma.c send reaches it
+ * through the runtime's channel adapter (rg_vif1_chain_hook), so its frames end as in emufinal's oracle */
+/* ---- the run: the list's records in the game's list order ------------------------------------------------------- */
+/* the order of the list's records: record indices sorted by place (a stable byte-wise radix sort of (place, index):
+ * linear in the records named this frame); g_pos[] = each record's position in that order */
+static uint32_t *g_pos;
+static uint64_t *g_key[2];
+static int fl_order(void)
+{
+    uint32_t i, n = g_fl.n, pass;
+    uint64_t *a, *b;
+    if (n > g_fl.ocap) {
+        uint32_t nc = n + 1024;
+        uint32_t *no = (uint32_t *)realloc(g_fl.ord, (size_t)nc * 4), *np;
+        uint64_t *k0, *k1;
+        if (!no) return -1;
+        g_fl.ord = no;
+        np = (uint32_t *)realloc(g_pos, (size_t)nc * 4);
+        if (!np) return -1;
+        g_pos = np;
+        k0 = (uint64_t *)realloc(g_key[0], (size_t)nc * 8);
+        if (!k0) return -1;
+        g_key[0] = k0;
+        k1 = (uint64_t *)realloc(g_key[1], (size_t)nc * 8);
+        if (!k1) return -1;
+        g_key[1] = k1;
+        g_fl.ocap = nc;
+    }
+    a = g_key[0];
+    b = g_key[1];
+    for (i = 0; i < n; i++) a[i] = (uint64_t)g_fl.v[i].place << 32 | i;
+    for (pass = 0; pass < 4; pass++) {
+        uint32_t cnt[257], sh = 32 + 8 * pass;
+        uint64_t *t;
+        memset(cnt, 0, sizeof cnt);
+        for (i = 0; i < n; i++) cnt[((a[i] >> sh) & 0xFF) + 1]++;
+        if (!n || cnt[((a[0] >> sh) & 0xFF) + 1] == n) continue;   /* every key has this byte: nothing moves */
+        for (i = 1; i < 257; i++) cnt[i] += cnt[i - 1];
+        for (i = 0; i < n; i++) b[cnt[(a[i] >> sh) & 0xFF]++] = a[i];
+        t = a; a = b; b = t;
+    }
+    for (i = 0; i < n; i++) {
+        g_fl.ord[i] = (uint32_t)a[i];
+        g_pos[(uint32_t)a[i]] = i;
+    }
+    return 0;
+}
+/* the order log (RG_FL_ORDER_LOG=file, tools/native/fl_order_cmp.py): per run, the frame and per record run its kind
+ * letter (and a typed draw's token) */
+static FILE *g_olog;
+static int olog_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("RG_NR_FXIM"); on = !(e && e[0] == '0') && nr_im_mode() == NRIM_NATIVE; }
-#if defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY
-    on = 0;   /* (native-only: the sink is the native GIF input, which makes the records itself) */
-#endif
+    if (on < 0) { const char *e = getenv("RG_FL_ORDER_LOG"); on = e && e[0] && (g_olog = fopen(e, "w")) != NULL; }
     return on;
 }
-static void flush_direct(walker *w)
+static int fl_run(uint32_t list, int *irq_out)
 {
-    if (w->len && w->sink) {
-        if (fxim_on() && !(w->len & 15)) nr_im_gif_stream(&g_gi, w->buf, w->len / 16, w->sink, w->user);
-        else w->sink(w->user, w->buf, w->len);
-    }
-    w->direct_bytes += w->len;
-    w->len = 0;
-}
-
-static void vu_word(walker *w, uint32_t v)
-{
-    if (!w->fwd) return;
-    if (grow((void **)&w->vb, &w->vcap, w->vn + 1, 4, 1024)) { w->err = FX_OPEN; return; }
-    w->vb[w->vn++] = v;
-}
-static void vu_end(walker *w)
-{
-    if (w->fwd && w->vn) w->fwd(w->fwd_user, (const uint8_t *)w->vb, w->vn * 4);
-    w->vn = 0;
-}
-
-/* VU program starts by address (MSCNT: 0xFFFF), for the stats */
-static struct { uint32_t pc; uint64_t n; } g_ms[32];
-static void mscal_note(uint32_t pc)
-{
-    int i;
-    for (i = 0; i < 32; i++) {
-        if (g_ms[i].n && g_ms[i].pc != pc) continue;
-        g_ms[i].pc = pc;
-        g_ms[i].n++;
-        return;
-    }
-}
-
-/* $RG_NR_FXCENSUS=1: the VU1 microprogram census (docs/NATIVE-RENDER.md "INSECT VU1 census").
- * Every MPG is identified by (load address, size, FNV of its code, EE address of its payload);
- * the resident segments of a 2,048-instruction shadow say which upload a program start runs
- * (the segment holding the start pc; MSCNT = the last pc + 1 is approximated by the last start's
- * segment).  $RG_NR_FXCENSUS_DIR=dir also writes every distinct upload as
- * mpg_<dest>_<hash>.bin (raw microcode, for rg-vucensus-style listings). */
-#define VC_SEG 64
-#define VC_KEY 256
-static struct {
-    int on;
-    uint16_t owner[2048];            /* resident segment per instruction (index + 1), 0 = none */
-    struct { uint32_t dest, n; uint64_t hash; uint32_t src; uint64_t uploads; } seg[VC_SEG];
-    int nseg;
-    struct { uint64_t hash; uint32_t pc, cmd; uint64_t n; } key[VC_KEY];
-    int nkey, last_seg;
-    uint32_t mpg_dest, mpg_n, mpg_got, mpg_src;
-    uint32_t mpg_buf[512];
-} g_vc;
-
-static int vc_on(void)
-{
-    if (!g_vc.on) {
-        const char *e = getenv("RG_NR_FXCENSUS");
-        g_vc.on = (e && e[0] && e[0] != '0') ? 1 : -1;
-    }
-    return g_vc.on > 0;
-}
-
-static uint64_t vc_fnv(const uint8_t *p, uint32_t n)
-{
-    uint64_t h = 1469598103934665603ull;
-    while (n--) { h ^= *p++; h *= 1099511628211ull; }
-    return h;
-}
-
-static void vc_mpg_done(void)
-{
-    uint64_t h = vc_fnv((const uint8_t *)g_vc.mpg_buf, g_vc.mpg_n * 8);
-    int i;
-    for (i = 0; i < g_vc.nseg; i++)
-        if (g_vc.seg[i].hash == h && g_vc.seg[i].dest == g_vc.mpg_dest && g_vc.seg[i].n == g_vc.mpg_n) break;
-    if (i == g_vc.nseg) {
-        if (g_vc.nseg >= VC_SEG) return;
-        g_vc.nseg++;
-        g_vc.seg[i].dest = g_vc.mpg_dest;
-        g_vc.seg[i].n = g_vc.mpg_n;
-        g_vc.seg[i].hash = h;
-        g_vc.seg[i].src = g_vc.mpg_src;
-        {
-            const char *d = getenv("RG_NR_FXCENSUS_DIR");
-            if (d && d[0]) {
-                char path[512];
-                FILE *f;
-                snprintf(path, sizeof path, "%s/mpg_%04x_%016llx.bin", d, g_vc.mpg_dest * 8, (unsigned long long)h);
-                f = fopen(path, "wb");
-                if (f) { fwrite(g_vc.mpg_buf, 8, g_vc.mpg_n, f); fclose(f); }
-            }
+    uint32_t stack[2], sp = 0, n = 0, i;
+    int32_t k;
+    int irq = 0, log = olog_on();
+    if (fl_order()) return -1;
+    k = fl_find(list);
+    if (k < 0) { g_fl.miss_place = list; g_fl.fb_missing++; return -1; }
+    i = g_pos[k];
+    if (log) fprintf(g_olog, "F %u\n", nr_frame_no());
+    for (;;) {
+        const fl_rec *e;
+        if (i >= g_fl.n) {                       /* past the last record without an end */
+            if (sp) { i = stack[--sp]; continue; }
+            g_fl.fb_missing++;
+            return -1;
         }
-    }
-    g_vc.seg[i].uploads++;
-    {
-        uint32_t k;
-        for (k = 0; k < g_vc.mpg_n; k++) g_vc.owner[(g_vc.mpg_dest + k) & 2047] = (uint16_t)(i + 1);
-    }
-}
-
-static void vc_start(uint32_t cmd, uint32_t pc)
-{
-    int s = cmd == 0x17 ? g_vc.last_seg : (int)g_vc.owner[pc & 2047] - 1, i;
-    uint64_t h = s >= 0 ? g_vc.seg[s].hash : 0;
-    g_vc.last_seg = s;
-    for (i = 0; i < g_vc.nkey; i++)
-        if (g_vc.key[i].hash == h && g_vc.key[i].pc == pc && g_vc.key[i].cmd == cmd) { g_vc.key[i].n++; return; }
-    if (g_vc.nkey >= VC_KEY) return;
-    g_vc.key[g_vc.nkey].hash = h;
-    g_vc.key[g_vc.nkey].pc = pc;
-    g_vc.key[g_vc.nkey].cmd = cmd;
-    g_vc.key[g_vc.nkey].n = 1;
-    g_vc.nkey++;
-}
-
-/* one VIF code */
-static void code(walker *w, uint32_t c)
-{
-    uint32_t cmd = (c >> 24) & 0x7F, imm = c & 0xFFFF, num = (c >> 16) & 0xFF;
-    if (c & 0x80000000u) w->irq = 1;
-    if (w->exec && nr_lnrm_on()) nr_lnrm_vif(c, w->cl, w->wl);   /* RG_NR_MISSNRM=3: VU1 double buffer, UNPACKs */
-    w->kind = K_VU;
-    w->need = 0;
-    if (cmd >= 0x60) {
-        w->need = unpack_words(c, w->cl, w->wl);
-        if (w->exec) g_st.unpack_w += w->need;
-    } else {
-        switch (cmd) {
-        case 0x00: case 0x10: case 0x11: case 0x13: w->kind = K_DROP; return;   /* NOP, FLUSHE / FLUSH / FLUSHA */
-        case 0x01: w->cl = imm & 0xFF; w->wl = (imm >> 8) & 0xFF; break;
-        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: break;
-        case 0x14: case 0x15: case 0x17:
-            /* a VU program start (an emulated VU1 program): what the GS got before it first */
-            if (w->exec) {
-                flush_direct(w);
-                w->vu_starts++;
-                mscal_note(cmd == 0x17 ? 0xFFFF : imm);
-                if (vc_on()) vc_start(cmd, cmd == 0x17 ? 0xFFFF : imm);
+        e = &g_fl.v[g_fl.ord[i]];
+        if (++n > (1u << 20)) return -1;
+        if (e->kind == FL_BAD || !e->kind) { g_fl.fb_bad++; return -1; }
+        irq |= (e->flags & FL_F_IRQ) != 0;
+        g_fl.run_recs++;
+        if (log) fprintf(g_olog, e->kind == FL_DRAW ? "%c %u\n" : "%c\n", "?RUMDCEX"[e->kind & 7], e->id);
+        switch (e->kind) {
+        case FL_CHILD:
+            g_fl.run_children++;
+            k = fl_find(e->id);
+            if (k < 0) {   /* a nested list nobody named: nothing runs */
+                g_fl.child_empty++;
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+                if (nr_orc_on()) (void)nr_orc_chain(e->id);   /* (lane orc) the oracle: the game's own chain there */
+#endif
+                i++;
+                continue;
             }
-            break;
-        case 0x20: w->need = 1; break;
-        case 0x30: case 0x31: w->need = 4; break;
-        case 0x4A:
-            w->need = (num ? num : 256u) * 2u;
-            if (w->exec) {
-                g_st.mpg_w += w->need;
-                if (vc_on()) { g_vc.mpg_dest = imm; g_vc.mpg_n = num ? num : 256u; g_vc.mpg_got = 0; g_vc.mpg_src = 0; }
-            }
-            break;
-        case 0x50: case 0x51:
-            w->need = (imm ? imm : 65536u) * 4u;
-            w->kind = K_DIRECT;
-            w->dstart = w->len;
-            w->dqw = imm ? imm : 65536u;
-            return;
-        default: w->err = FX_VIF; return;
-        }
-    }
-    /* VU work goes to the VIF / VU models (fwd) without the i bit: the end-of-frame
-     * interrupt is posted by the caller, after the kick, like the DMAC's deferral */
-    if (w->exec) {
-        vu_word(w, c & 0x7FFFFFFFu);
-        if (!w->need) vu_end(w);
-    }
-}
-
-/* words in the VIF stream order (the tag's two words, then its data) */
-static void words(walker *w, const uint8_t *p, uint32_t n)
-{
-    uint32_t i = 0;
-    while (i < n && !w->err) {
-        if (w->need) {
-            uint32_t k = w->need < n - i ? w->need : n - i, j;
-            if (w->exec) {
-                if (w->kind == K_DIRECT) {
-                    if (grow((void **)&w->buf, &w->cap, w->len + k * 4, 1, 1u << 20)) { w->err = FX_OPEN; return; }
-                    memcpy(w->buf + w->len, p + i * 4, k * 4);
-                    w->len += k * 4;
-                } else if (w->kind == K_VU && w->fwd) {
-                    for (j = 0; j < k; j++) vu_word(w, rd32(p + (i + j) * 4));
-                }
-                if (w->kind == K_VU && g_vc.on > 0 && g_vc.mpg_n && w->vb && w->vn &&
-                    ((w->vb[0] >> 24) & 0x7F) == 0x4A) {
-                    if (!g_vc.mpg_got) g_vc.mpg_src = (uint32_t)(uintptr_t)(p + i * 4);
-                    for (j = 0; j < k && g_vc.mpg_got < g_vc.mpg_n * 2; j++) g_vc.mpg_buf[g_vc.mpg_got++] = rd32(p + (i + j) * 4);
-                    if (w->need == k) { vc_mpg_done(); g_vc.mpg_n = 0; }
-                }
-            }
-            w->need -= k;
-            i += k;
-            if (!w->need && w->exec && w->kind == K_VU) vu_end(w);
-            /* RG_NR_MISSNRM=3: model markers / composite strips in DMA order (nr_lnrm.h) */
-            if (!w->need && w->exec && w->kind == K_DIRECT && nr_lnrm_on() && w->len - w->dstart >= 16)
-                nr_lnrm_walk_direct(w->buf + w->dstart, (w->len - w->dstart) / 16);
+            if (sp >= 2) { g_fl.fb_deep++; return -1; }
+            stack[sp++] = i + 1;
+            i = g_pos[k];
             continue;
+        case FL_DRAW: {
+            uint64_t t0 = c3_begin();
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+            if (nr_orc_on()) { nr_orc_draw3d(e->id); g_fl.run_draws++; break; }   /* (lane orc) */
+#endif
+            nr_api3d_draw(e->id);
+            c3_end(C3_EE_TOKEN, t0);
+            g_fl.run_draws++;
+            break;
         }
-        code(w, rd32(p + i * 4));
+        case FL_REC:
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+            if (nr_orc_on()) { nr_orc_rec(e->id); g_fl.run_cmds++; break; }   /* (lane orc) */
+#endif
+            nr_imm_queue(e->id);   /* (a renderer record: the worker runs it in stream order) */
+            g_fl.run_cmds++;
+            break;
+        case FL_UPLOAD:
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+            if (nr_orc_on()) { nr_orc_upload(e->pay ? (const void *)g_fl.pay[e->pay - 1] : NULL); g_fl.run_cmds++; break; }   /* (lane orc) */
+#endif
+            (void)nr_texstore_run_cmd(e->pay ? (const void *)g_fl.pay[e->pay - 1] : NULL, 4);
+            g_fl.run_cmds++;
+            break;
+        case FL_MARK: g_fl.run_marks++; break;
+        default: break;
+        }
+        if (e->kind == FL_END || (e->flags & (FL_F_LAST | FL_F_STOP))) {
+            g_fl.run_ends++;
+            if (!(e->flags & FL_F_STOP) && sp) { i = stack[--sp]; continue; }
+            *irq_out = irq;
+            return 0;
+        }
         i++;
     }
 }
 
-/* bus error / scratchpad / not readable memory / a poisoned (dead) packet: the DMAC's job
- * (nr_mem.h; an unreadable address used to fault here) */
-static const uint8_t *host(uint32_t a, uint32_t bytes)
+#include "nr_fpukeep.h"   /* NR_HOST_FLOAT_SCOPE */
+/* the frame list handed to the renderer (Vif1DmaStart_15e070's send).  Returns 1 when the list's end carried the end of
+ * frame (the caller completes it: port/rg_loop.h rg_loop_complete).  A run without a consumer (no renderer: RG_GPU=0)
+ * drops the list as before (nr_fl_set_consumer) */
+/* (fixer r2) 1 once the game has begun a typed frame list in this process (nr_cl_begin): before that, a channel-1
+ * chain is not a frame list (the runtime demo / tests walk real chains) */
+int nr_fl_begun(void) { return g_fl.begun != 0; }
+int nr_fl_send(unsigned int list)
 {
-    const uint8_t *p = nr_game_ptr(a, bytes ? bytes : 16);
-    if (p && nr_poison_check(p, "nr_fx (frame chain)", a)) return NULL;
-    return p;
-}
-
-static walker g_w;
-
-static int walk(walker *w, uint32_t tadr, int tte, nr_fx_out *out)
-{
-    uint32_t stack[2], sp = 0, tags = 0, qwords = 0, lo = 0, madr = 0;
-    int done = 0;
-    w->cl = out->cl;       /* the VIF's cycle registers carry over between transfers */
-    w->wl = out->wl;
-    w->need = 0;
-    w->kind = K_DROP;
-    w->irq = 0;
-    w->err = 0;
-    w->len = 0;
-    w->vn = 0;
-    w->vu_starts = 0;
-    w->direct_bytes = 0;
-    while (!done && !w->err) {
-        const uint8_t *t = host(tadr, 16), *d;
-        uint32_t hi, qwc, id;
-        if (!t) { w->err = FX_ADDR; break; }
-        if (++tags > (1u << 20)) { w->err = FX_TAGS; break; }
-        lo = rd32(t);
-        hi = rd32(t + 4);
-        qwc = lo & 0xFFFF;
-        id = (lo >> 28) & 7;
-        if (tte) words(w, t + 8, 2);
-        switch (id) {
-        case 1: madr = tadr + 16; tadr = madr + qwc * 16; break;            /* CNT */
-        case 2: madr = tadr + 16; tadr = hi; break;                          /* NEXT */
-        case 3: case 4: madr = hi; tadr += 16; break;                        /* REF / REFS */
-        case 0: madr = hi; tadr += 16; done = 1; break;                      /* REFE */
-        case 5:                                                              /* CALL */
-            madr = tadr + 16;
-            if (sp >= 2) { w->err = FX_TAGS; break; }
-            stack[sp++] = madr + qwc * 16;
-            tadr = hi;
-            break;
-        case 6:                                                              /* RET */
-            madr = tadr + 16;
-            if (sp) tadr = stack[--sp];
-            else { tadr = madr + qwc * 16; done = 1; }
-            break;
-        default: madr = tadr + 16; done = 1; break;                          /* END */
-        }
-        if (w->err) break;
-        if (qwc) {
-            d = host(madr, qwc * 16);
-            if (!d) { w->err = FX_ADDR; break; }
-            words(w, d, qwc * 4);
-            qwords += qwc;
-            madr += qwc * 16;
+    uint64_t ct0 = c3_begin();
+    int irq = 0, r = -1;
+    NR_HOST_FLOAT_SCOPE;   /* the renderer's float rules inside the game's call (nr_fpukeep.h) */
+    g_snd.lists++;
+#if !(defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY)
+    if ((nr_orc_on() || (g_consumer && nr_fx_on())) && nr_cl_on() == 1) {   /* (lane orc) the adapter is the consumer */
+#else
+    if (g_consumer && nr_fx_on() && nr_cl_on() == 1) {
+#endif
+        if (list != g_fl.list || !g_fl.n) g_fl.fb_foreign++;
+        else {
+            r = fl_run(list, &irq);
+            if (r == 0) { g_fl.runs++; g_fl.list = 0; }
+            else if (g_fl.miss_n++ < 8)
+                fprintf(stderr, "nr: frame list %08X: records not runnable (place %08X): rest of the list dropped\n", list, g_fl.miss_place);
         }
     }
-    if (!w->err && w->need) w->err = FX_OPEN;
-    out->tags = tags;
-    out->qwords = qwords;
-    out->last_tag = lo;
-    out->tadr = tadr;
-    out->madr = madr;
-    out->irq = w->irq;
-    return w->err;
+    c3_end(C3_EE_FXWALK, ct0);
+    if (r) { g_snd.fails++; return 0; }
+    if (irq) g_snd.frame_ends++;
+    return irq;
 }
-
-int nr_fx_walk(uint32_t tadr, int tte, nr_fx_sink sink, void *user, nr_fx_sink fwd, void *fwd_user, nr_fx_out *out)
-{
-    walker *w = &g_w;
-    nr_fx_out o = *out;
-    int e;
-    g_st.chains++;
-    /* pass 1: validate (nothing is fed before the whole chain is known to be walkable) */
-    w->exec = 0;
-    e = walk(w, tadr, tte, &o);
-    if (e) {
-        switch (e) {
-        case FX_ADDR: g_st.f_addr++; break;
-        case FX_VIF: g_st.f_vif++; break;
-        case FX_OPEN: g_st.f_open++; break;
-        default: g_st.f_tags++; break;
-        }
-        return -1;
-    }
-    /* pass 2: run */
-    w->exec = 1;
-    w->sink = sink;
-    w->user = user;
-    w->fwd = fwd;
-    w->fwd_user = fwd_user;
-    o = *out;
-    walk(w, tadr, tte, &o);
-    flush_direct(w);
-    *out = o;
-    out->cl = w->cl;
-    out->wl = w->wl;
-    g_st.walked++;
-    g_st.tags += o.tags;
-    g_st.qwords += o.qwords;
-    g_st.direct_qw += w->direct_bytes / 16;
-    g_st.vu_starts += (uint64_t)w->vu_starts;
-    if (w->vu_starts) g_st.vu_chains++;
-    if (o.irq) g_st.irq++;
-    return 0;
-}
+#if defined(RG_NATIVE_ONLY) && RG_NATIVE_ONLY
+int rg_fl_send(unsigned int list) { return nr_fl_send(list); }
+#endif
 
 void nr_fx_stats(FILE *f)
 {
-    if (!f || !g_st.chains) return;
-    fprintf(f, "native render frame chains: %llu sent, %llu walked natively (%llu tags, %llu qwords; DIRECT %llu qwords "
-               "to the GS; VU work %s: UNPACK %llu words, MPG %llu words, VU program starts %llu "
-               "in %llu chains; end-of-frame interrupts %llu); left to the DMAC: address %llu, VIF code %llu, open payload %llu, tags %llu\n",
-            (unsigned long long)g_st.chains, (unsigned long long)g_st.walked, (unsigned long long)g_st.tags,
-            (unsigned long long)g_st.qwords, (unsigned long long)g_st.direct_qw,
-            g_w.fwd ? "handed to the VIF / VU models" : "dropped (no VU1)", (unsigned long long)g_st.unpack_w,
-            (unsigned long long)g_st.mpg_w, (unsigned long long)g_st.vu_starts, (unsigned long long)g_st.vu_chains,
-            (unsigned long long)g_st.irq, (unsigned long long)g_st.f_addr, (unsigned long long)g_st.f_vif,
-            (unsigned long long)g_st.f_open, (unsigned long long)g_st.f_tags);
-    if (g_gi.pkts)
-        fprintf(f, "native render frame chains: DIRECT GIF packets %llu: immediate records %llu, IMAGE packets split %llu, "
-                   "to the GS input %llu (SIGNAL / local->host / refused), packets continued across payloads %llu\n",
-                (unsigned long long)g_gi.pkts, (unsigned long long)g_gi.recs, (unsigned long long)g_gi.split,
-                (unsigned long long)g_gi.raw, (unsigned long long)g_gi.raw_open);
-    nr_im_path3_stats(f);
-    if (g_st.vu_starts && !g_w.fwd)
-        fprintf(f, "native render WARNING: %llu VU program starts dropped (no VU1 linked or RG_NR_VU=0): every one is a "
-                   "missing draw (a fallback mesh or an uncovered program; docs/NATIVE-RENDER.md \"Regression: missing map geometry\")\n",
-                (unsigned long long)g_st.vu_starts);
-    if (g_st.vu_starts) {
-        int i;
-        fprintf(f, "native render frame chains: VU program starts by address (x8; ffff = MSCNT):");
-        for (i = 0; i < 32 && g_ms[i].n; i++) fprintf(f, " %04x:%llu", g_ms[i].pc, (unsigned long long)g_ms[i].n);
-        fputc(10, f);
-    }
-    if (g_vc.on > 0) {
-        int i;
-        for (i = 0; i < g_vc.nseg; i++)
-            fprintf(f, "fxcensus VU1 upload %d: dest 0x%04x, %u instructions, code %016llx, payload at 0x%08x, %llu uploads\n", i,
-                    g_vc.seg[i].dest * 8, g_vc.seg[i].n, (unsigned long long)g_vc.seg[i].hash, g_vc.seg[i].src,
-                    (unsigned long long)g_vc.seg[i].uploads);
-        for (i = 0; i < g_vc.nkey; i++)
-            fprintf(f, "fxcensus VU1 start %s pc 0x%04x code %016llx: %llu\n", g_vc.key[i].cmd == 0x17 ? "MSCNT" :
-                    g_vc.key[i].cmd == 0x15 ? "MSCALF" : "MSCAL", g_vc.key[i].pc * 8, (unsigned long long)g_vc.key[i].hash,
-                    (unsigned long long)g_vc.key[i].n);
-    }
+    if (!f || !g_snd.lists || !nr_cl_on()) return;
+    fprintf(f, "native render frame list (emurt): lists begun %llu, sent %llu, run %llu, not run %llu, end of frame %llu; records run "
+               "%llu (%.1f per list): nested lists %llu (nobody named %llu), ends %llu, renderer records %llu, typed draws %llu, "
+               "markers %llu; empty nested lists not named %llu; not runnable: not the begun list %llu, a place without a record %llu, "
+               "an unknown record %llu, nested too deep %llu; records named %llu, not taken %llu; save states loaded %llu, refused "
+               "(version < 5) %llu (typed records)\n",
+            (unsigned long long)g_fl.begun, (unsigned long long)g_snd.lists, (unsigned long long)g_fl.runs,
+            (unsigned long long)g_snd.fails, (unsigned long long)g_snd.frame_ends, (unsigned long long)g_fl.run_recs,
+            g_fl.runs ? (double)g_fl.run_recs / (double)g_fl.runs : 0.0, (unsigned long long)g_fl.run_children,
+            (unsigned long long)g_fl.child_empty, (unsigned long long)g_fl.run_ends, (unsigned long long)g_fl.run_cmds,
+            (unsigned long long)g_fl.run_draws, (unsigned long long)g_fl.run_marks, (unsigned long long)g_fl.empty_named,
+            (unsigned long long)g_fl.fb_foreign, (unsigned long long)g_fl.fb_missing, (unsigned long long)g_fl.fb_bad,
+            (unsigned long long)g_fl.fb_deep, (unsigned long long)g_fl.puts, (unsigned long long)g_fl.put_fail,
+            (unsigned long long)g_fl.ss_loaded, (unsigned long long)g_fl.ss_refused);
 }

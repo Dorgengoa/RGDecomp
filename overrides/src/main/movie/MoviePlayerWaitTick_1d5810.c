@@ -7,6 +7,7 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_loop.h" /* rg-override: C2 kernel boundary */
 
 /* src/movie/movie_game.h (CC0 port service) */
 extern int rg_movie_g_update(int may_start);
@@ -106,6 +107,6 @@ void MoviePlayerWaitTick_1d5810(struct T1D5810 *p)
         D_004817BC = 1; /* a movie that never started must not hold a MovieIsStarted wait */
     }
     for (i = 0; i < 4; i++) {
-        ThreadYield_1d2b70();
+        rg_loop_yield();
     }
 }

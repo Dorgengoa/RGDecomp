@@ -18,6 +18,8 @@ typedef rg_u128 u128;
 
 void nr_note_view(u32 ctx, u32 pkt);
 void rg_layout_view_packet(void *pkt);
+void nr_api3d_rows(u32 key, int row, int n, const void *rows, int flags);   /* (cut3d2) typed constants, nr_api3d.h */
+void nr_api3d_pkt_done(u32 pkt, int kind);   /* (cut3d3) RG_NR_API3D >= 9: the packet's VIF data is not sent */
 
 /*rgp*/
 typedef struct { f32 x, y, z, w; } V4;
@@ -113,6 +115,8 @@ s32 CameraWriteViewPacket_148740(Obj *o, u128 *pkt)
     *(u32 *)pkt = 0x60000014;
     }
     rg_layout_view_packet((void *)pkt);
+    nr_api3d_rows((u32)pkt, 0, 20, pkt + 1, 1);
     nr_note_view((u32)o, (u32)pkt);
+    nr_api3d_pkt_done((u32)pkt, 0);
     return 0x15;
 }

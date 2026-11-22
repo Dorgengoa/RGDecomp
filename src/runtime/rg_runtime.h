@@ -138,6 +138,22 @@ int rg_runtime_run_field(void);
 /* run_field until it returns non-zero or `max_fields` fields ran (0 = no limit).
  * Returns the last run_field result (0 when the field limit ended it). */
 int rg_runtime_run(uint64_t max_fields);
+/* (emurt kern) the app's per-field work around the game's fields.  rg-game runs it INLINE in the native game loop
+ * (the game stack: no switch per field); the oracle twin runs it around rg_runtime_run_field.  k = fields done.
+ *   before(k)       before the next field runs
+ *   after(k)        after field k ended; nonzero: stop here
+ *   between_due(k)  between() has work after field k (NULL: always)
+ *   between(k)      after `after`, on the host thread's own stack (a save state)
+ * Runs fields first .. fields-1 (fields 0: no limit); returns as rg_runtime_run_field would (0 when `after`
+ * stopped it or the field limit was reached).  A later call continues where it stopped. */
+typedef struct rg_runtime_app {
+    void *user;
+    void (*before)(void *user, uint64_t k);
+    int  (*after)(void *user, uint64_t k);
+    int  (*between_due)(void *user, uint64_t k);
+    void (*between)(void *user, uint64_t k);
+} rg_runtime_app;
+int rg_runtime_drive(const rg_runtime_app *app, uint64_t first, uint64_t fields);
 void rg_runtime_request_quit(void);
 /* gameplay.battle_speed (src/game/rg_game_main.c decides when): from the next field on, VBlank
  * phases run `speed` times as fast against the host clock (both pacing modes) and the host audio
@@ -148,7 +164,7 @@ void rg_runtime_set_speed(double speed, int stage);
 /* Pad source override (online Insectron versus, src/game/rg_insnet.c, lane insnet): when set, the
  * pad the game reads on `port` at game VBlank `vbl` comes from fn (which fills buttons / sticks;
  * pressure is derived from the buttons) and *connected says whether the port has a pad.  NULL =
- * the host's pads, as always.  fn may block (lock-step wait for the peer). */
+ * the host's pads, as always (lane insnet2: a test script's pad, and one Cross of the menus). */
 typedef void (*rg_runtime_pad_fn)(void *user, int port, uint32_t vbl, uint16_t *buttons, uint8_t sticks[4],
                                   int *connected);
 void rg_runtime_set_pad_hook(rg_runtime_pad_fn fn, void *user);

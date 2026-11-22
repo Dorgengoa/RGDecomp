@@ -449,12 +449,10 @@ extern void rg_insnet_ui_answer(int id, int yes);
 extern int rg_insnet_ui_want(void);
 extern const char *rg_insnet_ui_entry_initial(void);
 extern void rg_insnet_ui_entry_done(const char *text, int ok);
-extern void rg_insnet_ui_relaunch(void);
-extern int rg_insnet_lost_notice(void);
-extern int rg_insnet_session(void);
-extern void rg_insnet_session_left(void);
+extern void rg_insnet_ui_go(void);
 extern int rg_insnet_ui_entry_pending(void);
-extern void rg_insnet_ui_entry_setup(void *entry);
+extern void rg_addrpad_open(void *entry);
+extern int rg_addrpad_frame(void *entry);
 extern int rg_insnet_ui_dialog_id(void);
 extern int rg_insnet_ui_ctx(void);
 extern void rg_insnet_ui_cancel(void);
@@ -462,6 +460,7 @@ extern int rg_insnet_ui_blocks_menu(void);
 extern void rg_insnet_ui_set_top_row(int row);
 extern int rg_insnet_ui_top_row(void);
 extern int rg_insnet_ui_take_ctrl_done(void);
+extern void rg_insnet_ui_top_labels(int show);
 s32 insmenu_InsectVsMenuStateConfirm_4eb230(void)
 {
     Obj *o;
@@ -601,7 +600,6 @@ s32 insmenu_InsectVsMenuStateConfirm_4eb230(void)
             } else if (a18 == 3) {
                 if (a16 == 0x12D) {
                     if (sp74 == 0x133) {
-                        rg_insnet_session_left();   /* rg-override: the 2-Player Battle is over */
                         rg_insnet_ui_cancel();      /* rg-override: an online flow hangs up */
                         RecordSetMode_431310(o->field24, 2);
                         RecordSetKind_431110(o->field24, 0x14);

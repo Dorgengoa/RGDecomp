@@ -73,11 +73,12 @@ int bt_ovr_gamecop2(void)
     BT_FBITS(f, r.v[2], 6.0f);
     BT_FBITS(f, r.v[3], 0.0f);
 
-    /* 1/3 on the VU truncates: Q = 0x3EAAAAAA (IEEE would give ...AB) */
+    /* 1/3: (emufinal fold) the game text is plain math with the native float rules (port/vmath.h, the rules the
+       run hash was recorded with): IEEE rounding, 0x3EAAAAAB (the VU model's oracle mode truncated to ...AA) */
     a = v4(1, 1, 1, 1);
     VecDivScalar_1cbbf0(&r, &a, 3.0f);
-    BT_EQ(f, fbits(r.v[0]), 0x3EAAAAAAu);
-    BT_EQ(f, fbits(r.v[3]), 0x3EAAAAAAu);
+    BT_EQ(f, fbits(r.v[0]), 0x3EAAAAABu);
+    BT_EQ(f, fbits(r.v[3]), 0x3EAAAAABu);
 
     /* scale (3,0,4) to length 10: Q = 10/sqrt(25) = 2 */
     a = v4(3, 0, 4, 0);
@@ -91,7 +92,7 @@ int bt_ovr_gamecop2(void)
     BT_NEAR(f, r.v[0], 0.6, 1e-6);
     BT_NEAR(f, r.v[2], 0.8, 1e-6);
     BT_FBITS(f, r.v[3], 0.0f);
-    BT_EQ(f, rg_vu0.q, 0x3E4CCCCCu);
+    /* (emufinal fold) no Q register: the plain-math code keeps the quotient in a local */
 
     /* MatMul: row k of d = sum_j a[j] * b[k][j]; b rows all ones */
     {

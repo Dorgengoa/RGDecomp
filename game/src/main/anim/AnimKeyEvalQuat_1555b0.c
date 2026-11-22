@@ -3,7 +3,7 @@
 #define RGP_SELF_Dec 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "vec.h"
 
 /* AnimKeyEvalQuat_1555b0 -- the rotation-channel sampler (renames.txt: AnimSampleRotChannel).
@@ -31,27 +31,23 @@
 #pragma always_inline on
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_v1_1555b0_t; /* rg:vu0bind vf1 */
-#define v1_1555b0 RG_VU0_BIND_VF(1, rgvb_v1_1555b0_t)
+/* #define v1_1555b0 RG_VU0_BIND_VF(1, rgvb_v1_1555b0_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v2_1555b0_t; /* rg:vu0bind vf2 */
-#define v2_1555b0 RG_VU0_BIND_VF(2, rgvb_v2_1555b0_t)
+/* #define v2_1555b0 RG_VU0_BIND_VF(2, rgvb_v2_1555b0_t)  (rg:vu0plain: a local of each function) */
 
 /* lqc2 vf1,(d); lqc2 vf2,(s); vitof15.xyzw vf1,vf1; vmul.xyzw vf1,vf1,vf2; sqc2 vf1,(d) */
-static inline void Dec(rg_vu0_state *rg_vu0_p_, Vec4 *d, Vec4 *s)
+static inline void Dec(rg_u128 *rgp_vf1, rg_u128 *rgp_vf2, Vec4 *d, Vec4 *s)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
     if (d) { d = (Vec4 *)(s32)(u32)d; }
-    v1_1555b0 = *(volatile u128 *)d;
-    v2_1555b0 = *(volatile u128 *)s;
+    *rgp_vf1 = *(volatile u128 *)d;
+    *rgp_vf2 = *(volatile u128 *)s;
     if (d) { d = (Vec4 *)(s32)(u32)d; }
-    v1_1555b0 = _vitof15(v1_1555b0, 0xF, v1_1555b0);
-    v1_1555b0 = _vmul(v1_1555b0, 0xF, v1_1555b0, v2_1555b0);
-    *(u128 *)d = v1_1555b0;
+    *rgp_vf1 = rgv_itof(*rgp_vf1, RGV_XYZW, 15, *rgp_vf1);
+    *rgp_vf1 = rgv_mul(*rgp_vf1, RGV_XYZW, *rgp_vf1, *rgp_vf2);
+    *(u128 *)d = *rgp_vf1;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 typedef struct AnimClock {
@@ -82,7 +78,7 @@ typedef struct Channel {
 /*rgp*/
 
 void AnimKeyEvalQuat_1555b0(Vec4 *out, Channel *ch, f32 t)
-{ RG_VU0_FRAME;
+{  rg_u128 vf1 = 0; rg_u128 vf2 = 0;
     AnimClock clk __attribute__((aligned(16)));
     Vec4 va __attribute__((aligned(16)));
     Vec4 vb __attribute__((aligned(16)));
@@ -114,7 +110,7 @@ void AnimKeyEvalQuat_1555b0(Vec4 *out, Channel *ch, f32 t)
         *(s32 *)&va.y = ka[1];
         *(s32 *)&va.z = ka[2];
         *(s32 *)&va.w = ka[3];
-        Dec(&rg_vu0, pa, ps);
+        Dec(&vf1, &vf2, pa, ps);
         if (ps) { ps = (Vec4 *)(s32)(u32)ps; }
         if (blend == 0.0f) {
             *(u128 *)out = *(volatile u128 *)&va;
@@ -126,7 +122,7 @@ void AnimKeyEvalQuat_1555b0(Vec4 *out, Channel *ch, f32 t)
         *(s32 *)&vb.y = kb[1];
         *(s32 *)&vb.z = kb[2];
         *(s32 *)&vb.w = kb[3];
-        Dec(&rg_vu0, pb, ps);
+        Dec(&vf1, &vf2, pb, ps);
         if (out) { out = (Vec4 *)(s32)(u32)out; }
         QuatSlerp_13c270(out, &va, &vb, blend);
         return;

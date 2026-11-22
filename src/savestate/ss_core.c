@@ -20,7 +20,12 @@
 #include <string.h>
 #include <time.h>
 
+#if RG_NATIVE_ONLY
+#include "ss_stack.h"  /* the one game stack (emurt kern) */
+#include "rg_runtime.h"
+#else
 #include "ps2k_ss.h"
+#endif
 #include "rg_savestate.h"
 #include "ss_internal.h"
 
@@ -84,7 +89,7 @@ static void ss_big_free(void *p)
 /* 2 (2026-10-18): section "ram" (and the header's ram / ram_size) is the game heap
  * allocation (RG_CRT0_HEAP_ALLOC bytes, heap at +0x200), no longer a 32 MB EE-RAM image
  * (docs/NATIVE-CPU.md section 8).  Version-1 files are refused with a message. */
-#define SS_VERSION 2
+#define SS_VERSION 4   /* (emurt kern) the native game loop: one game stack, the "loop" section; older .ss states are refused */
 #define SS_PAGE 4096u
 #define SS_MAX_HOOKS 16
 #define SS_MAX_SECT 256
@@ -262,11 +267,35 @@ static int region_check(char *err, size_t cap)
                  rg_ss_error() ? rg_ss_error() : "rg_ss_init was not called");
         return -1;
     }
+#if RG_NATIVE_ONLY
+    if (!rg_gstack_fixed()) {
+        snprintf(err, cap, "the game does not run on the fixed-address game stack");
+        return -1;
+    }
+#else
     if (!ps2k_fiber_arena_on()) {
         snprintf(err, cap, "guest threads do not run on the fixed-address fiber arena");
         return -1;
     }
+#endif
     return 0;
+}
+
+/* the save states' stacks (rg_game_ss.c, before the runtime starts): rg-game the one game stack, the oracle twin the
+ * fiber arena, both at their fixed addresses in the state arena (R24) */
+#define SS_GAME_STACK (16u << 20)
+int rg_ss_stacks_on(void)
+{
+    void *base;
+    size_t size;
+    rg_ss_arena(&base, &size);
+    if (!base)
+        return -1;
+#if RG_NATIVE_ONLY
+    return rg_gstack_init(base, size, SS_GAME_STACK);
+#else
+    return ps2k_fiber_arena_set(base, size);
+#endif
 }
 
 static void fill_fhdr(ss_fhdr *h, const rg_ss_meta *meta, int nsect)
@@ -398,6 +427,21 @@ int rg_ss_save(const char *path, const rg_ss_meta *meta, char *err, size_t cap)
     }
     ss_heap_unlock();
 
+#if RG_NATIVE_ONLY
+    /* the game stack: its header page and the live part (the main flow is out at a field boundary) */
+    {
+        void *hp;
+        size_t hn;
+        uintptr_t lo, hi;
+        rg_gstack_header(&hp, &hn);
+        piece pf = {(const uint8_t *)hp, hn};
+        w_section(&w, "gstack", (uint32_t)(uintptr_t)hp, &pf, 1);
+        if (rg_gstack_saved(&lo, &hi)) {
+            piece ps = {(const uint8_t *)lo, hi - lo};
+            w_section(&w, "stack", (uint32_t)lo, &ps, 1);
+        }
+    }
+#else
     /* fibers: the slot table and every suspended stack */
     {
         void *hp;
@@ -412,6 +456,7 @@ int rg_ss_save(const char *path, const rg_ss_meta *meta, char *err, size_t cap)
             w_section(&w, "stack", (uint32_t)st[i][0], &ps, 1);
         }
     }
+#endif
 
     w_bytes(&w, k_trailer, 8);
     fill_fhdr(&h, meta, w.nsect);
@@ -445,10 +490,11 @@ static int read_hdr(FILE *f, ss_fhdr *h, char *err, size_t cap, const char *path
         return -1;
     }
     if (h->version != SS_VERSION || h->hdr_bytes != sizeof *h) {
-        snprintf(err, cap,
-                 "%s: save state format %u, this build reads %u (format 2: the ram section is the "
-                 "game heap, not a 32 MB EE-RAM image); regenerate it with tools/fixtures/regen.py",
-                 path, (unsigned)h->version, (unsigned)SS_VERSION);
+        /* (fixer r1) the explanation names what changed since the state's own format */
+        const char *why = h->version < 3 ? " (format 3: the ram section is the game heap, not a 32 MB EE-RAM image)"
+                        : h->version == 3 ? " (format 4: the native game loop and stack, no kernel table or fibers)" : "";
+        snprintf(err, cap, "%s: save state format %u, this build reads %u%s; regenerate it with tools/fixtures/regen.py",
+                 path, (unsigned)h->version, (unsigned)SS_VERSION, why);
         return -1;
     }
     uint64_t want = h->hdr_hash;
@@ -618,7 +664,11 @@ int rg_ss_load(const char *path, rg_ss_meta *meta, char *err, size_t cap)
             ok = x->h.addr == rg->ram && x->h.size == rg->ram_size;
         else if (!strcmp(nm, "heap"))
             ok = x->h.addr == rg->heap && in_range(x->h.addr, x->h.size, rg->heap, rg->heap_size);
+#if RG_NATIVE_ONLY
+        else if (!strcmp(nm, "gstack") || !strcmp(nm, "stack"))
+#else
         else if (!strcmp(nm, "fibers") || !strcmp(nm, "stack"))
+#endif
             ok = in_range(x->h.addr, x->h.size, rg->arena, rg->arena_size);
         else if (!strncmp(nm, "hook:", 5)) {
             int found = 0;
@@ -701,9 +751,17 @@ int rg_ss_load(const char *path, rg_ss_meta *meta, char *err, size_t cap)
             } else {
                 memcpy((void *)(uintptr_t)x->h.addr, x->data, x->h.size);
             }
+#if RG_NATIVE_ONLY
+        } else if (!strcmp(x->h.name, "gstack") || !strcmp(x->h.name, "stack")) {
+#else
         } else if (!strcmp(x->h.name, "fibers") || !strcmp(x->h.name, "stack")) {
+#endif
+#if RG_NATIVE_ONLY
+            if (rg_gstack_commit(x->h.addr, (uintptr_t)x->h.addr + x->h.size) != 0) {
+#else
             if (ps2k_fiber_arena_commit(x->h.addr, (uintptr_t)x->h.addr + x->h.size) != 0) {
-                snprintf(err, cap, "cannot commit fiber memory at %08x", (unsigned)x->h.addr);
+#endif
+                snprintf(err, cap, "cannot commit stack memory at %08x", (unsigned)x->h.addr);
                 rc = -1;
             } else {
                 memcpy((void *)(uintptr_t)x->h.addr, x->data, x->h.size);

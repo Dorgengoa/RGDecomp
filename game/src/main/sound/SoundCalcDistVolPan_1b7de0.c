@@ -17,7 +17,7 @@ extern Vec4 D_00481480 __attribute__((section(".sdata")));
 extern Vec4 D_00481490 __attribute__((section(".sdata")));
 
 void SoundCalcDistVolPan_1b7de0(f32 *out0, f32 *out1, Vec4 *pos, f32 lo, f32 hi)
-{ RG_VU0_FRAME;
+{ 
     Vec4 dir __attribute__((aligned(16)));
     Vec4 side __attribute__((aligned(16)));
     s32 lock;

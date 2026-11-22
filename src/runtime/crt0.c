@@ -31,11 +31,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
 
+#if RG_NATIVE_ONLY
+#include "rg_loop_host.h" /* rg_loop_main_exit (emurt kern) */
+#else
 #include "ps2k.h"
+#endif
 #include "rg_runtime.h"
 
 static struct {
@@ -53,7 +57,7 @@ static struct {
  * DMA tags hold host pointers, a tag's ADDR is 31 bits and three render overrides keep 28)
  * it must lie in [RG_HEAP_DMA_LO, RG_HEAP_DMA_HI); without it, anywhere. */
 #define HEAP_MAP_SIZE ((size_t)RG_CRT0_HEAP_ALLOC)
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) /* BSD mmap takes a free hint too (docs/MACOS.md) */
 static void *heap_alloc(void)
 {
 #if RG_HEAP_DMA_PLACEMENT
@@ -244,7 +248,11 @@ void rg_ps2_exit(int code)
     /* TODO(game link): Exit_12f4e0 also walks newlib's _atexit chain in the
      * game's reent (_impure_ptr->_atexit) and calls __cleanup; bind them here
      * once the libc band links. */
+#if RG_NATIVE_ONLY
+    rg_loop_main_exit();   /* the native game loop ends the run */
+#else
     ps2k_exit_thread();
+#endif
 }
 
 /* The default entry until the game links.  WEAK: the game build's strong

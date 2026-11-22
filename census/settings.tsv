@@ -1,16 +1,16 @@
 id	type	category	default	original	flags	menu	readers	reader_sites	values	label	src
-display.window_mode	ENUM	display	windowed	windowed	DISPLAY,ORIG	yes	11	src/host/host_sdl.c:221 src/host/host_sdl.c:222 src/host/host_sdl.c:251 src/host/host_sdl.c:252 src/host/host_sdl.c:253 src/host/host_sdl.c:657 ...	windowed|fullscreen|exclusive	Window mode	src/settings/rg_settings_core.c:108
-display.width	INT	display	1280		DISPLAY	yes	7	src/game/rg_game_main.c:1007 src/game/rg_game_main.c:1009 src/host/host_sdl.c:223 src/host/host_sdl.c:224 src/host/host_sdl.c:258 src/host/host_sdl.c:669 ...		Window width	src/settings/rg_settings_core.c:112
-display.height	INT	display	960		DISPLAY	yes	5	src/game/rg_game_main.c:1008 src/game/rg_game_main.c:1010 src/host/host_sdl.c:225 src/host/host_sdl.c:259 src/host/host_sdl.c:670		Window height	src/settings/rg_settings_core.c:115
-display.monitor	INT	display	0		DISPLAY	yes	4	src/host/host_sdl.c:636 src/host/host_sdl.c:637 src/host/host_sdl.c:2293 src/host/host_sdl.c:2314		Monitor	src/settings/rg_settings_core.c:118
-display.fullscreen_mode	STRING	display			DISPLAY	yes	3	src/host/host_sdl.c:649 src/host/host_sdl.c:650 src/host/host_sdl.c:2293		Exclusive mode	src/settings/rg_settings_core.c:121
-display.scale	ENUM	display	linear	linear	DISPLAY,ORIG	yes	7	src/host/host_sdl.c:227 src/host/host_sdl.c:228 src/host/host_sdl.c:254 src/host/host_sdl.c:632 src/host/host_sdl.c:633 src/runtime/runtime.c:688 ...	linear|nearest|integer|stretch	Scaling	src/settings/rg_settings_core.c:124
-display.vsync	BOOL	display	false	false	DISPLAY,ORIG	yes	9	src/host/host_sdl.c:229 src/host/host_sdl.c:230 src/host/host_sdl.c:255 src/host/host_sdl.c:634 src/host/host_sdl.c:634 src/host/host_sdl.c:635 ...		VSync	src/settings/rg_settings_core.c:127
+display.window_mode	ENUM	display	windowed	windowed	DISPLAY,ORIG	yes	11	src/host/host_sdl.c:231 src/host/host_sdl.c:232 src/host/host_sdl.c:261 src/host/host_sdl.c:262 src/host/host_sdl.c:263 src/host/host_sdl.c:670 ...	windowed|fullscreen|exclusive	Window mode	src/settings/rg_settings_core.c:108
+display.width	INT	display	1280		DISPLAY	yes	7	src/game/rg_game_main.c:1010 src/game/rg_game_main.c:1012 src/host/host_sdl.c:233 src/host/host_sdl.c:234 src/host/host_sdl.c:268 src/host/host_sdl.c:682 ...		Window width	src/settings/rg_settings_core.c:112
+display.height	INT	display	960		DISPLAY	yes	5	src/game/rg_game_main.c:1011 src/game/rg_game_main.c:1013 src/host/host_sdl.c:235 src/host/host_sdl.c:269 src/host/host_sdl.c:683		Window height	src/settings/rg_settings_core.c:115
+display.monitor	INT	display	0		DISPLAY	yes	4	src/host/host_sdl.c:649 src/host/host_sdl.c:650 src/host/host_sdl.c:2472 src/host/host_sdl.c:2493		Monitor	src/settings/rg_settings_core.c:118
+display.fullscreen_mode	STRING	display			DISPLAY	yes	3	src/host/host_sdl.c:662 src/host/host_sdl.c:663 src/host/host_sdl.c:2472		Exclusive mode	src/settings/rg_settings_core.c:121
+display.scale	ENUM	display	linear	linear	DISPLAY,ORIG	yes	7	src/host/host_sdl.c:237 src/host/host_sdl.c:238 src/host/host_sdl.c:264 src/host/host_sdl.c:645 src/host/host_sdl.c:646 src/runtime/runtime.c:688 ...	linear|nearest|integer|stretch	Scaling	src/settings/rg_settings_core.c:124
+display.vsync	BOOL	display	false	false	DISPLAY,ORIG	yes	9	src/host/host_sdl.c:239 src/host/host_sdl.c:240 src/host/host_sdl.c:265 src/host/host_sdl.c:647 src/host/host_sdl.c:647 src/host/host_sdl.c:648 ...		VSync	src/settings/rg_settings_core.c:127
 display.pacing	ENUM	display	host	retail	ORIG	yes	2	src/runtime/runtime.c:453 src/runtime/runtime.c:453	retail|host	Frame pacing	src/settings/rg_settings_core.c:130
-display.frame_rate	ENUM	display	original	original	ORIG	yes	5	src/runtime/runtime.c:460 src/runtime/runtime.c:461 src/runtime/runtime.c:463 src/runtime/runtime.c:2125 src/runtime/runtime.c:2126	original|30|60|120|144|165|240|display|uncapped	Frame rate cap	src/settings/rg_settings_core.c:134
+display.frame_rate	ENUM	display	original	original	ORIG	yes	5	src/runtime/runtime.c:460 src/runtime/runtime.c:461 src/runtime/runtime.c:463 src/runtime/runtime.c:2148 src/runtime/runtime.c:2149	original|30|60|120|144|165|240|display|uncapped	Frame rate cap	src/settings/rg_settings_core.c:134
 display.interpolation	BOOL	display	false	false	ORIG	yes	2	src/runtime/runtime.c:472 src/runtime/runtime.c:472		Unlocked frame rate (interpolation)	src/settings/rg_settings_core.c:138
-display.fps_counter	ENUM	display	off	off	ORIG	yes	2	src/host/host_sdl.c:689 src/host/host_sdl.c:690	off|fps|detailed	FPS counter	src/settings/rg_settings_core.c:141
-display.backend	ENUM	display	d3d11	d3d11	ORIG,RESTART	yes	2	src/runtime/runtime.c:1755 src/runtime/runtime.c:1756	d3d11|vulkan	Graphics API	src/settings/rg_settings_core.c:145
+display.fps_counter	ENUM	display	off	off	ORIG	yes	2	src/host/host_sdl.c:702 src/host/host_sdl.c:703	off|fps|detailed	FPS counter	src/settings/rg_settings_core.c:141
+display.backend	ENUM	display	d3d11	d3d11	ORIG,RESTART	yes	2	src/runtime/runtime.c:1778 src/runtime/runtime.c:1779	d3d11|vulkan	Graphics API	src/settings/rg_settings_core.c:145
 graphics.internal_res	ENUM	graphics	window	native	ORIG	yes	2	src/gpu/gpu_gfx.c:25 src/gpu/gpu_gfx.c:27	native|2x|3x|4x|5x|6x|7x|8x|window	Internal resolution	src/settings/rg_settings_core.c:151
 graphics.aspect	ENUM	graphics	4:3	4:3	DISPLAY,ORIG	yes	2	src/settings/rg_aspect.c:88 src/settings/rg_aspect.c:89	4:3|16:9|16:10|21:9|auto	Aspect ratio	src/settings/rg_settings_core.c:155
 graphics.movie_aspect	ENUM	graphics	keep	keep	ORIG	yes	2	src/settings/rg_aspect.c:90 src/settings/rg_aspect.c:91	keep|stretch	Movie aspect	src/settings/rg_settings_core.c:159
@@ -27,9 +27,9 @@ graphics.depth_of_field	ENUM	graphics	original	original	ORIG	yes	1	src/gpu/gpu_g
 graphics.motion_blur	ENUM	graphics	original	original	ORIG	yes	1	src/gpu/gpu_gfx.c:50	original|enhanced|off	Motion blur	src/settings/rg_settings_core.c:197
 graphics.lod_bias	FLOAT	graphics	0.0	0.0	ORIG,PLACEHOLDER	yes	0			Draw distance / LOD bias	src/settings/rg_settings_core.c:200
 graphics.shadow_res	ENUM	graphics	original	original	ORIG	yes	2	src/gpu/gpu_gfx.c:58 src/gpu/gpu_gfx.c:58	original|enhanced	Shadow resolution	src/settings/rg_settings_core.c:202
-graphics.raytracing	ENUM	graphics	off	off	ORIG,RESTART	yes	2	src/runtime/runtime.c:1757 src/runtime/runtime.c:1758	off|shadows|shadows_ao|shadows_ao_refl	Ray tracing	src/settings/rg_settings_core.c:208
-graphics.rt_emissive	ENUM	graphics	off	off	ORIG,RESTART	yes	2	src/runtime/runtime.c:1760 src/runtime/runtime.c:1761	off|on|overlay	Ray-traced emissive light	src/settings/rg_settings_core.c:213
-graphics.rt_gi	ENUM	graphics	off	off	ORIG,RESTART	yes	2	src/runtime/runtime.c:1762 src/runtime/runtime.c:1763	off|on|debug_overlay	Ray-traced bounce light (GI)	src/settings/rg_settings_core.c:218
+graphics.raytracing	ENUM	graphics	off	off	ORIG,RESTART	yes	2	src/runtime/runtime.c:1780 src/runtime/runtime.c:1781	off|shadows|shadows_ao|shadows_ao_refl	Ray tracing	src/settings/rg_settings_core.c:208
+graphics.rt_emissive	ENUM	graphics	off	off	ORIG,RESTART	yes	2	src/runtime/runtime.c:1783 src/runtime/runtime.c:1784	off|on|overlay	Ray-traced emissive light	src/settings/rg_settings_core.c:213
+graphics.rt_gi	ENUM	graphics	off	off	ORIG,RESTART	yes	2	src/runtime/runtime.c:1785 src/runtime/runtime.c:1786	off|on|debug_overlay	Ray-traced bounce light (GI)	src/settings/rg_settings_core.c:218
 graphics.rt_char_shadows	ENUM	graphics	replace	replace	ORIG	yes	2	src/gpu/gpu_gfx.c:59 src/gpu/gpu_gfx.c:59	replace|keep|drop	Game's character shadows with ray tracing	src/settings/rg_settings_core.c:223
 graphics.gamma	FLOAT	graphics	1.0	1.0	ORIG	yes	2	src/gpu/gpu_gfx.c:60 src/gpu/gpu_gfx.c:60		Gamma	src/settings/rg_settings_core.c:227
 graphics.brightness	FLOAT	graphics	1.0	1.0	ORIG	yes	2	src/gpu/gpu_gfx.c:61 src/gpu/gpu_gfx.c:62		Brightness	src/settings/rg_settings_core.c:230
@@ -41,50 +41,54 @@ graphics.texture_dump_movies	BOOL	graphics	false	false	ORIG	yes	2	src/gpu/gpu_gf
 accessibility.ui_scale	INT	accessibility	100	100	ORIG	yes	2	src/settings/rg_aspect.c:103 src/settings/rg_aspect.c:104		UI / text scale	src/settings/rg_settings_core.c:252
 accessibility.camera_shake	INT	accessibility	100	100	ORIG	yes	2	src/settings/rg_aspect.c:105 src/settings/rg_aspect.c:106		Camera shake	src/settings/rg_settings_core.c:255
 accessibility.flashing	ENUM	accessibility	original	original	ORIG	yes	2	src/gpu/gpu_gfx.c:57 src/gpu/gpu_gfx.c:57	original|reduced|minimal	Reduced flashing	src/settings/rg_settings_core.c:258
-accessibility.colour_blind	ENUM	accessibility	off	off	ORIG	yes	2	src/game/rg_game_main.c:1158 src/game/rg_game_main.c:1159	off|protanopia|deuteranopia|tritanopia	Colour-blind markers	src/settings/rg_settings_core.c:261
-audio.enabled	BOOL	audio	true	true	ORIG,RESTART	yes	5	src/host/host_sdl.c:231 src/host/host_sdl.c:232 src/host/host_sdl.c:256 src/runtime/runtime.c:684 src/runtime/runtime.c:685		Sound	src/settings/rg_settings_core.c:267
-audio.master_volume	INT	audio	100	100	ORIG	yes	2	src/host/host_sdl.c:679 src/host/host_sdl.c:680		Master volume	src/settings/rg_settings_core.c:269
-audio.latency_ms	INT	audio	64			yes	5	src/host/host_sdl.c:233 src/host/host_sdl.c:234 src/host/host_sdl.c:234 src/host/host_sdl.c:681 src/host/host_sdl.c:682		Audio buffer (ms)	src/settings/rg_settings_core.c:271
-audio.music_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2036		Music volume	src/settings/rg_settings_core.c:276
-audio.effects_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2036		Effects volume	src/settings/rg_settings_core.c:279
-audio.voice_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2036		Voice volume	src/settings/rg_settings_core.c:282
-audio.movie_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2037		Movie volume	src/settings/rg_settings_core.c:285
-audio.background	BOOL	audio	true	true	ORIG	yes	2	src/host/host_sdl.c:683 src/host/host_sdl.c:684		Play audio when unfocused	src/settings/rg_settings_core.c:289
-audio.device	STRING	audio				yes	3	src/host/host_sdl.c:685 src/host/host_sdl.c:686 src/host/host_sdl.c:2292		Output device	src/settings/rg_settings_core.c:292
+accessibility.colour_blind	ENUM	accessibility	off	off	ORIG	yes	2	src/game/rg_game_main.c:1161 src/game/rg_game_main.c:1162	off|protanopia|deuteranopia|tritanopia	Colour-blind markers	src/settings/rg_settings_core.c:261
+audio.enabled	BOOL	audio	true	true	ORIG,RESTART	yes	5	src/host/host_sdl.c:241 src/host/host_sdl.c:242 src/host/host_sdl.c:266 src/runtime/runtime.c:684 src/runtime/runtime.c:685		Sound	src/settings/rg_settings_core.c:267
+audio.master_volume	INT	audio	100	100	ORIG	yes	2	src/host/host_sdl.c:692 src/host/host_sdl.c:693		Master volume	src/settings/rg_settings_core.c:269
+audio.latency_ms	INT	audio	64			yes	5	src/host/host_sdl.c:243 src/host/host_sdl.c:244 src/host/host_sdl.c:244 src/host/host_sdl.c:694 src/host/host_sdl.c:695		Audio buffer (ms)	src/settings/rg_settings_core.c:271
+audio.music_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2059		Music volume	src/settings/rg_settings_core.c:276
+audio.effects_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2059		Effects volume	src/settings/rg_settings_core.c:279
+audio.voice_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2059		Voice volume	src/settings/rg_settings_core.c:282
+audio.movie_volume	INT	audio	100	100	ORIG	yes	1	src/runtime/runtime.c:2060		Movie volume	src/settings/rg_settings_core.c:285
+audio.background	BOOL	audio	true	true	ORIG	yes	2	src/host/host_sdl.c:696 src/host/host_sdl.c:697		Play audio when unfocused	src/settings/rg_settings_core.c:289
+audio.device	STRING	audio				yes	3	src/host/host_sdl.c:698 src/host/host_sdl.c:699 src/host/host_sdl.c:2471		Output device	src/settings/rg_settings_core.c:292
 saves.dir	STRING	saves			RESTART	yes	2	src/runtime/runtime.c:690 src/runtime/runtime.c:693		Saves folder	src/settings/rg_settings_core.c:297
-saves.backup_keep	INT	saves	5		RESTART	yes	4	src/game/rg_game_main.c:1564 src/game/rg_game_main.c:1565 src/runtime/runtime.c:1274 src/runtime/runtime.c:1275		Save backups kept	src/settings/rg_settings_core.c:300
+saves.backup_keep	INT	saves	5		RESTART	yes	4	src/game/rg_game_main.c:1585 src/game/rg_game_main.c:1586 src/runtime/runtime.c:1297 src/runtime/runtime.c:1298		Save backups kept	src/settings/rg_settings_core.c:300
 gameplay.text_speed	ENUM	gameplay	original	original	GAMEPLAY,ORIG	yes	2	src/settings/rg_aspect.c:108 src/settings/rg_aspect.c:109	original|fast|instant	Text speed	src/settings/rg_settings_core.c:305
-gameplay.battle_speed	ENUM	gameplay	original	original	GAMEPLAY,ORIG	yes	2	src/game/rg_game_main.c:1240 src/game/rg_game_main.c:1240	original|1.5x|2x|3x	Battle speed	src/settings/rg_settings_core.c:309
+gameplay.battle_speed	ENUM	gameplay	original	original	GAMEPLAY,ORIG	yes	2	src/game/rg_game_main.c:1248 src/game/rg_game_main.c:1248	original|1.5x|2x|3x	Battle speed	src/settings/rg_settings_core.c:309
 gameplay.frog_log_order	ENUM	gameplay	original	original	GAMEPLAY,ORIG	yes	2	src/settings/rg_aspect.c:111 src/settings/rg_aspect.c:112	original|sorted	Frog Log order	src/settings/rg_settings_core.c:313
 system.throttle	BOOL	system	true	true	HIDDEN,ORIG,RESTART	no	2	src/runtime/runtime.c:682 src/runtime/runtime.c:683		Real-time pacing	src/settings/rg_settings_core.c:321
-system.screenshot_dir	STRING	system	.			yes	4	src/host/host_sdl.c:235 src/host/host_sdl.c:236 src/host/host_sdl.c:691 src/host/host_sdl.c:692		Screenshot folder	src/settings/rg_settings_core.c:324
+system.screenshot_dir	STRING	system	.			yes	4	src/host/host_sdl.c:245 src/host/host_sdl.c:246 src/host/host_sdl.c:704 src/host/host_sdl.c:705		Screenshot folder	src/settings/rg_settings_core.c:324
 system.discord	BOOL	system	true			yes	3	src/runtime/runtime.c:353 src/runtime/runtime.c:353 src/runtime/runtime.c:366		Discord activity	src/settings/rg_settings_core.c:328
 system.discord_app_id	STRING	system			HIDDEN,RESTART	no	2	src/runtime/runtime.c:380 src/runtime/runtime.c:382		Discord application ID	src/settings/rg_settings_core.c:331
 system.discord_details	BOOL	system	true			yes	3	src/runtime/runtime.c:350 src/runtime/runtime.c:351 src/runtime/runtime.c:366		Discord: show chapter	src/settings/rg_settings_core.c:334
-input.deadzone_move	FLOAT	controls	0.25			yes	2	src/host/host_input.c:538 src/host/host_input.c:539		Move stick deadzone	src/host/host_input.c:431
-input.deadzone_camera	FLOAT	controls	0.25			yes	1	src/host/host_input.c:540		Camera stick deadzone	src/host/host_input.c:433
-input.trigger_threshold	FLOAT	controls	0.35			yes	1	src/host/host_input.c:541		Analog-as-button threshold	src/host/host_input.c:435
-input.sensitivity_move	FLOAT	controls	1.0			yes	1	src/host/host_input.c:542		Move sensitivity	src/host/host_input.c:438
-input.sensitivity_camera	FLOAT	controls	1.0			yes	1	src/host/host_input.c:543		Camera sensitivity	src/host/host_input.c:440
-input.invert_move_x	BOOL	controls	false			yes	1	src/host/host_input.c:544		Invert move X	src/host/host_input.c:442
-input.invert_move_y	BOOL	controls	false			yes	1	src/host/host_input.c:545		Invert move Y	src/host/host_input.c:443
-input.invert_camera_x	BOOL	controls	false			yes	1	src/host/host_input.c:546		Invert camera X	src/host/host_input.c:444
-input.invert_camera_y	BOOL	controls	false			yes	1	src/host/host_input.c:547		Invert camera Y	src/host/host_input.c:445
-input.mouse_sensitivity	FLOAT	controls	1.0			yes	1	src/host/host_input.c:548		Mouse sensitivity	src/host/host_input.c:446
-input.mouse_look	BOOL	controls	true	false	ORIG	yes	2	src/host/host_input.c:1470 src/host/host_input.c:1471		Mouse camera	src/host/host_input.c:451
-input.mouse_yaw_scale	FLOAT	controls	1.0			yes	1	src/host/host_input.c:1474		Mouse camera speed (horizontal)	src/host/host_input.c:454
-input.mouse_pitch_scale	FLOAT	controls	1.0			yes	1	src/host/host_input.c:1475		Mouse camera speed (vertical)	src/host/host_input.c:457
-input.mouse_invert_x	BOOL	controls	false			yes	1	src/host/host_input.c:1476		Mouse camera: invert X	src/host/host_input.c:460
-input.mouse_invert_y	BOOL	controls	false			yes	1	src/host/host_input.c:1477		Mouse camera: invert Y	src/host/host_input.c:461
-input.vibration	FLOAT	controls	1.0		HIDDEN	no	1	src/host/host_input.c:549		Vibration strength (unused: the game never vibrates)	src/host/host_input.c:464
-input.stick_compensation	BOOL	controls	false	false	GAMEPLAY,ORIG	yes	2	src/host/host_input.c:550 src/host/host_input.c:551		Stick dead-zone compensation	src/host/host_input.c:468
-input.stick_ds2_range	BOOL	controls	true			yes	2	src/host/host_input.c:552 src/host/host_input.c:553		Gamepad sticks: DualShock 2 range	src/host/host_input.c:473
-input.camera_convention	ENUM	controls	pc	original	ORIG	yes	2	src/host/host_input.c:554 src/host/host_input.c:555	pc|original	Camera stick direction	src/host/host_input.c:478
-input.players	ENUM	controls	one			yes	1	src/host/host_input.c:556	one|two	Players	src/host/host_input.c:485
-input.min_press_fields	INT	controls	2			yes	3	src/host/host_input.c:557 src/host/host_input.c:1104 src/host/host_input.c:1104		Minimum press length	src/host/host_input.c:487
-prompts.style	ENUM	controls	RG_PROMPTS_AUTO	RG_PROMPTS_PLAYSTATION	ORIG	yes	4	src/host/host_sdl.c:756 src/host/host_sdl.c:757 src/host/host_sdl.c:934 src/host/host_sdl.c:935	auto|playstation|xbox|nintendo|keyboard	Button prompts	src/host/host_input.c:492
-input.overlay_chord	BINDING	controls_ui	pad:back, pad:start	pad:back, pad:start	ORIG	yes	2	src/host/host_input.c:1098 src/host/host_input.c:1100		Open / close settings: hold together	src/host/host_input.c:501
-input.overlay_chord_hold	FLOAT	controls_ui	1.0	1.0	ORIG	yes	1	src/host/host_input.c:1102		Open / close settings: hold time	src/host/host_input.c:508
+input.deadzone_move	FLOAT	controls	0.25			yes	2	src/host/host_input.c:558 src/host/host_input.c:559		Move stick deadzone	src/host/host_input.c:433
+input.deadzone_camera	FLOAT	controls	0.25			yes	1	src/host/host_input.c:560		Camera stick deadzone	src/host/host_input.c:435
+input.trigger_threshold	FLOAT	controls	0.35			yes	1	src/host/host_input.c:561		Analog-as-button threshold	src/host/host_input.c:437
+input.sensitivity_move	FLOAT	controls	1.0			yes	1	src/host/host_input.c:562		Move sensitivity	src/host/host_input.c:440
+input.sensitivity_camera	FLOAT	controls	1.0			yes	1	src/host/host_input.c:563		Camera sensitivity	src/host/host_input.c:442
+input.invert_move_x	BOOL	controls	false			yes	1	src/host/host_input.c:564		Invert move X	src/host/host_input.c:444
+input.invert_move_y	BOOL	controls	false			yes	1	src/host/host_input.c:565		Invert move Y	src/host/host_input.c:445
+input.invert_camera_x	BOOL	controls	false			yes	1	src/host/host_input.c:566		Invert camera X	src/host/host_input.c:446
+input.invert_camera_y	BOOL	controls	false			yes	1	src/host/host_input.c:567		Invert camera Y	src/host/host_input.c:447
+input.mouse_sensitivity	FLOAT	controls	1.0			yes	1	src/host/host_input.c:568		Mouse sensitivity	src/host/host_input.c:448
+input.mouse_look	BOOL	controls	true	false	ORIG	yes	2	src/host/host_input.c:1504 src/host/host_input.c:1505		Mouse camera	src/host/host_input.c:453
+input.mouse_yaw_scale	FLOAT	controls	1.0			yes	1	src/host/host_input.c:1508		Mouse camera speed (horizontal)	src/host/host_input.c:456
+input.mouse_pitch_scale	FLOAT	controls	1.0			yes	1	src/host/host_input.c:1509		Mouse camera speed (vertical)	src/host/host_input.c:459
+input.mouse_invert_x	BOOL	controls	false			yes	1	src/host/host_input.c:1510		Mouse camera: invert X	src/host/host_input.c:462
+input.mouse_invert_y	BOOL	controls	false			yes	1	src/host/host_input.c:1511		Mouse camera: invert Y	src/host/host_input.c:463
+input.vibration	FLOAT	controls	1.0		HIDDEN	no	1	src/host/host_input.c:569		Vibration strength (unused: the game never vibrates)	src/host/host_input.c:466
+input.stick_compensation	BOOL	controls	false	false	GAMEPLAY,ORIG	yes	2	src/host/host_input.c:570 src/host/host_input.c:571		Stick dead-zone compensation	src/host/host_input.c:470
+input.stick_ds2_range	BOOL	controls	true			yes	2	src/host/host_input.c:572 src/host/host_input.c:573		Gamepad sticks: DualShock 2 range	src/host/host_input.c:475
+input.camera_convention	ENUM	controls	pc	original	ORIG	yes	2	src/host/host_input.c:574 src/host/host_input.c:575	pc|original	Camera stick direction	src/host/host_input.c:480
+input.players	ENUM	controls	one			yes	1	src/host/host_input.c:576	one|two	Players	src/host/host_input.c:487
+input.min_press_fields	INT	controls	2			yes	5	src/host/host_input.c:577 src/host/host_input.c:1124 src/host/host_input.c:1124 src/host/host_input.c:1138 src/host/host_input.c:1138		Minimum press length	src/host/host_input.c:489
+prompts.style	ENUM	controls	RG_PROMPTS_AUTO	RG_PROMPTS_PLAYSTATION	ORIG	yes	4	src/host/host_sdl.c:796 src/host/host_sdl.c:797 src/host/host_sdl.c:981 src/host/host_sdl.c:982	auto|playstation|xbox|nintendo|keyboard	Button prompts	src/host/host_input.c:494
+input.overlay_chord	BINDING	controls_ui	pad:back, pad:start	pad:back, pad:start	ORIG	yes	2	src/host/host_input.c:1118 src/host/host_input.c:1120		Open / close settings: hold together	src/host/host_input.c:503
+input.overlay_chord_hold	FLOAT	controls_ui	1.0	1.0	ORIG	yes	3	src/host/host_input.c:1122 src/host/host_input.c:1136 src/host/host_input.c:1137		Open / close settings: hold time	src/host/host_input.c:510
+input.free_camera	BOOL	controls_ui	true	false	ORIG	yes	3	src/host/host_input.c:1133 src/host/host_sdl.c:644 src/host/host_sdl.c:644		Free camera (photo mode)	src/host/host_input.c:515
+input.free_camera_chord	BINDING	controls_ui	pad:leftstick, pad:rightstick			yes	2	src/host/host_input.c:1133 src/host/host_input.c:1134		Free camera: hold together	src/host/host_input.c:520
+input.free_camera_speed	FLOAT	controls_ui	1.0			yes	1	src/game/rg_freecam.c:113		Free camera: speed	src/host/host_input.c:526
+input.free_camera_hud	BOOL	controls_ui	false			yes	2	src/game/rg_freecam.c:111 src/game/rg_freecam.c:112		Free camera: show the HUD	src/host/host_input.c:529
 input.bind.move_left	BINDING	controls	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Move left	src/host/host_input.c:27
 input.bind.move_right	BINDING	controls	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Move right	src/host/host_input.c:28
 input.bind.move_up	BINDING	controls	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Move forward	src/host/host_input.c:29
@@ -119,3 +123,4 @@ input.bind.ui_back	BINDING	controls_ui	(rg_actions_default)			yes	1	src/host/hos
 input.bind.ui_page_prev	BINDING	controls_ui	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Menu: previous page	src/host/host_input.c:61
 input.bind.ui_page_next	BINDING	controls_ui	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Menu: next page	src/host/host_input.c:62
 input.bind.ui_overlay	BINDING	controls_ui	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Open / close settings	src/host/host_input.c:63
+input.bind.ui_free_camera	BINDING	controls_ui	(rg_actions_default)			yes	1	src/host/host_input.c:rg_actions_from_settings (generic)		Free camera on / off	src/host/host_input.c:64

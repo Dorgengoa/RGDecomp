@@ -2,7 +2,7 @@
 #define RGP_SELF_VecSubDotXZ_1cba10 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 typedef rg_u128 u128;
 
@@ -15,13 +15,13 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_v4_1cba10_t; /* rg:vu0bind vf4 */
-#define v4_1cba10 RG_VU0_BIND_VF(4, rgvb_v4_1cba10_t)
+/* #define v4_1cba10 RG_VU0_BIND_VF(4, rgvb_v4_1cba10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v5_1cba10_t; /* rg:vu0bind vf5 */
-#define v5_1cba10 RG_VU0_BIND_VF(5, rgvb_v5_1cba10_t)
+/* #define v5_1cba10 RG_VU0_BIND_VF(5, rgvb_v5_1cba10_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v6_1cba10_t; /* rg:vu0bind vf6 */
-#define v6_1cba10 RG_VU0_BIND_VF(6, rgvb_v6_1cba10_t)
+/* #define v6_1cba10 RG_VU0_BIND_VF(6, rgvb_v6_1cba10_t)  (rg:vu0plain: a local of each function) */
 
 
 #pragma optimization_level 1
@@ -29,16 +29,16 @@ typedef u128 __attribute__((aligned(4))) rgvb_v6_1cba10_t; /* rg:vu0bind vf6 */
 #pragma opt_common_subs on
 
 f32 VecSubDotXZ_1cba10(u128 *a, u128 *b, u128 *c)
-{ RG_VU0_FRAME;
+{  rg_u128 v4_1cba10 = 0; rg_u128 v5_1cba10 = 0; rg_u128 v6_1cba10 = 0;
     f32 r;
 
     v4_1cba10 = *(volatile u128 *)a;
     v5_1cba10 = *(volatile u128 *)b;
     v6_1cba10 = *(volatile u128 *)c;
     if (c) { a = (u128 *)(s32)(u32)a; }
-    _vsub(v4_1cba10, 0xF, v4_1cba10, v5_1cba10);
-    _vmul(v4_1cba10, 0xA, v4_1cba10, v6_1cba10);
-    _vaddbc(v4_1cba10, 8, v4_1cba10, v4_1cba10, 2);
+    v4_1cba10 = rgv_sub(v4_1cba10, RGV_XYZW, v4_1cba10, v5_1cba10);
+    v4_1cba10 = rgv_mul(v4_1cba10, RGV_XZ, v4_1cba10, v6_1cba10);
+    v4_1cba10 = rgv_addbc(v4_1cba10, RGV_X, v4_1cba10, v4_1cba10, RGV_FZ);
     b = *(u128 **)&v4_1cba10;
     r = *(f32 *)&v4_1cba10;
     if (a) { r = -(-r); }

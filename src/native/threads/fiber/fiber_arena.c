@@ -32,7 +32,8 @@
 #define FA_SUPPORTED 1
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
+#elif (defined(__linux__) && (defined(__i386__) || defined(__x86_64__))) || (defined(__APPLE__) && defined(__x86_64__))
+/* FA_LINUX = the POSIX path; macOS x86_64 uses the same SysV frames (docs/MACOS.md) */
 #define FA_SUPPORTED 1
 #define FA_LINUX 1
 #include <sys/mman.h>
@@ -78,6 +79,12 @@ _Static_assert(sizeof(fa_header) <= FA_HDR_BYTES, "fa_header must fit the header
 static uintptr_t g_base;
 static size_t g_size;
 static fa_header *g_hdr;
+/* a C symbol as naked asm spells it (Mach-O adds `_`) */
+#if defined(__APPLE__)
+#define FA_ASYM(s) "_" #s
+#else
+#define FA_ASYM(s) #s
+#endif
 static fa_fiber g_host; /* the scheduler (host thread); its sp is written by every switch away */
 
 #if FA_SUPPORTED
@@ -202,7 +209,7 @@ __attribute__((naked, used)) static void fa_start(void)
 {
     __asm__ volatile(
         "movq %r12, %rdi\n\t"
-        "call fa_entry\n\t"
+        "call " FA_ASYM(fa_entry) "\n\t"
         "ud2\n\t");
 }
 #elif defined(FA_LINUX)
@@ -301,7 +308,7 @@ __attribute__((naked, used)) static void fa_start(void)
     __asm__ volatile(
         "movq %r12, %rcx\n\t"
         "subq $32, %rsp\n\t"
-        "call fa_entry\n\t"
+        "call " FA_ASYM(fa_entry) "\n\t"
         "ud2\n\t");
 }
 #else

@@ -15,7 +15,7 @@ typedef struct V4 { f32 x, y, z, w; } __attribute__((aligned(16))) V4;
 /*rgp*/
 
 void VecRotateAxisPair_1d78a0(V4 *out, V4 *in, V4 *axis, f32 ang)
-{ RG_VU0_FRAME;
+{ 
     V4 q0 __attribute__((aligned(16)));
     V4 q1 __attribute__((aligned(16)));
     V4 q2 __attribute__((aligned(16)));

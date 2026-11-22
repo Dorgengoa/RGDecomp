@@ -43,20 +43,26 @@ static int t_game(void)
         uint8_t hdr[40];
         CHECK(rg_movie_g_read_ss(hdr, 40) == 40 && !memcmp(hdr, "SShd", 4), "SS stream");
         CHECK(rg_movie_g_update(1) & 1, "started");
-        uint8_t *buf = (uint8_t *)malloc((size_t)w * h * 4);
+        const uint8_t *buf = NULL;
         unsigned shown = 0;
         int fl = 0;
         for (uint64_t k = 0; k < 2000 && !(fl & 2); k++) {
             g_now = k * 2460060ull;
             fl = rg_movie_g_update(1);
-            if (k % 2 == 0) shown += (unsigned)rg_movie_g_take_frame(buf);
+            if (k % 2 == 0) {
+                const void *px = rg_movie_g_take_frame_rgba();
+                if (px) {
+                    buf = (const uint8_t *)px;
+                    shown++;
+                }
+            }
             if (k == 100) {
                 unsigned before = shown;
                 rg_movie_g_pause(1);
                 for (int j = 0; j < 50; j++) {
                     g_now += 2460060ull;
                     rg_movie_g_update(1);
-                    shown += (unsigned)rg_movie_g_take_frame(buf);
+                    shown += rg_movie_g_take_frame_rgba() != NULL;
                 }
                 CHECK(shown == before, "frames while paused");
                 rg_movie_g_pause(0);
@@ -66,8 +72,7 @@ static int t_game(void)
         CHECK(fl & 2, "finished");
         CHECK(shown >= 205 && shown <= 210 && rg_movie_g_frames_decoded() == 210, "shown %u decoded %u", shown,
               rg_movie_g_frames_decoded());
-        CHECK(buf[3] == 0x80, "PS2 block alpha");
-        free(buf);
+        CHECK(buf && buf[3] == 0x80, "frame alpha");
         rg_movie_g_close();
         CHECK(rg_movie_g_update(1) == 2, "closed reads finished");
     }

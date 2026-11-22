@@ -50,6 +50,11 @@ typedef struct nr_comp_strip {
  * nothing), or -1 when there are more than cap */
 int nr_comp_strips(const nr_comp_in *in, nr_comp_strip *out, int cap);
 
+/* (emufinal finisher mesh r2; in nr_scene.c) the composite program's flag in the raw session the caller opened on
+ * builder h (rg2d_raw_open), where the game CALLed the program's packet 0x445C60: 0, or -1 (no raw session: not
+ * drawn, counted) */
+int nr_comp_program_raw(void *h);
+
 #ifdef __cplusplus
 }
 #endif

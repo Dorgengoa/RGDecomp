@@ -9,17 +9,17 @@
    matrix times vector, w taken from the VECTOR. */
 
 void MtxMulVec4_13c900(Vec4 *pd, const Mtx4 *pm, const Vec4 *pv)
-{ RG_VU0_FRAME;
+{  rg_u128 vf4 = 0; rg_u128 vf5 = 0; rg_u128 vf6 = 0; rg_u128 vf7 = 0; rg_u128 vf8 = 0; rg_u128 vf9 = 0; rg_u128 vacc = 0;
     { /* [port] vu0asm: asm block -> VU0 model */
-rg_vu0_lqc2(4, (char *)(pm)); /* lqc2         vf4, 0(pm) */
-rg_vu0_lqc2(5, (char *)(pm) + 0x10); /* lqc2         vf5, 0x10(pm) */
-rg_vu0_lqc2(6, (char *)(pm) + 0x20); /* lqc2         vf6, 0x20(pm) */
-rg_vu0_lqc2(7, (char *)(pm) + 0x30); /* lqc2         vf7, 0x30(pm) */
-rg_vu0_lqc2(8, (char *)(pv)); /* lqc2         vf8, 0(pv) */
-rg_vu0_fmac(RG_VMULA, RG_XYZW, 0, 4, 8, RG_BC_X); /* vmulax.xyzw  ACC, vf4, vf8x */
-rg_vu0_fmac(RG_VMADDA, RG_XYZW, 0, 5, 8, RG_BC_Y); /* vmadday.xyzw ACC, vf5, vf8y */
-rg_vu0_fmac(RG_VMADDA, RG_XYZW, 0, 6, 8, RG_BC_Z); /* vmaddaz.xyzw ACC, vf6, vf8z */
-rg_vu0_fmac(RG_VMADD, RG_XYZW, 9, 7, 8, RG_BC_W); /* vmaddw.xyzw  vf9, vf7, vf8w */
-rg_vu0_sqc2(9, (char *)(pd)); /* sqc2         vf9, 0(pd) */
+vf4 = rgv_ld((char *)(pm)); /* lqc2         vf4, 0(pm) */
+vf5 = rgv_ld((char *)(pm) + 0x10); /* lqc2         vf5, 0x10(pm) */
+vf6 = rgv_ld((char *)(pm) + 0x20); /* lqc2         vf6, 0x20(pm) */
+vf7 = rgv_ld((char *)(pm) + 0x30); /* lqc2         vf7, 0x30(pm) */
+vf8 = rgv_ld((char *)(pv)); /* lqc2         vf8, 0(pv) */
+vacc = rgv_mulbc(vacc, RGV_XYZW, vf4, vf8, RGV_FX); /* vmulax.xyzw  ACC, vf4, vf8x */
+vacc = rgv_maddbc(vacc, RGV_XYZW, vacc, vf5, vf8, RGV_FY); /* vmadday.xyzw ACC, vf5, vf8y */
+vacc = rgv_maddbc(vacc, RGV_XYZW, vacc, vf6, vf8, RGV_FZ); /* vmaddaz.xyzw ACC, vf6, vf8z */
+vf9 = rgv_maddbc(vf9, RGV_XYZW, vacc, vf7, vf8, RGV_FW); /* vmaddw.xyzw  vf9, vf7, vf8w */
+rgv_st((char *)(pd), vf9); /* sqc2         vf9, 0(pd) */
 }
 }

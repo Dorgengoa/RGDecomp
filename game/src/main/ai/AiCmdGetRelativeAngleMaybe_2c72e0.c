@@ -31,7 +31,7 @@ extern f32 D_0047D358;
 /*rgp*/
 
 s32 AiCmdGetRelativeAngleMaybe_2c72e0(u8 *arg0)
-{ RG_VU0_FRAME;
+{ 
     s32 *o;
     u128 rot;
     u128 pos;

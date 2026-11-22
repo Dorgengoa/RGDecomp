@@ -9,6 +9,11 @@
 #include "graphics_internal.h"
 #include "libpkt.h"
 
+/* (emufinal finish r3) The oracle twin's GIF packet builder only: the native-only rg-game does not build this file
+ * (src/sce/graphics/CMakeLists.txt; no native caller builds a GIF chain: the flip is port/rg_disp.h rg_disp_copy, the
+ * font and the movie are direct calls), so its native branches (fcmd2: the chain segments named to libdma_native, no
+ * tag word, no QWC patch) are gone with the typed chain store. */
+
 void sceGifPkInit(sceGifPacket *pk, void *base)
 {
     pk->pCurrent = (uint32_t *)base;
@@ -61,12 +66,8 @@ void sceGifPkRef(sceGifPacket *pk, uint64_t addr, uint32_t size, uint32_t opt1, 
 {
     uint32_t *c = sceGifPkTerminate(pk);
     uint32_t a = (uint32_t)addr;
-#if RG_GRAPHICS_NATIVE
-    /* the DMA address is the host pointer, whole (docs/NATIVE-RENDER.md "DMA addresses") */
-#else
     if (g_rg_dmac && g_rg_dmac->mem_mode == DMAC_MEM_HOST) a = dmac_addr_of(g_rg_dmac, (const void *)(uintptr_t)a);
     else a &= 0x9FFFFFFFu;
-#endif
     c[0] = flag | size | 0x30000000u;
     c[1] = a;
     c[2] = opt1;

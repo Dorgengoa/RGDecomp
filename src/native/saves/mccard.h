@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: CC0-1.0 */
-/* PS2 memory card model backed by a host directory per slot (docs/PADMC.md,
- * docs/SAVES.md).
+/* The memory-card FILE STORE (lane emurt dev; docs/SAVES.md, docs/PADMC.md): the game's two
+ * cards as one host directory per slot.  The FORMAT is the compatibility contract (cards written
+ * by any port version load in any other, both ways): directory layout, file names, bytes,
+ * icon.sys, the .card meta lines, the index and the backups.
  *
  *   <root>/card<N>/            the card in slot N (1, 2): PS2 directories and files
  *                              are plain host directories and files (icon.sys, *.ico,
@@ -15,21 +17,19 @@
  *                              the game first changes it (backup_keep newest kept)
  *
  * Host writes are crash-safe: a file opened for writing is buffered and replaces the
- * host file atomically (temp file + rename) on sceMcFlush / sceMcClose; metadata and
- * the index are written the same way. A killed process never leaves a half-written
- * file; `durable` extends that to power loss. Older layouts (<root>/slot0, slot1) are moved
- * to card1 / card2 on load.
+ * host file atomically (temp file + rename) on flush / close; metadata and the index are
+ * written the same way. A killed process never leaves a half-written file; `durable`
+ * extends that to power loss. Older layouts (<root>/slot0, slot1) are moved to card1 /
+ * card2 on load.
  *
- * What the game can observe follows the PS2 card: type 2 (PS2), an 8 MB card of
- * 1 KB clusters (free space accounting below), formatted / unformatted state,
- * directory entries with the sceMcTblGetDir stat/attr/time fields, listing in
- * creation order with "." and "..", wildcard (* ?) GetDir patterns, and the libmc
- * error codes. Kernel-agnostic and synchronous.
- *
- * This is the native save service (docs/NATIVE-IOP.md): libmc calls it directly in
- * RG_IOP=native (the default); the mcserv HLE (src/ps2/padmc/mcserv.c, the RG_IOP=hle
- * oracle) calls the same functions from its SIF server.  The card time model below
- * (how long an operation takes on the virtual clock) is shared by both.
+ * The game-visible answers are computed from the files: card type 2, an 8 MB card of 1 KB
+ * clusters (free space accounting below), formatted / unformatted, the game's 64-byte
+ * directory entries (stat / attr / time fields), listing in creation order with "." and
+ * "..", wildcard (* ?) list patterns, and the result codes the game compares.  Every call
+ * completes on the host files when it is made: no command queue, no timing.  Users: the
+ * game's save calls (rg_save.c), the settings overlay's save manager (mc_menu.c), the PCSX2
+ * card import (mc_import.c) and, in the oracle build only, the card server HLE
+ * (src/ps2/padmc/mcserv.c).
  */
 #ifndef RG_PS2_MCCARD_H
 #define RG_PS2_MCCARD_H
@@ -43,7 +43,7 @@ extern "C" {
 #define MC_PATH_MAX 1024
 #define MC_NAME_MAX 32 /* including the NUL */
 
-/* libmc / mcman result codes */
+/* card results, the values the game compares (the retail card library numbering) */
 #define MC_RES_SUCCEED       0
 #define MC_RES_CHANGEDCARD  (-1)
 #define MC_RES_NOFORMAT     (-2)
@@ -57,7 +57,7 @@ extern "C" {
  * "no card"; -12 is mcman's detect failure. Unverified against a trace. */
 #define MC_RES_NOCARD       (-12)
 
-/* card types (sceMcGetInfo *type) */
+/* card types (the card-info call *type) */
 #define MC_TYPE_NONE 0
 #define MC_TYPE_PS1  1
 #define MC_TYPE_PS2  2
@@ -144,24 +144,14 @@ int mccard_inited(void);
 const mccard_config *mccard_get_config(void);
 const char *mccard_root(void);
 
-/* hot-plug (tests / host UI). Ejecting drops writes not yet flushed or closed (the
- * host files keep their last committed contents); descriptors open on the card then
- * fail with MC_RES_NOCARD until closed. */
-int mccard_insert(int port, int policy); /* load the slot dir (created per policy) */
-void mccard_eject(int port);
-/* Fault injection (tests, host "pull the card" UI): the `after`-th card operation on
- * `port` from now (1 = the next one) fails with `result` instead of running.
- * MC_RES_NOCARD also ejects the card at that moment, as pulling it mid-save does.
- * after <= 0 disarms. */
-void mccard_inject_fault(int port, int after, int result);
 int mccard_present(int port);
-/* the next sceMcGetInfo of `port` reports MC_RES_CHANGEDCARD, as after a card swap (the
+/* the next card-info call of `port` reports MC_RES_CHANGEDCARD, as after a card swap (the
  * overlay's import changed the card under a running game: mc_menu.c) */
 void mccard_mark_changed(int port);
 int mccard_formatted(int port);
 uint32_t mccard_free(int port);  /* free clusters (0 if no card / unformatted) */
 
-/* ---- card operations: >= 0 success, MC_RES_* on error -------------------------- */
+/* ---- card calls: >= 0 success, MC_RES_* on error; each completes on the host files ---- */
 int mccard_getinfo(int port, int *type, int *free_clusters, int *format);
 int mccard_open(int port, const char *path, int mode); /* fd, or 0 for MC_O_MKDIR */
 int mccard_close(int fd);
@@ -176,29 +166,7 @@ int mccard_getdir(int port, const char *path, int cont, int maxent, mc_dirent *o
 int mccard_setinfo(int port, const char *path, const mc_dirent *info, unsigned flags);
 int mccard_delete(int port, const char *path);
 int mccard_format(int port);
-int mccard_unformat(int port);
-int mccard_entspace(int port, const char *path);
 int mccard_open_count(void);
-
-/* ---- card time: virtual bus cycles an operation takes (docs/PADMC.md "Timing") ---- */
-typedef struct mc_time_config {
-    uint64_t op_cycles;           /* every operation (default 1 ms) */
-    uint64_t read_cycles_per_kb;  /* default 2.5 ms per KB (~400 KB/s) */
-    uint64_t write_cycles_per_kb; /* default 6 ms per KB (~170 KB/s) */
-    uint64_t format_cycles;       /* default 2 s */
-} mc_time_config;
-void mc_time_default_config(mc_time_config *c);
-void mc_time_configure(const mc_time_config *c); /* NULL = defaults */
-const mc_time_config *mc_time_get_config(void);
-/* Operations (numbered as retail libmc's RPC function numbers). */
-enum {
-    MC_OP_GETINFO = 0x01, MC_OP_OPEN = 0x02, MC_OP_CLOSE = 0x03, MC_OP_SEEK = 0x04,
-    MC_OP_READ = 0x05, MC_OP_WRITE = 0x06, MC_OP_FLUSH = 0x0A, MC_OP_CHDIR = 0x0C,
-    MC_OP_GETDIR = 0x0D, MC_OP_SETINFO = 0x0E, MC_OP_DELETE = 0x0F, MC_OP_FORMAT = 0x10,
-    MC_OP_UNFORMAT = 0x11, MC_OP_ENTSPACE = 0x12, MC_OP_SLOTMAX = 0x15, MC_OP_INIT = 0xFE
-};
-/* Cost of `op` that returned `result` (bytes for READ / WRITE). */
-uint64_t mc_time_cost(int op, int result);
 
 /* host path of a card path (tests / tools); 0 ok */
 int mccard_host_path(int port, const char *card_path, char *out, int outlen);
@@ -209,7 +177,7 @@ int mccard_backup_count(int port, const char *top);
 /* no snapshots of `top` while on (an importer rewriting a directory it already backed up:
  * mc_import.c; its own file-time updates would otherwise snapshot the half-imported save) */
 void mccard_backup_hold(int port, const char *top, int on);
-/* cumulative host I/O done by the card (diagnostics: RG_MC_TRACE in libmc.c) */
+/* cumulative host I/O done by the card (diagnostics: RG_MC_TRACE in rg_save.c) */
 typedef struct mccard_io_stats {
     uint32_t files_written; /* atomic temp+rename writes (save files, metadata, index) */
     uint32_t bytes_written;

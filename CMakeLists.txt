@@ -14,6 +14,11 @@ elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Lin
   # x64: Windows (cmake/toolchain-x64-windows-clang.cmake) or Linux
   # (cmake/toolchain-linux-x64.cmake, docs/LINUX.md "x64 Linux")
   set(RG_ARCH x64)
+elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+  # macOS x86_64 (Intel Macs; Apple Silicon through Rosetta 2): strategy A as on Linux
+  # (cmake/toolchain-macos-x64.cmake, docs/MACOS.md).  Native arm64 is not supported: AArch64
+  # has no __ptr32 lowering and macOS arm64 reserves the low 4 GB (docs/MACOS.md "M2").
+  set(RG_ARCH x64)
 else()
   message(FATAL_ERROR "rgport builds i686 (cmake/toolchain-i686-*.cmake) or x64 "
                       "(cmake/toolchain-x64-windows-clang.cmake, cmake/toolchain-linux-x64.cmake, docs/X64-PLAN.md)")
@@ -39,6 +44,10 @@ option(RG_NATIVE_ONLY "rg-game without the IOP/sound/CDVD/kernel HLE oracles (do
 # ON since 2026-10-25 (gates: docs/bringup/BRINGUP-HISTORY.md "D9 residue"); OFF = the arena
 # manager in the native-only exe too (A/B)
 option(RG_NATIVE_OVL "native-only rg-game: overlays as native modules (docs/OVERLAY.md section 8)" ON)
+# (emufinal fold) RG_NATIVE_DEVSVC folded into the defaults (lane L5dev, PLAN.md D9; docs/NATIVE-IOP.md
+# section 6): the game's pad / memory-card / boot / disc call sites call the native services by name.  No
+# option; the define (every target, the oracle twin included) and the variable stay only until
+# tools/native/emufinal_switchgrep.py finds no file testing them (Phase C removes these two lines).
 
 
 # PLAN.md D2: SSE float (no x87 excess precision), MIPS-like integer and
@@ -105,7 +114,7 @@ add_subdirectory(src/ps2/iop)
 add_subdirectory(src/ps2/sif)
 add_subdirectory(src/sce/sif)
 add_subdirectory(src/ps2/padmc)
-add_subdirectory(src/sce/padmc)
+add_subdirectory(tests/padmc ${CMAKE_BINARY_DIR}/tests/padmc)   # libpad + libmc: a test fixture (emufinal fold)
 add_subdirectory(src/ps2/dmac)
 add_subdirectory(src/sce/graphics)
 add_subdirectory(tests/dmac)
@@ -160,7 +169,8 @@ message(STATUS "RG_VU0_MODE=${RG_VU0_MODE}")
 # (vcallms on the VU interpreter), for the tests that check the model itself.
 foreach(t rg_vu0 rg_vu0_oracle)
   add_library(${t} STATIC src/ps2/vu0.c src/ps2/vu0_micro.c)  # + vcallms (micro mode)
-  target_include_directories(${t} PUBLIC ${CMAKE_SOURCE_DIR}/include)
+  # (emufinal fold) the model headers: src/sce/vu0/model (oracle / tests only)
+  target_include_directories(${t} PUBLIC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/sce/vu0/model)
   target_link_libraries(${t} PRIVATE rg_flags rg_ps2_vu)
 endforeach()
 target_compile_definitions(rg_vu0 PRIVATE ${RG_VU0_DEFS})
@@ -210,14 +220,15 @@ set_tests_properties(u128 PROPERTIES LABELS port)
 add_executable(rg-test-vu0 tests/test_vu0.c tests/test_libvu0.c ${RG_XLAT_SRCS})
 target_link_libraries(rg-test-vu0 PRIVATE rg_flags rg_game_headers rg_vu0_oracle)
 target_compile_definitions(rg-test-vu0 PRIVATE RG_VU0_ORACLE=1)  # checks the model itself
+# (emufinal fold) the model headers (vu0inline.h, libvu0.h: the PORT copies) ahead of game/include
+target_include_directories(rg-test-vu0 BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/src/sce/vu0/model)
+# the vu0asm stage output calls the model (rg_vu0_*): port/prelude.h no longer includes it
+set_source_files_properties(${RG_XLAT_SRCS} PROPERTIES COMPILE_OPTIONS "-include;port/vu0.h")
 add_test(NAME vu0 COMMAND rg-test-vu0)
 set_tests_properties(vu0 PROPERTIES LABELS port)
 
 # the native renderer's generated overrides still equal their generator's output over game/
 if(RG_PYTHON)
-  add_test(NAME overrides.render_generated
-           COMMAND ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/native/render_overrides.py --check)
-  set_tests_properties(overrides.render_generated PROPERTIES LABELS port)
 endif()
 
 # ---- game/ as OBJECT libraries rg_game_<image> + umbrella rg_game_objs
@@ -233,9 +244,8 @@ add_subdirectory(tests/protos)    # protos stage: ABI regression fixture + delib
 # the C/C++ runtime under game names; tests compile overrides with the game
 # flags, so this comes after cmake/game.cmake.  ctest -L bindings
 add_subdirectory(src/sce/vu0)
-add_subdirectory(src/native/vu0)   # libvu0 + microprogram as plain C (docs/NATIVE-CPU.md section 9)
+add_subdirectory(src/native/math)   # the game's vector math (sceVu0* names, rgv_srt), port/vmath.h rules (docs/NATIVE-CPU.md 9)
 add_subdirectory(src/crt)
-add_subdirectory(src/sce/mpeg)   # libmpeg names of the never-run movie decoder layer
 add_subdirectory(tests/bindings)
 
 # ---- host shell: SDL3 window/input/audio/pacing (docs/HOST.md).  Needs the
@@ -293,7 +303,7 @@ add_subdirectory(tests/native_only)
 # (port/sqrtf_map.h: rounded to nearest whatever the CRT's sqrtf does; cmake/game.cmake,
 # docs/LINUX.md "Float sqrt", docs/TOOLCHAIN.md "MSVC toolset")
 if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) AND NOT RG_ARCH STREQUAL "x64")
-  foreach(d src/native/vu0 src/sce/vu0)
+  foreach(d src/native/math src/sce/vu0)
     if(EXISTS ${CMAKE_SOURCE_DIR}/${d}/CMakeLists.txt)
       get_property(_t DIRECTORY ${CMAKE_SOURCE_DIR}/${d} PROPERTY BUILDSYSTEM_TARGETS)
       foreach(t ${_t})

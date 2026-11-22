@@ -13,39 +13,39 @@ extern "C" {
 #define RG_AUDIO_NATIVE  1
 #define RG_AUDIO_COMPARE 2
 
-#define RG_AUDIO_ROUTE_NATIVE 0  /* native mode: engine only */
-#define RG_AUDIO_ROUTE_BOTH   1  /* native mode: engine and HLE (mixer settings) */
-#define RG_AUDIO_ROUTE_HLE    2  /* HLE only (IOP addresses, raw libsd) */
-
+/* (emufinal av, R18) the engine is the only sound path: rg_audio_mode() is always
+ * RG_AUDIO_NATIVE and rg_audio_hle_needed() 0; both stay for callers outside the audio
+ * lane (runtime.c, SysTickThread*) until those drop them. */
 int rg_audio_mode(void);
-int rg_audio_pcm_native(void);
-int rg_audio_movie_native(void);
 int rg_audio_hle_needed(void);
-int rg_audio_game_route(int cmd);
 void rg_audio_game_init(void);
 int rg_audio_game_cmd(int cmd, const int *args);
 int rg_audio_game_bank(const void *hd, unsigned hd_size, const void *bd, unsigned bd_size);
 int rg_audio_game_seq(const void *sq, unsigned size);
-void rg_audio_game_compare(int cmd, int hle, int native);
-unsigned rg_audio_game_mismatches(void);
 int rg_audio_game_pcm(int fno, const int *args);
 int rg_audio_game_pcm_mix(int port, const void *block, int vol_l, int vol_r);
+/* (emufinal av, R18) the mixer commands as direct calls (include/port/native_audio.h) */
+int rg_audio_pcm_open(int bus, int block_bytes, int nblocks);
+int rg_audio_pcm_free_blocks(int port);
+void rg_audio_pcm_start(void);
+void rg_audio_pcm_stop(void);
+void rg_audio_pcm_shutdown(void);
+void rg_audio_pcm_volume(unsigned lr);
 /* the stream file a PCM port plays (presentation only: which source volume applies) */
 void rg_audio_game_pcm_source(int port, const char *path);
 unsigned rg_audio_game_stream_alloc(unsigned size);
-void rg_audio_game_stream_map(unsigned hle_addr, unsigned size);
 void rg_audio_game_stream_free(unsigned addr);
 int rg_audio_game_stream_write(unsigned addr, const void *src, int n);
 
-/* runtime glue (ra_host.c): clocks in 48 kHz frames.  native = the virtual clock,
- * hle = the HLE's own render position (compare mode: commands land where the HLE
- * applied them), hle_origin = the HLE's 240 Hz tick origin. */
+/* runtime glue (ra_host.c).  (emufinal av, R18) the engine's clock is the game loop's logic
+ * time (rg_loop_time_ns) in 48 kHz frames, passed as native_clock (emufinal kern p05); the two HLE
+ * clock arguments are no longer used (kept so the runtime's call compiles until it drops them). */
 void rg_audio_runtime_init(unsigned long long (*native_clock)(void *),
                            unsigned long long (*hle_clock)(void *),
                            unsigned long long (*hle_origin)(void *), void *user);
 void rg_audio_runtime_sync(void);
-/* after the runtime read n HLE frames into lr: native mode adds the engine's frames
- * (aligned to the end), compare mode writes them to $RG_AUDIO_NATIVE_WAV */
+/* after the runtime read n HLE frames into lr (the oracle twin's IOP HLE path): adds the
+ * engine's frames (aligned to the end) */
 void rg_audio_runtime_mix(short *lr, unsigned n);
 /* RG_IOP=native (docs/NATIVE-IOP.md): no HLE sound renders, so the runtime reads the
  * engine's own frames (everything rendered up to the last sync, at most max).  0 unless

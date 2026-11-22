@@ -9,15 +9,10 @@
  * one or two engine calls.  The game-side overrides (overrides/src/main/sound/) call
  * rg_audio_game_*; nothing below knows about SIF, IOP memory or SPU2 registers.
  *
- * RG_AUDIO=native (default) | hle | compare (rg_audio_mode):
- *   hle      the bring-up path only (worker thread -> SK blocks -> SIF RPC -> HLE),
- *   native   note/bank/sequence commands go to this engine only; mixer commands
- *            (master volume, effects, reverb, input volume) and the movie's raw libsd
- *            commands also still go to the HLE, which keeps serving the paths not
- *            yet native (movie audio, PCM streams unless RG_AUDIO_PCM=hle); the
- *            runtime adds both outputs,
- *   compare  everything goes to both; the HLE is what is heard, the engine's output
- *            goes to $RG_AUDIO_NATIVE_WAV for tools/native/audio_compare.py. */
+ * (emufinal av, R18, 2026-11-18) the engine is the only sound path: the RG_AUDIO=hle / compare
+ * modes, the per-command HLE routing, the compare checks and the HLE-address stream map are
+ * gone together with the game's SIF / IOP transport (rg_audio_mode() stays, always native, for
+ * the callers outside this lane until they drop them). */
 #include <stdio.h>
 #include <string.h>
 
@@ -25,52 +20,8 @@
 #include "rg_audio_game.h"
 #include "../threads/kapi/ps2k_fpu.h"
 
-static int g_mode = -1;     /* model state: restored with a save state (the banks are) */
-static int g_pcm_native = -1;
-static int g_movie_native = -1;
-static uint32_t g_mismatch;
-static uint32_t to_native(uint32_t addr);
-
-int rg_audio_mode(void)
-{
-    if (g_mode < 0)
-        g_mode = ra_host_env_mode();
-    return g_mode;
-}
-
-int rg_audio_pcm_native(void)
-{
-    if (g_pcm_native < 0)
-        g_pcm_native = rg_audio_mode() == RG_AUDIO_HLE ? 0 : ra_host_env_pcm_native();
-    return g_pcm_native;
-}
-
-int rg_audio_movie_native(void)
-{
-    if (g_movie_native < 0)
-        g_movie_native = rg_audio_mode() == RG_AUDIO_HLE ? 0 : ra_host_env_movie_native();
-    return g_movie_native;
-}
-
-/* native mode: does the HLE still serve something (movie or PCM left on it)? */
-int rg_audio_hle_needed(void)
-{
-    return rg_audio_mode() != RG_AUDIO_NATIVE || !rg_audio_movie_native() || !rg_audio_pcm_native();
-}
-
-int rg_audio_game_route(int cmd)
-{
-    switch (cmd) {
-    case 0x03: case 0x05: case 0x09: /* carry IOP addresses: replaced at the upload sites */
-        return RG_AUDIO_ROUTE_HLE;
-    case 0x26:                       /* the movie layer's libsd calls */
-        return rg_audio_movie_native() ? RG_AUDIO_ROUTE_NATIVE : RG_AUDIO_ROUTE_HLE;
-    case 0x0C: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
-        return rg_audio_hle_needed() ? RG_AUDIO_ROUTE_BOTH : RG_AUDIO_ROUTE_NATIVE;
-    default:
-        return RG_AUDIO_ROUTE_NATIVE;
-    }
-}
+int rg_audio_mode(void) { return RG_AUDIO_NATIVE; }
+int rg_audio_hle_needed(void) { return 0; }
 
 void rg_audio_game_init(void)
 {
@@ -179,8 +130,8 @@ int rg_audio_game_cmd(int cmd, const int *a)
             else if ((a[2] & 3) == 1)
                 r = 0;
             else
-                r = ra_movie_start(a[1] & 1, to_native((uint32_t)a[3]), (uint32_t)a[4],
-                                   to_native((a[2] & 3) == 3 ? (uint32_t)a[5] : (uint32_t)a[3]), (a[2] & 0x10) != 0);
+                r = ra_movie_start(a[1] & 1, (uint32_t)a[3], (uint32_t)a[4],
+                                   (a[2] & 3) == 3 ? (uint32_t)a[5] : (uint32_t)a[3], (a[2] & 0x10) != 0);
             break;
         case 0x8100: r = (int)ra_movie_position(a[1] & 1); break;
         case 0x80D0: r = a[5]; break;
@@ -195,17 +146,6 @@ int rg_audio_game_cmd(int cmd, const int *a)
     ra_host_cmdlog(ra_frames_rendered(), 'T', cmd, a, 10, r);
     return r;
 }
-
-void rg_audio_game_compare(int cmd, int hle, int native)
-{
-    /* ids the game keeps (entries, tracks, SE ids) must agree between the engines */
-    /* (the key on's reply is not used by the game: SoundSendKeyOn_1b80c0 drops it) */
-    int kept = cmd == 0x03 || cmd == 0x04 || cmd == 0x05 || cmd == 0x06 || cmd == 0x07 || cmd == 0x08;
-    if (kept && hle != native && g_mismatch++ < 32)
-        fprintf(stderr, "rg_audio compare: cmd 0x%02X hle %d native %d\n", cmd, hle, native);
-}
-
-unsigned rg_audio_game_mismatches(void) { return g_mismatch; }
 
 /* ---- PCM streams (the game's pcm_mixer calls) ---------------------------------------------- */
 int rg_audio_game_pcm(int fno, const int *a)
@@ -229,6 +169,24 @@ int rg_audio_game_pcm(int fno, const int *a)
     return r;
 }
 
+/* (emufinal av, R18) one function per mixer command; the argument words are the ones the game's
+ * SoundRpcCall_1bc5e0 packed (unused words 0), so the command log rows stay the same */
+static int ra_pcm_call(int fno, int a0, int a1, int a2)
+{
+    int a[16] = {0};
+    a[0] = a0;
+    a[1] = a1;
+    a[2] = a2;
+    return rg_audio_game_pcm(fno, a);
+}
+
+int rg_audio_pcm_open(int bus, int block_bytes, int nblocks) { return ra_pcm_call(0x8000, bus, block_bytes, nblocks); }
+int rg_audio_pcm_free_blocks(int port) { return ra_pcm_call(0x80A0, port, 0, 0); }
+void rg_audio_pcm_start(void) { ra_pcm_call(0x8100, 0, 0, 0); }
+void rg_audio_pcm_stop(void) { ra_pcm_call(0x8400, 0, 0, 0); }
+void rg_audio_pcm_shutdown(void) { ra_pcm_call(0x0010, 0, 0, 0); }
+void rg_audio_pcm_volume(unsigned lr) { ra_pcm_call(0x0200, (int)lr, 0, 0); }
+
 int rg_audio_game_pcm_mix(int port, const void *block, int vol_l, int vol_r)
 {
     PS2K_FPU_HOST_SCOPE; /* host float rules (ps2k_fpu.h) */
@@ -237,17 +195,6 @@ int rg_audio_game_pcm_mix(int port, const void *block, int vol_l, int vol_r)
 }
 
 /* ---- movie audio stream buffers (the AudioDec ring, AudioDecCreate_1d3210) ------------------------ */
-/* compare mode: the game holds the HLE's IOP addresses; the engine's buffers are mapped to them */
-static struct { uint32_t hle, nat, size; } g_map[RA_STREAM_BUFS];
-
-static uint32_t to_native(uint32_t addr)
-{
-    for (int i = 0; i < RA_STREAM_BUFS; i++)
-        if (g_map[i].size && addr >= g_map[i].hle && addr - g_map[i].hle < g_map[i].size)
-            return g_map[i].nat + (addr - g_map[i].hle);
-    return addr;
-}
-
 unsigned rg_audio_game_stream_alloc(unsigned size)
 {
     if (!ra_initialized())
@@ -255,33 +202,10 @@ unsigned rg_audio_game_stream_alloc(unsigned size)
     return ra_stream_alloc(size);
 }
 
-void rg_audio_game_stream_map(unsigned hle_addr, unsigned size)
-{
-    if (!hle_addr)
-        return;
-    uint32_t nat = rg_audio_game_stream_alloc(size);
-    for (int i = 0; nat && i < RA_STREAM_BUFS; i++)
-        if (!g_map[i].size) {
-            g_map[i].hle = hle_addr;
-            g_map[i].nat = nat;
-            g_map[i].size = size;
-            return;
-        }
-}
-
-void rg_audio_game_stream_free(unsigned addr)
-{
-    for (int i = 0; i < RA_STREAM_BUFS; i++)
-        if (g_map[i].size && g_map[i].hle == addr) {
-            ra_stream_free(g_map[i].nat);
-            memset(&g_map[i], 0, sizeof g_map[i]);
-            return;
-        }
-    ra_stream_free(addr);
-}
+void rg_audio_game_stream_free(unsigned addr) { ra_stream_free(addr); }
 
 int rg_audio_game_stream_write(unsigned addr, const void *src, int n)
 {
     PS2K_FPU_HOST_SCOPE; /* host float rules (ps2k_fpu.h) */
-    return n <= 0 ? 0 : ra_stream_write(to_native(addr), src, (uint32_t)n) < 0 ? 0 : n;
+    return n <= 0 ? 0 : ra_stream_write(addr, src, (uint32_t)n) < 0 ? 0 : n;
 }

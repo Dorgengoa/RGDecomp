@@ -7,7 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if RG_NATIVE_ONLY
+#include "../../include/port/rg_loop.h" /* field-start callbacks, logic time (emurt kern) */
+#else
 #include "ps2k.h"
+#endif
 #include "rg_runtime.h"
 #include "rg_trace.h"
 #include "rg_timing.h"
@@ -23,6 +27,18 @@ static struct {
  * before any game handler for it runs: the same instant PCSX2's frame
  * limiter freezes the EE (tools/trace/README.md), so the game counter has not
  * yet been incremented for this VBlank on either side. */
+#if RG_NATIVE_ONLY
+/* (emurt kern) the native loop's field start (E4): rg_loop_field() already counts it; the time is logic ns */
+static void on_field(void *user)
+{
+    (void)user;
+    uint64_t field = (uint64_t)(uint32_t)rg_loop_field() - 1u;
+    if (!rg_trace_is_open())
+        return;
+    if (rg_trace_sample(field, (uint64_t)rg_loop_time_ns(), (uint32_t)field))
+        rg_runtime_request_quit();
+}
+#else
 static void on_vblank(int which, uint64_t field, void *user)
 {
     (void)user;
@@ -31,6 +47,7 @@ static void on_vblank(int which, uint64_t field, void *user)
     if (rg_trace_sample(field, ps2k_now(), (uint32_t)field))
         rg_runtime_request_quit();
 }
+#endif
 
 static void at_exit(void) { rg_trace_close("process exit"); }
 
@@ -45,7 +62,12 @@ static void service(void *user)
         rg_runtime_request_quit();
         return;
     }
+#if RG_NATIVE_ONLY
+    rg_loop_on_field(on_field, NULL, 100);
+    G.obs = 1;
+#else
     G.obs = ps2k_add_vblank_observer(on_vblank, NULL);
+#endif
     if (G.obs < 0) {
         fprintf(stderr, "rg_trace: no free VBlank observer slot\n");
         rg_trace_close("no observer slot");

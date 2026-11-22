@@ -2,7 +2,7 @@
 /* Screen effects in the native renderer (nr_sfx.h, docs/NATIVE-RENDER.md "Screen effects").
  *
  * Every immediate record carries the name of the game task that built it (the task table's
- * own names: "Draw Glare", "Draw DOF", ...; TaskTableRun_1f5340 override -> nr_im_task).  The
+ * own names: "Draw Glare", "Draw DOF", ...; TaskTableRun_1f5340 override -> nr_imm_task).  The
  * game's full-screen passes are each built by one task (census: tools/p6/fxcensus.py over
  * $RG_NR_FXLOG), so a batch's class is its task plus, where a task draws other things too,
  * the batch's state (render target, texture, coverage).  Per class the settings decide:
@@ -22,6 +22,7 @@
  * coverage, colours; frames $RG_NR_FXLOG_FROM..$RG_NR_FXLOG_TO); tools/p6/fxcensus.py groups
  * it into the census.  $RG_NR_SFX=0: no classification at all (control). */
 #include "nr_sfx.h"
+#include "nr_target.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,7 @@
 #else
 #define SFX_ON 0
 #endif
+#include "nr_draw.h"   /* (emurt ts) E1: the typed draw state the batch is drawn with */
 
 #ifndef NR_SFX_BLOOM_GAIN
 #define NR_SFX_BLOOM_GAIN 0.91f
@@ -53,6 +55,7 @@ static struct {
 } g_st;
 
 #if SFX_ON
+void gpu_nr_tgt_task(const char *task);   /* nr_dev.cpp */
 static int task_class(const char *t)
 {
     static const struct { const char *name; int cls; } tab[] = {
@@ -69,6 +72,10 @@ static int task_class(const char *t)
         if (!strcmp(t, tab[i].name)) return tab[i].cls;
     return NR_SFX_NONE;
 }
+
+/* (apicut3, nr_im.c batches across records) 1: nr_sfx_batch looks at no batch of this task by its
+ * task (untagged batches are still classified by their geometry: only when accessibility.flashing is on) */
+int nr_sfx_task_none(const char *task) { return task_class(task) == NR_SFX_NONE; }
 
 /* ---- census log ---------------------------------------------------------------------- */
 static FILE *g_log;
@@ -96,14 +103,15 @@ typedef struct bstat {
     uint8_t cmin[4], cmax[4];
 } bstat;
 
-static void batch_stats(const gpu_gs *gs, const gs_vertex *v, int n, int type, uint64_t attr, bstat *b)
+static void batch_stats(const gpu_gs *gs, const gs_vertex *v, int n, int type, const nr_prim_mode *attr, bstat *b)
 {
-    int c = (int)BITS(attr, 9, 1), i, j, k;
-    uint64_t xy = gs->reg[GS_XYOFFSET_1 + c], t0 = gs->reg[GS_TEX0_1 + c];
-    float ox = (float)BITS(xy, 0, 16) / 16.0f, oy = (float)BITS(xy, 32, 16) / 16.0f;
-    float tw = (float)(1u << BITS(t0, 26, 4)), th = (float)(1u << BITS(t0, 30, 4));
-    int nv = type == GS_PRIM_TRIANGLE ? 3 : type == GS_PRIM_SPRITE || type == GS_PRIM_LINE ? 2 : 1;
-    int fst = (int)BITS(attr, 8, 1);
+    int c = (int)(uint32_t)attr->ctx, i, j, k;
+    const nr_draw_ctx *s = &nr_draw_cur()->c[c];
+    float ox = (float)s->offset.x / 16.0f, oy = (float)s->offset.y / 16.0f;
+    float tw = (float)s->tex.w, th = (float)s->tex.h;
+    int nv = type == NR_PRIM_TRIANGLE ? 3 : type == NR_PRIM_SPRITE || type == NR_PRIM_LINE ? 2 : 1;
+    (void)gs;
+    int fst = (int)(uint32_t)attr->uv_texels;
     b->x0 = b->y0 = b->u0 = b->v0 = 1e30f;
     b->x1 = b->y1 = b->u1 = b->v1 = -1e30f;
     b->area = 0.0f;
@@ -131,7 +139,7 @@ static void batch_stats(const gpu_gs *gs, const gs_vertex *v, int n, int type, u
                 if (cc[k] > b->cmax[k]) b->cmax[k] = cc[k];
             }
         }
-        if (nv == 2 && type == GS_PRIM_SPRITE) {
+        if (nv == 2 && type == NR_PRIM_SPRITE) {
             float a = (px[1] - px[0]) * (py[1] - py[0]);
             b->area += a < 0 ? -a : a;
         } else if (nv == 3) {
@@ -141,14 +149,12 @@ static void batch_stats(const gpu_gs *gs, const gs_vertex *v, int n, int type, u
     }
 }
 
-static void log_batch(const gpu_gs *gs, int cls, const gs_vertex *v, int n, int type, uint64_t attr, const char *task,
+static void log_batch(const gpu_gs *gs, int cls, const gs_vertex *v, int n, int type, const nr_prim_mode *attr, const char *task,
                       uint32_t frame)
 {
-    int c = (int)BITS(attr, 9, 1);
-    uint64_t fr = gs->reg[GS_FRAME_1 + c], zb = gs->reg[GS_ZBUF_1 + c], te = gs->reg[GS_TEST_1 + c];
-    uint64_t al = gs->reg[GS_ALPHA_1 + c], t0 = gs->reg[GS_TEX0_1 + c], t1 = gs->reg[GS_TEX1_1 + c];
-    uint64_t sc = gs->reg[GS_SCISSOR_1 + c];
-    int tme = (int)BITS(attr, 4, 1);
+    int c = (int)(uint32_t)attr->ctx;
+    const nr_draw_ctx *s = &nr_draw_cur()->c[c];
+    int tme = (int)(uint32_t)attr->textured;
     bstat b;
     static int all = -1;
     if (all < 0) { const char *e = getenv("RG_NR_FXLOG_ALL"); all = e && e[0] == '1'; }
@@ -158,25 +164,27 @@ static void log_batch(const gpu_gs *gs, int cls, const gs_vertex *v, int n, int 
      * FBMSK 00FFFFFF): its texture is learned from that copy; any other batch into it is a write of
      * the mask (ModelDrawOffscreenCompositeMaybe_16aac0: a model with a blur texture marks its
      * screen box with alpha 128 x its blur alpha), logged with class "mask" (tools/p6/cblurscan.py) */
-    if (cls == NR_SFX_CBLUR && tme && BITS(fr, 32, 32) == 0x00FFFFFFu) g_mask_tbp = (uint32_t)BITS(t0, 0, 14);
-    mask = cls != NR_SFX_CBLUR && g_mask_tbp && (uint32_t)BITS(fr, 0, 9) * 32u == g_mask_tbp;
+    if (cls == NR_SFX_CBLUR && tme && s->color.write_mask == 0x00FFFFFFu) g_mask_tbp = s->tex.base;
+    mask = cls != NR_SFX_CBLUR && g_mask_tbp && s->color.base == g_mask_tbp;
     batch_stats(gs, v, n, type, attr, &b);
     /* default: classified batches, screen-sized ones and mask writes ($RG_NR_FXLOG_ALL=1: every batch) */
     if (!all && !mask && cls == NR_SFX_NONE && b.area < 0.5f * 512.0f * 448.0f &&
         !(b.x1 - b.x0 >= 500.0f && b.y1 - b.y0 >= 400.0f))
         return;
-    fprintf(g_log, "%u\t%s\t%s\t%d\t%u\t%u\t%u\t%08X\t%u\t%u\t%u\t%u\t%u\t%016llX\t%d\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%d\t%d"
+    fprintf(g_log, "%u\t%s\t%s\t%d\t%u\t%u\t%u\t%08X\t%u\t%u\t%u\t%u\t%u\t%u%u%u%u/%u\t%d\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%d\t%d"
                    "\t%.1f\t%.1f\t%.1f\t%.1f\t%.0f\t%02X%02X%02X%02X\t%02X%02X%02X%02X\t%u\t%.1f\t%.1f\t%.1f\t%.1f"
                    "\t%u,%u,%u,%u\n",
-            frame, task ? task : "-", mask ? "mask" : nr_sfx_name(cls), c, (unsigned)BITS(fr, 0, 9) * 32u, (unsigned)BITS(fr, 16, 6),
-            (unsigned)BITS(fr, 24, 6), (unsigned)BITS(fr, 32, 32), (unsigned)BITS(zb, 0, 9) * 32u, (unsigned)BITS(zb, 32, 1),
-            (unsigned)BITS(te, 16, 1), (unsigned)BITS(te, 17, 2), (unsigned)BITS(attr, 6, 1), (unsigned long long)al, tme,
-            tme ? (unsigned)BITS(t0, 0, 14) : 0u, tme ? (unsigned)BITS(t0, 14, 6) : 0u, tme ? (unsigned)BITS(t0, 20, 6) : 0u,
-            tme ? 1u << BITS(t0, 26, 4) : 0u, tme ? 1u << BITS(t0, 30, 4) : 0u, (unsigned)BITS(t0, 35, 2),
-            (unsigned)BITS(t0, 34, 1), (unsigned)BITS(t1, 5, 1), type, n, b.x0, b.y0, b.x1, b.y1, b.area,
+            frame, task ? task : "-", mask ? "mask" : nr_sfx_name(cls), c, (unsigned)s->color.base,
+            (unsigned)s->color.stride >> 6, (unsigned)nr_tf_to_game(s->color.fmt), (unsigned)s->color.write_mask,
+            (unsigned)s->depth.base, (unsigned)!s->depth.write, (unsigned)s->depth.test, (unsigned)s->depth.func,
+            (unsigned)(uint32_t)attr->blend, (unsigned)s->blend.a, (unsigned)s->blend.b, (unsigned)s->blend.c,
+            (unsigned)s->blend.d, (unsigned)s->blend.fixed, tme,
+            tme ? (unsigned)s->tex.base : 0u, tme ? (unsigned)s->tex.stride >> 6 : 0u,
+            tme ? (unsigned)nr_tf_to_game(s->tex.fmt) : 0u, tme ? (unsigned)s->tex.w : 0u, tme ? (unsigned)s->tex.h : 0u,
+            (unsigned)s->smp.fn, (unsigned)s->smp.use_alpha, (unsigned)s->smp.mag, type, n, b.x0, b.y0, b.x1, b.y1, b.area,
             b.cmin[0], b.cmin[1], b.cmin[2], b.cmin[3], b.cmax[0], b.cmax[1], b.cmax[2], b.cmax[3],
-            (unsigned)BITS(attr, 8, 1), tme ? b.u0 : 0.0f, tme ? b.v0 : 0.0f, tme ? b.u1 : 0.0f, tme ? b.v1 : 0.0f,
-            (unsigned)BITS(sc, 0, 11), (unsigned)BITS(sc, 32, 11), (unsigned)BITS(sc, 16, 11), (unsigned)BITS(sc, 48, 11));
+            (unsigned)(uint32_t)attr->uv_texels, tme ? b.u0 : 0.0f, tme ? b.v0 : 0.0f, tme ? b.u1 : 0.0f, tme ? b.v1 : 0.0f,
+            (unsigned)s->scissor.x0, (unsigned)s->scissor.y0, (unsigned)s->scissor.x1, (unsigned)s->scissor.y1);
     {
         static uint32_t last;
         if (frame != last) { last = frame; fflush(g_log); }
@@ -238,17 +246,18 @@ static int class_mode(const gpu_enhance *e, int cls)
  * interpolated present replays the recorded draws and never comes here) */
 static struct { uint32_t frame; float level; } g_fl[NR_SFX_COUNT];
 
-static int flash_limit(const gpu_gs *gs, int cls, gs_vertex *v, int n, int type, uint64_t attr, uint32_t frame,
+static int flash_limit(const gpu_gs *gs, int cls, gs_vertex *v, int n, int type, const nr_prim_mode *attr, uint32_t frame,
                        int mode)
 {
     static const float cap_of[3] = { 128.0f, 36.0f, 20.0f }, step_of[3] = { 128.0f, 6.0f, 4.0f };
-    int c = (int)BITS(attr, 9, 1), nv = type == GS_PRIM_TRIANGLE ? 3 : type == GS_PRIM_SPRITE || type == GS_PRIM_LINE ? 2 : 1;
-    uint64_t al = gs->reg[GS_ALPHA_1 + c];
-    int A = (int)BITS(al, 0, 2), B = (int)BITS(al, 2, 2), C = (int)BITS(al, 4, 2), D = (int)BITS(al, 6, 2);
-    float fix = (float)BITS(al, 32, 8), want = 0.0f, allow, k;
+    int c = (int)(uint32_t)attr->ctx, nv = type == NR_PRIM_TRIANGLE ? 3 : type == NR_PRIM_SPRITE || type == NR_PRIM_LINE ? 2 : 1;
+    const nr_blend *al = &nr_draw_cur()->c[c].blend;
+    int A = (int)al->a, B = (int)al->b, C = (int)al->c, D = (int)al->d;
+    float fix = (float)al->fixed, want = 0.0f, allow, k;
+    (void)gs;
     int i, j;
     /* only a blend that adds the source over the frame: (Cs - Cd) * F + Cd or Cs * F + Cd */
-    if (!BITS(attr, 6, 1) || A != 0 || (B != 1 && B != 2) || D != 1 || C == 1) return 0;
+    if (!(uint32_t)attr->blend || A != 0 || (B != 1 && B != 2) || D != 1 || C == 1) return 0;
     for (i = 0; i < n; i++)
         for (j = 0; j < nv; j++) {
             const gs_vertex *p = &v[i * 3 + j];
@@ -288,11 +297,12 @@ static int flash_limit(const gpu_gs *gs, int cls, gs_vertex *v, int n, int type,
 }
 
 /* the blend adds the source over the frame (as flash_limit): 0 = no, 1 = (Cs - Cd) * F + Cd, 2 = Cs * F + Cd */
-static int adds_light(const gpu_gs *gs, uint64_t attr)
+static int adds_light(const gpu_gs *gs, const nr_prim_mode *attr)
 {
-    uint64_t al = gs->reg[GS_ALPHA_1 + (int)BITS(attr, 9, 1)];
-    int A = (int)BITS(al, 0, 2), B = (int)BITS(al, 2, 2), C = (int)BITS(al, 4, 2), D = (int)BITS(al, 6, 2);
-    if (!BITS(attr, 6, 1) || A != 0 || (B != 1 && B != 2) || D != 1 || C == 1) return 0;
+    const nr_blend *al = &nr_draw_cur()->c[(int)(uint32_t)attr->ctx].blend;
+    int A = (int)al->a, B = (int)al->b, C = (int)al->c, D = (int)al->d;
+    (void)gs;
+    if (!(uint32_t)attr->blend || A != 0 || (B != 1 && B != 2) || D != 1 || C == 1) return 0;
     return B == 2 ? 2 : 1;
 }
 
@@ -328,17 +338,17 @@ static float clip_area(const float *px, const float *py, int nv, float x0, float
 #ifndef NR_SFX_TEXW
 #define NR_SFX_TEXW 0.5f
 #endif
-static float batch_light(const gpu_gs *gs, const gs_vertex *v, int n, int type, uint64_t attr)
+static float batch_light(const gpu_gs *gs, const gs_vertex *v, int n, int type, const nr_prim_mode *attr)
 {
-    int c = (int)BITS(attr, 9, 1), tme = (int)BITS(attr, 4, 1), i, j;
-    int nv = type == GS_PRIM_TRIANGLE ? 3 : type == GS_PRIM_SPRITE ? 2 : 0;
-    uint64_t xy = gs->reg[GS_XYOFFSET_1 + c], sc = gs->reg[GS_SCISSOR_1 + c], al = gs->reg[GS_ALPHA_1 + c];
-    uint64_t t0 = gs->reg[GS_TEX0_1 + c];
-    float ox = (float)BITS(xy, 0, 16) / 16.0f, oy = (float)BITS(xy, 32, 16) / 16.0f;
-    float sx0 = (float)BITS(sc, 0, 11), sx1 = (float)BITS(sc, 16, 11) + 1.0f;
-    float sy0 = (float)BITS(sc, 32, 11), sy1 = (float)BITS(sc, 48, 11) + 1.0f;
-    int C = (int)BITS(al, 4, 2), tfx = (int)BITS(t0, 35, 2);
-    float fix = (float)BITS(al, 32, 8) / 128.0f, sum = 0.0f;
+    int c = (int)(uint32_t)attr->ctx, tme = (int)(uint32_t)attr->textured, i, j;
+    int nv = type == NR_PRIM_TRIANGLE ? 3 : type == NR_PRIM_SPRITE ? 2 : 0;
+    const nr_draw_ctx *s = &nr_draw_cur()->c[c];
+    float ox = (float)s->offset.x / 16.0f, oy = (float)s->offset.y / 16.0f;
+    float sx0 = (float)s->scissor.x0, sx1 = (float)s->scissor.x1 + 1.0f;
+    float sy0 = (float)s->scissor.y0, sy1 = (float)s->scissor.y1 + 1.0f;
+    int C = (int)s->blend.c, tfx = (int)s->smp.fn;
+    float fix = (float)s->blend.fixed / 128.0f, sum = 0.0f;
+    (void)gs;
     if (!nv) return 0.0f;
     if (fix > 1.0f) fix = 1.0f;
     for (i = 0; i < n; i++) {
@@ -380,10 +390,10 @@ static float batch_light(const gpu_gs *gs, const gs_vertex *v, int n, int type, 
  * budget left in this frame, by what remains (the first frame of a burst). */
 static struct { uint32_t frame; float used, demand, allow, kf; } g_lt;
 
-static void light_limit(const gpu_gs *gs, gs_vertex *v, int n, int type, uint64_t attr, uint32_t frame, int mode)
+static void light_limit(const gpu_gs *gs, gs_vertex *v, int n, int type, const nr_prim_mode *attr, uint32_t frame, int mode)
 {
     static const float cap_of[3] = { 128.0f, 36.0f, 20.0f }, step_of[3] = { 128.0f, 6.0f, 4.0f };
-    int c = (int)BITS(attr, 9, 1), nv = type == GS_PRIM_TRIANGLE ? 3 : type == GS_PRIM_SPRITE ? 2 : 1, i, j, C;
+    int c = (int)(uint32_t)attr->ctx, nv = type == NR_PRIM_TRIANGLE ? 3 : type == NR_PRIM_SPRITE ? 2 : 1, i, j, C;
     float e = batch_light(gs, v, n, type, attr), k;
     if (e <= 0.0f) return;
     if (frame != g_lt.frame) {
@@ -401,7 +411,7 @@ static void light_limit(const gpu_gs *gs, gs_vertex *v, int n, int type, uint64_
     g_lt.used += e * k;
     if (k >= 1.0f) return;
     g_st.light_limited++;
-    C = (int)BITS(gs->reg[GS_ALPHA_1 + c], 4, 2);
+    C = (int)nr_draw_cur()->c[c].blend.c;
     for (i = 0; i < n; i++)
         for (j = 0; j < nv; j++) {
             gs_vertex *p = &v[i * 3 + j];
@@ -427,26 +437,27 @@ int nr_sfx_focus_k(void)
     return k;
 }
 
-int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int type, uint64_t attr, const char *task,
+int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int type, const nr_prim_mode *attr, const char *task,
                  uint32_t frame)
 {
 #if SFX_ON
     static int on = -1;
     int cls, c, mode, tme, abe;
-    uint64_t fr;
+    const nr_targetref *fr;
     bstat b;
     gpu_enhance e;
+    gpu_nr_tgt_task(task);   /* (tgt4: the target census counts by task) */
     if (on < 0) { const char *x = getenv("RG_NR_SFX"); on = !(x && x[0] == '0'); }
     if (!on) return NR_SFX_DRAW;
     cls = task_class(task);
-    tme = (int)BITS(attr, 4, 1);
-    abe = (int)BITS(attr, 6, 1);
+    tme = (int)(uint32_t)attr->textured;
+    abe = (int)(uint32_t)attr->blend;
     batch_stats(gs, v, n, type, attr, &b);
-    if ((cls == NR_SFX_NONE || cls == NR_SFX_FLASH) && !tme && abe && type == GS_PRIM_SPRITE && n >= 100 &&
+    if ((cls == NR_SFX_NONE || cls == NR_SFX_FLASH) && !tme && abe && type == NR_PRIM_SPRITE && n >= 100 &&
         b.x0 <= 0.5f && b.y0 <= 0.5f && b.x1 >= 511.5f && b.y1 >= 447.5f)
         cls = NR_SFX_FADE;   /* ScreenFadeBlockDraw_177540's tiled full-screen sprites, whoever draws them */
     if (cls == NR_SFX_NONE && !task && adds_light(gs, attr) == 2 &&
-        !(tme && BITS(gs->reg[GS_TEX0_1 + BITS(attr, 9, 1)], 14, 6) >= 8))
+        !(tme && nr_draw_cur()->c[(uint32_t)attr->ctx].tex.stride >= 512u))
         cls = NR_SFX_PARTICLES;   /* untagged (outside any task: packets the frame walker decodes) pure
                                    * additive batches, not a copy of the picture (frame-wide texture) */
     if (cls == NR_SFX_FLASH || cls == NR_SFX_PARTICLES) {
@@ -481,10 +492,10 @@ int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int t
         return NR_SFX_DRAW;
     }
     mode = class_mode(&e, cls);
-    c = (int)BITS(attr, 9, 1);
-    fr = gs->reg[GS_FRAME_1 + c];
-    if (cls == NR_SFX_FOCUS && mode != GPU_FXMODE_OFF && tme && abe && BITS(fr, 16, 6) >= 8 &&
-        BITS(fr, 32, 32) == 0xFF000000u && b.x1 - b.x0 >= 400.0f && b.y1 - b.y0 >= 300.0f) {
+    c = (int)(uint32_t)attr->ctx;
+    fr = &nr_draw_cur()->c[c].color;
+    if (cls == NR_SFX_FOCUS && mode != GPU_FXMODE_OFF && tme && abe && fr->stride >= 512u &&
+        fr->write_mask == 0xFF000000u && b.x1 - b.x0 >= 400.0f && b.y1 - b.y0 >= 300.0f) {
         /* (ptbugs3) the focus blur's composite (FocusFilterDrawMaybe_17c000's last sprite: the
          * 192x192 buffer over the frame, RGB only, by its soft depth mask): the frame under it is
          * softened to the PS2's resolution at an internal scale > 1 (nr_dev.cpp focus_prefilter).
@@ -501,14 +512,13 @@ int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int t
     if (mode <= GPU_FXMODE_ORIGINAL) return NR_SFX_DRAW;
     if (mode == GPU_FXMODE_OFF) {
         /* the pass's blend over the frame (a frame-wide target, screen-sized) */
-        if (abe && BITS(fr, 16, 6) >= 8 && b.x1 - b.x0 >= 400.0f && b.y1 - b.y0 >= 300.0f) {
-            uint64_t zb = gs->reg[GS_ZBUF_1 + c];
+        if (abe && fr->stride >= 512u && b.x1 - b.x0 >= 400.0f && b.y1 - b.y0 >= 300.0f) {
             /* the chara-blur pass in its additive mode (battle, GameSceneCBlurResetMode2Maybe_2f1da0:
              * ALPHA 0x48, a grey glow through the mask) is the charged-weapon aura ("sword is
              * radiating lightning", TaskCharaAction_1fa5c0), game state rather than an afterimage:
              * kept; only the afterimage (the previous picture lerped in, ALPHA 0x44) is left out */
             if (cls == NR_SFX_CBLUR && adds_light(gs, attr) == 2) return NR_SFX_DRAW;
-            if (!BITS(zb, 32, 1)) { g_st.zonly[cls]++; return NR_SFX_ZONLY; }
+            if (nr_draw_cur()->c[c].depth.write) { g_st.zonly[cls]++; return NR_SFX_ZONLY; }
             g_st.skipped[cls]++;
             return NR_SFX_SKIP;
         }
@@ -519,20 +529,20 @@ int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int t
          * the frame's internal resolution (nr_dev.cpp "twins"); the draw over the frame reads the
          * twin, its colour scaled to the PS2's strength (bloom_gain) */
         static float hs[NR_SFX_COUNT][2];
-        uint64_t sc = gs->reg[GS_SCISSOR_1 + c];
+        const nr_rect16 *sc = &nr_draw_cur()->c[c].scissor;
         float sx = hs[cls][0] > 0.0f ? hs[cls][0] : 512.0f / 192.0f, sy = hs[cls][1] > 0.0f ? hs[cls][1] : 448.0f / 192.0f;
-        if (BITS(fr, 16, 6) < 8) {
+        if (fr->stride < 512u) {
             /* a work buffer: (its scissor) -> the frame (512 x 448) */
-            float w = (float)BITS(sc, 16, 11) + 1.0f - (float)BITS(sc, 0, 11);
-            float h = (float)BITS(sc, 48, 11) + 1.0f - (float)BITS(sc, 32, 11);
-            int psm = (int)BITS(fr, 24, 6);   /* (p6left: not the shadow buffer's CT16 view, 192 x 384) */
-            if (w >= 16.0f && h >= 16.0f && w < 512.0f && h <= 448.0f && (psm == 0x00 || psm == 0x01)) {
+            float w = (float)sc->x1 + 1.0f - (float)sc->x0;
+            float h = (float)sc->y1 + 1.0f - (float)sc->y0;
+            /* (p6left: not the shadow buffer's 16-bit view, 192 x 384) */
+            if (w >= 16.0f && h >= 16.0f && w < 512.0f && h <= 448.0f && (fr->fmt == NR_TF_RGBA32 || fr->fmt == NR_TF_RGB24)) {
                 sx = hs[cls][0] = 512.0f / w;
                 sy = hs[cls][1] = 448.0f / h;
             }
         } else if (tme && abe && cls != NR_SFX_SHADOW) {
             float k = bloom_gain();
-            int i, j, nv = type == GS_PRIM_TRIANGLE ? 3 : type == GS_PRIM_SPRITE ? 2 : 1;
+            int i, j, nv = type == NR_PRIM_TRIANGLE ? 3 : type == NR_PRIM_SPRITE ? 2 : 1;
             if (k != 1.0f)
                 for (i = 0; i < n; i++)
                     for (j = 0; j < nv; j++) {
@@ -575,6 +585,7 @@ void nr_sfx_stats(FILE *f)
 {
     int i, any = 0;
     if (!f) return;
+    nr_target_stats(f);   /* (tgt4) */
     for (i = 1; i < NR_SFX_COUNT; i++) any |= g_st.batches[i] != 0;
     if (!any) return;
     fprintf(f, "native render screen effects (batches / primitives / left out / depth-only / enhanced):");

@@ -1,6 +1,6 @@
 /* rg-override: replaces game/src/main/ui/TextEntryCommit_4348b0.c sha256 b0c4cbaa1fbe71eabdc19259f3020ffffabd806b76237950ae63e275512ecc18
- * why: the online battle's address entry uses the password entry's layout; its Confirm keeps the
- * typed text (src/game/rg_insnet_ui.c reads +0x30) instead of decoding a password */
+ * why: the online battle's address pad uses the password entry's layout; its Confirm checks the
+ * typed address (src/game/rg_textentry.c rg_addrpad_commit) instead of decoding a password */
 /* rgp:protos */
 #define RGP_SELF_TextEntryCommit_4348b0 1
 #include "port/game_protos.h"
@@ -31,7 +31,8 @@ char *strcpy(char *, const char *);
 u32 strlen(const char *);
 extern s16 D_00484128;
 
-extern int rg_insnet_ui_entry_pending(void);   /* rg-override: src/game/rg_insnet_ui.c */
+extern int rg_addrpad_active(void);   /* rg-override: src/game/rg_textentry.c */
+extern void rg_addrpad_commit(void *entry);
 #pragma opt_lifetimes off
 void TextEntryCommit_4348b0(Obj *obj) {
     char *z;
@@ -44,10 +45,9 @@ void TextEntryCommit_4348b0(Obj *obj) {
     s32 i;
     s32 c;
 
-    if (rg_insnet_ui_entry_pending()) {
-        /* rg-override: the rival's address, not a password: accept as typed */
-        D_00484128 = 2;
-        TextEntrySetState_434410(obj, 0x6D63, 0);
+    if (rg_addrpad_active()) {
+        /* rg-override: the rival's address, not a password: a good one closes the pad */
+        rg_addrpad_commit(obj);
         return;
     }
     ctx = ((Ctx *)GetGameData_1fede0());

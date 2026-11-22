@@ -39,6 +39,14 @@ if(RG_ARCH STREQUAL "x64")
   # the derived tree's overrides/ and missing/ (tools/x64/derive.py, cmake/x64.cmake)
   list(APPEND _rg_gamesrcs_args --overrides ${RG_X64_SRC}/overrides --missing ${RG_X64_SRC}/missing)
 endif()
+# (emufinal fold) RG_VU0_PLAIN folded into the defaults: game/ itself carries the plain-math
+# texts of the former VU0-model code (the vu0plain ingest stage, tools/vu0/vu0plain.py; the
+# hand-port overrides are plain too), port/vmath.h through port/prelude.h, the two protocols'
+# shared values in src/native/vu0/vmath_ctx.c (image main, gamesrcs.py).  The plain code has the
+# native float rules: RG_VU0_MODE must be native.
+if(NOT RG_VU0_MODE STREQUAL "native")
+  message(FATAL_ERROR "the game's VU0 code is plain math with the native float rules: RG_VU0_MODE must be native")
+endif()
 execute_process(
   COMMAND ${RG_PYTHON} ${CMAKE_SOURCE_DIR}/tools/gamesrcs.py ${RG_GAME_LIST} ${_rg_gamesrcs_args}
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -126,14 +134,6 @@ endif()
 # step is a few % faster.  An existing build dir keeps its cached value.
 set(RG_GAME_OPT "-O2" CACHE STRING "optimisation level of the game sources (docs/UB-AUDIT.md)")
 target_compile_options(rg_game_flags INTERFACE ${RG_GAME_OPT})
-
-# RG_VU0_NO_FRAMES=ON: A/B verification of the vu0frame stage only (port/vu0.h):
-# the function-local VU0 register files are turned off, every game function runs
-# on the file-scope one (the pre-stage behaviour).  docs/UB-AUDIT.md "vu0frame".
-option(RG_VU0_NO_FRAMES "vu0frame A/B check: VU0 frames off (docs/UB-AUDIT.md)" OFF)
-if(RG_VU0_NO_FRAMES)
-  target_compile_definitions(rg_game_flags INTERFACE RG_VU0_NO_FRAMES=1)
-endif()
 
 # RG_UBSAN=ON: UB census build (docs/UB-AUDIT.md).  The game objects are
 # compiled with -fsanitize=undefined (recoverable) and the handlers come from

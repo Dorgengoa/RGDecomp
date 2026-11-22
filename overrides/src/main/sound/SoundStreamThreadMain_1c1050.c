@@ -24,7 +24,7 @@ void SoundStreamThreadMain_1c1050(void *p)
 /* rg-override: frame driver conversion (old priority P-5 = 15); driven with RG_AUDIO=native */
 extern int rg_StreamWait(void *arg);
 extern void rg_StreamStep(void *arg);
-static int rg_StreamAllowed(void) { return rg_audio_mode() == RG_AUDIO_NATIVE; }
+static int rg_StreamAllowed(void) { return 1; } /* (emufinal av) one audio mode: native */
 static const rg_thread_conv rg_StreamConv = {
     (void *)SoundStreamThreadMain_1c1050, "SoundStreamThreadMain_1c1050", rg_StreamWait, rg_StreamStep, 0, 0,
     rg_StreamAllowed, 15, 1 /* sync */

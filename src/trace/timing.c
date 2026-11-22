@@ -9,14 +9,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if RG_NATIVE_ONLY
+#include "rg_loop_host.h" /* the native game loop (emurt kern) */
+#include "../../include/port/rg_loop.h"
+#define MAX_TASKS 256
+#else
 #include "ps2k.h"
+#define MAX_TASKS PS2K_MAX_THREADS
+#endif
 #include "rg_runtime.h"
 #include "rg_trace.h"
 #include "rg_timing.h"
 #include "ovl.h"
 #include "libcdvd.h"
 #include "rg_fs.h"
-#include "libpad.h"
+#include "rg_gamepad.h" /* (L5dev) pad reads of the game pad service */
 #include "movie_game.h"
 
 
@@ -41,7 +48,7 @@
 #define CTX_3D2C     0x3D2Cu
 #define SCENE_TS     0x5E00u       /* +0x5E00..+0x5E14 time-scale block */
 
-#define MAX_TID   (PS2K_MAX_THREADS + 1)
+#define MAX_TID   (MAX_TASKS + 1)
 #define MAX_DEPTH 64
 
 int rg_timing_on;
@@ -166,7 +173,21 @@ static uint32_t dump_word(const rg_timing_word *w, const frame *fr)
 /* ------------------------------------------------------------ records */
 static uint32_t cur_vbl(void)
 {
+#if RG_NATIVE_ONLY
+    return rg_trace_read_vbl((uint32_t)rg_loop_field(), NULL);
+#else
     return rg_trace_read_vbl((uint32_t)ps2k_vblank_count(), NULL);
+#endif
+}
+
+/* the record's clock: the oracle twin EE cycles (2 * bus cycles, PCSX2's), rg-game logic time in microseconds */
+static uint32_t rec_clock(void)
+{
+#if RG_NATIVE_ONLY
+    return (uint32_t)((uint64_t)rg_loop_time_ns() / 1000u);
+#else
+    return (uint32_t)(2 * ps2k_now());
+#endif
 }
 
 static void json_str(FILE *f, const char *s)
@@ -197,7 +218,7 @@ static void rec(const char *k, const char *fn, uint32_t vbl, const uint32_t a[4]
         d = z;
     fprintf(T.f, "{\"t\":\"r\",\"seq\":%llu,\"k\":\"%s\",\"fn\":\"%s\",\"vbl\":%u,\"cnt\":%u,"
                  "\"a\":[%u,%u,%u,%u],\"v0\":%u,\"pair\":%u,\"d\":[%u,%u,%u,%u,%u,%u]",
-            (unsigned long long)T.seq++, k, fn, vbl, (uint32_t)(2 * ps2k_now()), a[0], a[1], a[2], a[3], v0,
+            (unsigned long long)T.seq++, k, fn, vbl, rec_clock(), a[0], a[1], a[2], a[3], v0,
             pair, d[0], d[1], d[2], d[3], d[4], d[5]);
     if (ra_name) {
         fputs(",\"ra_name\":", T.f);
@@ -222,9 +243,15 @@ static void rec(const char *k, const char *fn, uint32_t vbl, const uint32_t a[4]
 static int cur_tid(void)
 {
     int t;
+#if RG_NATIVE_ONLY
+    if (rg_loop_in_phase())
+        return 0;
+    t = rg_loop_task_id();
+#else
     if (ps2k_in_handler())
         return 0;
     t = ps2k_get_thread_id();
+#endif
     return (t > 0 && t < MAX_TID) ? t : 0;
 }
 
@@ -422,6 +449,27 @@ void rg_timing_leave(int site, unsigned flags, uint32_t v0)
 }
 
 /* ------------------------------------------------------------ built-in sources */
+#if RG_NATIVE_ONLY
+/* a field start (E4): rg_loop_field() already counts it */
+static void on_field(void *user)
+{
+    (void)user;
+    if (!T.open)
+        return;
+    if (rg_timing_vblank((uint64_t)(uint32_t)rg_loop_field() - 1u))
+        rg_runtime_request_quit();
+}
+
+static void on_lrec(const rg_loop_rec *r, void *user)
+{
+    (void)user;
+    if (r->type == RG_LOOP_TR_SYNC_WAIT && T.vsync_sema > 0 && r->a == T.vsync_sema) {
+        T.last_vsync_tid = r->b;
+        T.vsync_waits++;
+        T.st.vsync_waits++;
+    }
+}
+#else
 static void on_vblank(int which, uint64_t field, void *user)
 {
     (void)user;
@@ -440,6 +488,7 @@ static void on_ktrace(const ps2k_trace_rec *r, void *user)
         T.st.vsync_waits++;
     }
 }
+#endif
 
 static void on_ovl(void *user, int ovl, int done)
 {
@@ -461,20 +510,6 @@ static void on_ovl(void *user, int ovl, int done)
     }
 }
 
-static void on_cd(void *user, uint32_t lsn, uint32_t sectors, void *buf, int pattern)
-{
-    uint32_t a[4];
-    (void)user;
-    if (T.wrapped[RG_TIMING_sceCdRead] || !T.open)
-        return;
-    mem_tick_poll();
-    a[0] = lsn;
-    a[1] = sectors;
-    a[2] = to_ps2((uint32_t)(uintptr_t)buf);
-    a[3] = (uint32_t)pattern;
-    rec("entry", "sceCdRead", cur_vbl(), a, 0, 0, NULL, NULL, NULL, "sce", NULL);
-    T.st.cd_reads++;
-}
 
 /* native file service read (docs/NATIVE-FS.md): "FsRead", a = [buf, 0, 0, 0],
  * d = [offset lo, offset hi, length, file size, bytes from the file, handle],
@@ -631,7 +666,12 @@ int rg_timing_open(const rg_timing_config *c)
         json_str(T.f, c->input);
     else
         fputs("null", T.f);
-    fprintf(T.f, ",\"clock\":\"2*ps2k_now\",\"mem_ticks\":%d,\"pad_reads\":%d,\"stop_vbl\":%u}\n", c->mem_ticks,
+#if RG_NATIVE_ONLY
+#define RG_TIMING_CLOCK "loop_us"   /* rg-game: logic time in microseconds */
+#else
+#define RG_TIMING_CLOCK "2*ps2k_now"
+#endif
+    fprintf(T.f, ",\"clock\":\"" RG_TIMING_CLOCK "\",\"mem_ticks\":%d,\"pad_reads\":%d,\"stop_vbl\":%u}\n", c->mem_ticks,
             c->pad_reads, c->stop_vbl);
     T.open = 1;
     rg_timing_on = 1;
@@ -644,16 +684,20 @@ int rg_timing_attach(void)
 {
     if (T.attached)
         return 0;
+#if RG_NATIVE_ONLY
+    rg_loop_on_field(on_field, NULL, 100);
+    rg_loop_set_trace_hook(on_lrec, NULL);
+#else
     T.obs = ps2k_add_vblank_observer(on_vblank, NULL);
     if (T.obs < 0) {
         fprintf(stderr, "rg_timing: no free VBlank observer slot\n");
         return -1;
     }
     ps2k_set_trace_hook(on_ktrace, NULL);
+#endif
     rg_ovl_set_load_hook(on_ovl, NULL);
-    sceCdHleSetReadHook(on_cd, NULL);
     rg_fs_add_read_hook(on_fs, NULL);
-    scePadHleSetReadHook(on_pad, NULL);
+    rg_gamepad_set_read_hook(on_pad, NULL);
     rg_movie_g_set_hook(on_movie, NULL);
     T.attached = 1;
     return 0;
@@ -663,12 +707,16 @@ void rg_timing_detach(void)
 {
     if (!T.attached)
         return;
+#if RG_NATIVE_ONLY
+    rg_loop_off_field(on_field, NULL);
+    rg_loop_set_trace_hook(NULL, NULL);
+#else
     ps2k_remove_vblank_observer(T.obs);
     ps2k_set_trace_hook(NULL, NULL);
+#endif
     rg_ovl_set_load_hook(NULL, NULL);
-    sceCdHleSetReadHook(NULL, NULL);
     rg_fs_remove_read_hook(on_fs, NULL);
-    scePadHleSetReadHook(NULL, NULL);
+    rg_gamepad_set_read_hook(NULL, NULL);
     rg_movie_g_set_hook(NULL, NULL);
     T.attached = 0;
 }
@@ -691,4 +739,6 @@ void rg_timing_close(const char *reason)
 const rg_timing_stats *rg_timing_get_stats(void) { return &T.st; }
 
 /* tests (tests/trace/timing_tests.c): feed one kernel trace record */
+#if !RG_NATIVE_ONLY
 void rg_timing_test_ktrace(const ps2k_trace_rec *r) { on_ktrace(r, NULL); }
+#endif

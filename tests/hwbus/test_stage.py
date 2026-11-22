@@ -69,11 +69,11 @@ class Derefs(unittest.TestCase):
             "}\n")
         b = body(out)
         self.assertIn("HW_W32(0x1000F590u, ((u32)HW_R32(0x1000F520u)) | 0x10000);", b)
-        # GS privileged register: a native call by register id (NATIVE_REGS, D9)
-        self.assertIn("rg_gs_reg_w64(RG_GS_PMODE, ((u64)rg_gs_reg_r64(RG_GS_PMODE)) & ~3LL);", b)
+        # GS privileged register: no native service (emurt gsin), the generic accessor
+        self.assertIn("HW_W64(0x12000000u, ((u64)HW_R64(0x12000000u)) & ~3LL);", b)
         self.assertIn("HW_W16(0x10000010u, 1);", b)     # not a 32-bit T0_MODE write: stays
         self.assertIn("HW_W8(0x10000000u, 2);", b)
-        self.assertEqual(n, 8)
+        self.assertEqual(n, 6)   # (the GS read + write are plain accessor sites, no native rewrite on top)
         self.assertTrue(idem)
 
     def test_alias_define(self):
@@ -87,13 +87,13 @@ class Derefs(unittest.TestCase):
             "    T0_COUNT = 0;\n"
             "}\n", crlf=True)
         b = body(out).replace("\r\n", "\n")
-        self.assertIn("#define GS_PMODE (((u64)rg_gs_reg_r64(RG_GS_PMODE)))", b)
+        self.assertIn("#define GS_PMODE (((u64)HW_R64(0x12000000u)))", b)
         self.assertIn("#define T0_COUNT (((u32)rg_logic_t0_count()))", b)
-        self.assertIn("rg_gs_reg_w64(RG_GS_PMODE, 0x7F23);", b)
-        self.assertIn("rg_gs_reg_w64(RG_GS_PMODE, GS_PMODE | (1));", b)
+        self.assertIn("HW_W64(0x12000000u, 0x7F23);", b)
+        self.assertIn("HW_W64(0x12000000u, GS_PMODE | (1));", b)
         self.assertIn("i = T0_COUNT / 2;", b)
         self.assertIn("rg_logic_t0_set_count(0);", b)
-        self.assertNotIn("HW_", b)
+        self.assertNotIn("HW_R32", b)
         self.assertNotRegex(b, r"\bGS_PMODE\s*=|\bT0_COUNT\s*=")
         self.assertTrue(idem)
 
@@ -175,20 +175,12 @@ class Native(unittest.TestCase):
         b = body(out)
         self.assertIn("i = ((u32)rg_logic_t0_count());", b)
         self.assertIn("rg_logic_t0_set_mode(0x83);", b)
-        self.assertIn("rg_vif1_fbrst_w32(8);", b)
-        self.assertIn("i = (((u64)rg_gs_reg_r64(RG_GS_CSR)) >> 13) & 1;", b)
-        self.assertIn("rg_gs_reg_w64(RG_GS_DISPLAY1, 5);", b)
+        self.assertIn("HW_W32(0x10003C10u, 8);", b)
+        self.assertIn("i = (((u64)HW_R64(0x12001000u)) >> 13) & 1;", b)
+        self.assertIn("HW_W64(0x12000080u, 5);", b)
         self.assertIn("HW_W32(0x1000E010u, 4);", b)
-        self.assertEqual(n, 11)
+        self.assertEqual(n, 8)   # (GS / VIF1_FBRST: plain accessor sites, no native rewrite on top)
         self.assertTrue(idem)
-
-    def test_gs_reg_ids_match_header(self):
-        hdr = (H.PORT / "include" / "port" / "hwaccess.h").read_text(encoding="utf-8")
-        for a, name in H.GS_REGS.items():
-            m = re.search(r"#define RG_GS_" + name + r"\s+(\d+)u", hdr)
-            self.assertTrue(m, name)
-            idx = (16 + ((a - 0x12001000) >> 4)) if a >= 0x12001000 else (a - 0x12000000) >> 4
-            self.assertEqual(int(m.group(1)), idx, name)
 
 
 class Masks(unittest.TestCase):

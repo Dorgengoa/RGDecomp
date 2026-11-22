@@ -1,0 +1,4 @@
+dlmalloc 2.8.6 (Doug Lea), re-licensed MIT-0 on 2023-09-25 (license text at the top of malloc.c)
+source: https://gee.cs.oswego.edu/pub/misc/malloc.c  (fetched 2026-11-13)
+sha256: be7be56b40b4b31417e74e77687f9b96127ea6cae534cf236aee40a4c739508d  malloc.c
+unmodified; compiled only by src/x64/lowmem_macos.c (ONLY_MSPACES, docs/MACOS.md)

@@ -3,7 +3,7 @@
 #define RGP_SELF_Wrap 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 typedef rg_u128 u128;
 
@@ -17,16 +17,16 @@ typedef rg_u128 u128;
 
 #pragma vu0_mmi_reg_binding on
 typedef u128 __attribute__((aligned(4))) rgvb_v4_1cbe90_t; /* rg:vu0bind vf4 */
-#define v4_1cbe90 RG_VU0_BIND_VF(4, rgvb_v4_1cbe90_t)
+/* #define v4_1cbe90 RG_VU0_BIND_VF(4, rgvb_v4_1cbe90_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v5_1cbe90_t; /* rg:vu0bind vf5 */
-#define v5_1cbe90 RG_VU0_BIND_VF(5, rgvb_v5_1cbe90_t)
+/* #define v5_1cbe90 RG_VU0_BIND_VF(5, rgvb_v5_1cbe90_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v8_1cbe90_t; /* rg:vu0bind vf8 */
-#define v8_1cbe90 RG_VU0_BIND_VF(8, rgvb_v8_1cbe90_t)
+/* #define v8_1cbe90 RG_VU0_BIND_VF(8, rgvb_v8_1cbe90_t)  (rg:vu0plain: a local of each function) */
 
 typedef u128 __attribute__((aligned(4))) rgvb_v9_1cbe90_t; /* rg:vu0bind vf9 */
-#define v9_1cbe90 RG_VU0_BIND_VF(9, rgvb_v9_1cbe90_t)
+/* #define v9_1cbe90 RG_VU0_BIND_VF(9, rgvb_v9_1cbe90_t)  (rg:vu0plain: a local of each function) */
 
 
 extern f32 D_0047E2A0;
@@ -34,31 +34,27 @@ extern f32 D_0047E2A0;
 #pragma optimization_level 1
 #pragma schedule on
 
-static inline void Wrap(rg_vu0_state *rg_vu0_p_, void *d, void *s, void *c, void *sg)
+static inline void Wrap(rg_u128 *rgp_vf4, rg_u128 *rgp_vf5, rg_u128 *rgp_vf8, rg_u128 *rgp_vf9, void *d, void *s, void *c, void *sg)
 {
-#pragma push_macro("rg_vu0")
-#define rg_vu0 (*rg_vu0_p_)
 
-    v4_1cbe90 = *(volatile u128 *)s;
-    v8_1cbe90 = *(volatile u128 *)c;
-    v9_1cbe90 = *(volatile u128 *)sg;
+    *rgp_vf4 = *(volatile u128 *)s;
+    *rgp_vf8 = *(volatile u128 *)c;
+    *rgp_vf9 = *(volatile u128 *)sg;
     if (d) { d = (void *)(s32)(u32)d; }
-    _vabs(v5_1cbe90, 0xF, v4_1cbe90);
-    _vmulbc(v5_1cbe90, 0xF, v5_1cbe90, v8_1cbe90, 8);
-    _vaddbc(v5_1cbe90, 0xF, v5_1cbe90, v8_1cbe90, 4);
-    _vaddbc(v5_1cbe90, 0xF, v5_1cbe90, v8_1cbe90, 2);
-    _vsubbc(v5_1cbe90, 0xF, v5_1cbe90, v8_1cbe90, 2);
-    _vmulbc(v5_1cbe90, 0xF, v5_1cbe90, v8_1cbe90, 1);
-    _vmul(v5_1cbe90, 0xF, v5_1cbe90, v9_1cbe90);
-    _vsub(v4_1cbe90, 0xF, v4_1cbe90, v5_1cbe90);
-    *(u128 *)d = v4_1cbe90;
+    *rgp_vf5 = rgv_abs(*rgp_vf5, RGV_XYZW, *rgp_vf4);
+    *rgp_vf5 = rgv_mulbc(*rgp_vf5, RGV_XYZW, *rgp_vf5, *rgp_vf8, RGV_FX);
+    *rgp_vf5 = rgv_addbc(*rgp_vf5, RGV_XYZW, *rgp_vf5, *rgp_vf8, RGV_FY);
+    *rgp_vf5 = rgv_addbc(*rgp_vf5, RGV_XYZW, *rgp_vf5, *rgp_vf8, RGV_FZ);
+    *rgp_vf5 = rgv_subbc(*rgp_vf5, RGV_XYZW, *rgp_vf5, *rgp_vf8, RGV_FZ);
+    *rgp_vf5 = rgv_mulbc(*rgp_vf5, RGV_XYZW, *rgp_vf5, *rgp_vf8, RGV_FW);
+    *rgp_vf5 = rgv_mul(*rgp_vf5, RGV_XYZW, *rgp_vf5, *rgp_vf9);
+    *rgp_vf4 = rgv_sub(*rgp_vf4, RGV_XYZW, *rgp_vf4, *rgp_vf5);
+    *(u128 *)d = *rgp_vf4;
 
-#undef rg_vu0
-#pragma pop_macro("rg_vu0")
 }
 
 void VecWrapAngle_1cbe90(u128 *out, u128 *in)
-{ RG_VU0_FRAME;
+{  rg_u128 vf4 = 0; rg_u128 vf5 = 0; rg_u128 vf8 = 0; rg_u128 vf9 = 0;
     u32 sgn[4] __attribute__((aligned(16)));
     u128 *src = in;
     u128 *p = (u128 *)sgn;
@@ -98,5 +94,5 @@ void VecWrapAngle_1cbe90(u128 *out, u128 *in)
     sgn[3] = x3;
     if (p) { p = (u128 *)(s32)(u32)p; }
     if (c) { c = (f32 *)(s32)(u32)c; }
-    Wrap(&rg_vu0, out, src, c, p);
+    Wrap(&vf4, &vf5, &vf8, &vf9, out, src, c, p);
 }

@@ -31,7 +31,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if RG_NATIVE_ONLY
+#include "rg_loop_host.h" /* the "loop" section (emurt kern) */
+#include "ss_stack.h"
+#else
 #include "ps2k_ss.h"
+#endif
 #include "rg_runtime.h"
 #include "rg_savestate.h"
 #include "ss_internal.h"
@@ -48,14 +53,23 @@
 #include <unistd.h>
 #endif
 
+#if RG_NATIVE_ONLY
+/* the native game loop's state (tasks, sync objects, logic time, steps): rg_loop.c */
+static size_t k_size(void) { return rg_loop_ss_size(); }
+static int k_save(void *b, size_t n) { return rg_loop_ss_save(b, n); }
+static int k_load(const void *b, size_t n) { return rg_loop_ss_load(b, n); }
+#define SS_KERNEL_HOOK "loop"
+#else
 static size_t k_size(void) { return ps2k_ss_size(); }
 static int k_save(void *b, size_t n) { return ps2k_ss_save(b, n); }
 static int k_load(const void *b, size_t n) { return ps2k_ss_load(b, n); }
+#define SS_KERNEL_HOOK "kernel"
+#endif
 
 int rg_ss_register_default_hooks(void)
 {
     static const rg_ss_hook kernel = {
-        "kernel", NULL, NULL, k_size, k_save, NULL, k_load, NULL,
+        SS_KERNEL_HOOK, NULL, NULL, k_size, k_save, NULL, k_load, NULL,
     };
     static const rg_ss_hook runtime = {
         "runtime",          rg_runtime_ss_can_save, rg_runtime_ss_pre_save, rg_runtime_ss_size,
@@ -342,7 +356,7 @@ static void audit_release(void)
 }
 #endif
 
-/* hits per owner (static symbol, allocating caller, "fiber-stack", "game-ram") */
+/* hits per owner (static symbol, allocating caller, "fiber-stack" / "game-stack", "game-ram") */
 #define AUD_OWNERS 512
 typedef struct aud_owner {
     char name[160];
@@ -395,7 +409,7 @@ static void scan(audit *a, const char *what, uintptr_t lo, uintptr_t hi, uintptr
             /* owner = the symbol (or allocating function) without its +offset */
             char on[160];
             const char *src = owner_caller ? d2 : d1;
-            if (!strcmp(what, "fiber-stack") || !strcmp(what, "game-ram"))
+            if (!strcmp(what, "fiber-stack") || !strcmp(what, "game-stack") || !strcmp(what, "game-ram"))
                 src = "";
             snprintf(on, sizeof on, "%s %s", what, src);
             char *plus = strchr(on, '+');
@@ -435,10 +449,18 @@ int rg_ss_audit(FILE *out, int limit)
         if (r[i].cls == SS_GAME || r[i].cls == SS_MODEL)
             scan(&a, r[i].cls == SS_GAME ? "game-static" : "model-static", r[i].lo, r[i].hi, 0);
     ss_heap_walk(heap_chunk, &a);
+#if RG_NATIVE_ONLY
+    {
+        uintptr_t lo, hi;
+        if (rg_gstack_saved(&lo, &hi))
+            scan(&a, "game-stack", lo, hi, 0);
+    }
+#else
     uintptr_t st[96][2];
     int ns = ps2k_fiber_arena_stacks(st, 96);
     for (int i = 0; i < ns && i < 96; i++)
         scan(&a, "fiber-stack", st[i][0], st[i][1], 0);
+#endif
     const ss_region_info *rg = ss_region();
     const rg_ps2_ram *ram = rg_crt0_ram();
     /* game RAM holds loaded assets (microcode, models): noisy, so only on request */

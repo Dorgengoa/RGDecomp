@@ -71,6 +71,8 @@ static const char *const k_host_libs[] = {
     "rg_native_fs", "rg_native_fs_oracle", "rg_ps2_cdvd",
     "rg_native_render",   /* renderer-side caches and records, rebuilt on demand (docs/NATIVE-RENDER.md) */
     "rg_net",             /* online versus transport: sockets, buffers (lane insnet) */
+    "rg_icon",            /* (gfxquick) the window icon built at a windowed start: its init allocations made a
+                           * windowed run's init fingerprint differ from the headless run that saved a state */
     NULL,
 };
 
@@ -84,8 +86,8 @@ static const struct { const char *lib, *obj; int dcls, ccls; } k_obj_policy[] = 
     /* memory-card files: the card model reads and writes the host saves
      * folder (docs/SAVES.md); a load keeps the loading process's cards */
     {"rg_native_saves", "mccard.c.obj", SS_HOST, SS_HOST},
-    /* native fileio (docs/NATIVE-IOP.md): open host FILE handles */
-    {"rg_native_iop", "rg_iop_fio.c.obj", SS_HOST, SS_HOST},
+    /* (emufinal av r4) native fileio rg_iop_fio.c.obj: open host FILE handles; built into rg_native_fs,
+     * a k_host_libs entry, so no row of its own */
     /* the GS worker thread (struct, ring, thread handle, locks): host side,
      * rebuilt by the runtime hook after a load */
     {"rg_ps2_gs", "gs_async.c.obj", SS_HOST, SS_HOST},
@@ -101,6 +103,9 @@ static const struct { const char *lib, *obj; int dcls, ccls; } k_obj_policy[] = 
     {"rg_native_audio", "ra_present.c.obj", SS_HOST, SS_HOST},
     /* kernel census recorder ($RG_KCENSUS, docs/NATIVE-THREADS.md) */
     {"rg_sce_kernel", "kcensus.c.obj", SS_HOST, SS_HOST},
+    /* (emurt kern) the game stack's switch: the host's context and the stack bounds of this process (the stack's
+     * header page and live part are sections of their own) */
+    {"rg_native_loop", "ss_stack.c.obj", SS_HOST, SS_HOST},
     {NULL, NULL, 0, 0},
 };
 
@@ -112,8 +117,10 @@ static const struct { const char *obj, *name; int cls; } k_sym_policy[] = {
      * same "kernel" hook (ps2k_ss_*, rg_nk_ss.c) */
     {"rg_nk.c.obj", "_NK", SS_HOOK},
     {"rg_nk.c.obj", "_nk_tap", SS_HOST},
-    {"rg_spin_native.c.obj", "_g_hook", SS_HOST},
-    {"rg_spin_native.c.obj", "_g_hook_user", SS_HOST},
+    /* the native game loop (rg-game, emurt kern): its state is the "loop" hook's (rg_loop_ss_*); the host bindings
+     * (field work, field-start callbacks, trace hook, float modes) are the loading process's */
+    {"rg_loop.c.obj", "_L", SS_HOOK},
+    {"rg_loop.c.obj", "_H", SS_HOST},
     {"dmac.c.obj", "_vdump", SS_HOST},       /* $RG_VIF_DUMP file */
     {"gs_core.c.obj", "_g_census", SS_HOST}, /* $RG_GS_CENSUS counters */
     {"gs_core.c.obj", "_gs__fx_on", SS_HOST}, /* $RG_NR_FXCENSUS (docs/NATIVE-RENDER.md) */
@@ -141,10 +148,17 @@ static const struct { const char *obj, *name; int cls; } k_sym_policy[] = {
     {"ovl_native.c.obj", "_g_load_hook_user", SS_HOST},
     {"libpad.c.obj", "_g_read_hook", SS_HOST},
     {"libpad.c.obj", "_g_read_hook_user", SS_HOST},
+    /* (L5dev) the game pad / save services' host halves: clocks, trace hook, RG_MC_TRACE */
+    {"rg_gamepad.c.obj", "_rg_gamepad_host_v", SS_HOST},
+    {"rg_save.c.obj", "_rg_save_host_v", SS_HOST},
     {"libcdvd.c.obj", "_g_read_hook", SS_HOST},
     {"libcdvd.c.obj", "_g_read_hook_user", SS_HOST},
     {"spin.c.obj", "_g_hook", SS_HOST},
     {"spin.c.obj", "_g_hook_user", SS_HOST},
+    {"mv_game.c.obj", "_g_rgba", SS_HOST}, /* R19: the movie frame staging buffer (linear RGBA8 between the decoder and nr_tex_update); transient (ssmap_req.tsv:2) */
+    {"mv_game.c.obj", "_g_rgba_px", SS_HOST}, /* R19: its capacity in pixels (ssmap_req.tsv:3) */
+    {"mv_game.c.obj", "_g_tex", SS_HOST}, /* R19: the movie's native texture handle (C4 nr_tex; a renderer object, recreated by the game side when 0) (ssmap_req.tsv:4) */
+    {"libgraph.c.obj", "_rg_gsin_st", SS_HOST}, /* (emufinal fix r4) GS input counters (were rg_dma_st in libdma_native.c, deleted by flist r4; the other libdma_native.c rows named symbols that went with it) */
     {NULL, NULL, 0},
 };
 

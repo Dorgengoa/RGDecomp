@@ -16,6 +16,7 @@
 #include "cdvd.h"
 #include "dmac.h"
 #include "gs.h"
+#include "gs_sink.h"   /* (the oracle bring-up: the model's VIF1 input) */
 #include "host.h"
 #include "hwbus.h"
 #include "iop.h"
@@ -28,13 +29,42 @@
 #include "padman.h"
 #include "rg_iop.h"     /* RG_IOP=native|hle (docs/NATIVE-IOP.md) */
 #include "rg_iop_fio.h"
-#include "rg_npad.h"    /* native pad service */
+#include "rg_gamepad.h" /* (L5dev) game pad service: the game's pad code calls it under RG_NATIVE_DEVSVC */
+#include "rg_save.h"    /* (L5dev) save service: the game's card steps call it under RG_NATIVE_DEVSVC */
+#if RG_NATIVE_ONLY
+#include "rg_loop_host.h" /* the native game loop (docs/NATIVE-THREADS.md "The native game loop"; emurt kern) */
+#else
 #include "ps2k.h"
 #include "rg_threads.h" /* frame driver field end (docs/NATIVE-THREADS.md) */
+#endif
 #include "rg_pace.h"    /* paced mode: host clock -> VBlank phases (docs/NATIVE-THREADS.md) */
+#include "../../include/port/rg_loop.h" /* C2: the loop's logic time (emufinal lane kern) */
 #include "rg_fs.h"
 #include "rg_fs_oracle.h"
 #include "fstats_sys.h" /* $RG_FIELD_STATS host samples */
+/* (emurt kern) the game loop's counters: rg-game's native loop, or the oracle twin's kernel */
+#if RG_NATIVE_ONLY
+#define rt_kfields()      rg_loop_field_starts()
+#define rt_ktime()        ((uint64_t)rg_loop_time())   /* logic time, ns */
+#define rt_ktrace_hash()  rg_loop_trace_hash()
+#define rt_ktrace_count() rg_loop_trace_count()
+#define rt_logic_ticks()  rg_loop_logic_ticks()
+#define RT_RUN_ERROR      RG_LOOP_END_ERROR
+#define RT_RUN_YIELD      (-1)
+/* on_vblank's body (kept as it is for the Phase B requests that edit it): the field-start constant and count */
+#define PS2K_VBLANK_START 0
+#define ps2k_vblank_count() rg_loop_field_starts()
+static int rt_loop_field_end(void *user);
+static void rt_loop_field_begin(void *user);
+#else
+#define rt_kfields()      ps2k_vblank_count()
+#define rt_ktime()        ps2k_now()
+#define rt_ktrace_hash()  ps2k_trace_hash()
+#define rt_ktrace_count() ps2k_trace_count()
+#define rt_logic_ticks()  rg_frame_logic_ticks()
+#define RT_RUN_ERROR      PS2K_RUN_ERROR
+#define RT_RUN_YIELD      PS2K_RUN_YIELD
+#endif
 #include "snd.h"
 #include "vif.h"
 #include "vu.h"
@@ -71,6 +101,8 @@ _Static_assert(sizeof(gpu_vk_frame) == sizeof(rg_host_vk_frame) &&
  * and its worker (gs_async.c).  gsq_* are the worker calls of either. */
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
 #include "nr_gs.h"
+#include "nr_display.h"   /* (emurt gsin) the display description, the device binding */
+#include "port/rg_loop.h"      /* (E4) rg_loop_on_field */
 typedef nr_gs rt_gs;
 static void gsq_drain(void) { nr_q_drain(); }
 static int gsq_on(void) { return nr_q_on(); }
@@ -98,7 +130,13 @@ typedef gs_state rt_gs;
 #include "rg_discord.h"      /* Discord Rich Presence (docs/DISCORD.md) */
 /* its clocks in 48 kHz frames: the virtual clock; the HLE's render position (compare
  * mode puts each command where the HLE applied it) and the HLE's 240 Hz tick origin */
-static unsigned long long ra_clk_native(void *u) { (void)u; return ps2k_now() / SND_CYCLES_PER_FRAME; }
+/* the loop's logic time in 48 kHz frames: floor(ns * 48000 / 1e9) (= the old bus cycles / 3072) */
+static unsigned long long ra_clk_native(void *u)
+{
+    (void)u;
+    unsigned long long ns = (unsigned long long)rg_loop_time_ns();
+    return ns / 62500u * 3u + ns % 62500u * 3u / 62500u;
+}
 #if RG_IOP_ORACLE
 static unsigned long long ra_clk_hle(void *u) { (void)u; return snd_clock_frame(); }
 static unsigned long long ra_clk_hle_origin(void *u) { (void)u; snd_sync(); return snd_clock_frame() - snd_frames_rendered(); }
@@ -111,15 +149,12 @@ static unsigned long long ra_clk_hle_origin(void *u) { (void)u; snd_sync(); retu
 #endif
 
 /* include/port/vu0.h: vcallms runs on this VU0 (src/ps2/vu0_micro.c).  Only the VU0 model
- * (RG_VU0_MODE=model, the oracle) has a vcallms interpreter path; local / native call the
- * microprogram as C (rg_vu0_srt) and never bind (docs/NATIVE-CPU.md section 8). */
+ * (RG_VU0_MODE=model, the oracle) has a vcallms interpreter path; local / native compute the
+ * matrix as math (rgv_srt: src/native/math/mat_srt.c in rg-game, the oracle's transcription rg_vu0_srt in
+ * src/sce/vu0) and never bind (docs/NATIVE-CPU.md sections 8, 9a). */
 #if RG_VU0_MICRO_BIND
 void rg_vu0_micro_bind(struct vu_state *vu);
 #endif
-
-/* libmc.h pulls in the SDK card structs; only the clock is needed here */
-struct mc_datetime;
-void rg_mc_virtual_clock(void *user, struct mc_datetime *out);
 
 #define AUDIO_CAP_FRAMES 4096u
 #define DISPLAY_CAP_PX (1024u * 1024u)
@@ -150,7 +185,8 @@ static struct {
     int have_script;
 
     rt_gs *gs;
-    uint8_t *gs_img;           /* RG_NATIVE_GS: the device's local memory at a save / load (4 MB) */
+    uint8_t *gs_st;            /* RG_NATIVE_GS: the device store's section at a save / load (gpu_state_save; malloc'd) */
+    size_t gs_st_n;
     vu_state vu0, vu1;
     vif_state vif0, vif1;
     dmac_state *dmac;
@@ -184,7 +220,8 @@ static struct {
     /* $RG_FIELD_TIMES: wall time of every field (EE + host half), TSV */
     FILE *field_times;
     double field_t0;
-    double field_step_ms;      /* this field's ps2k_step (EE, VU, VIF, GS, GPU submit) */
+    double field_step_ms;      /* this field's game run (EE, VU, VIF, GS, GPU submit) */
+    double field_ts0;          /* (emurt kern) when it started (rt_field_pre) */
     double field_read_ms;      /* ... the display read-back for presentation */
     double field_present_ms;   /* ... rg_host_present */
     double field_gswait0;      /* gs_async_wait_ms at the field's start */
@@ -429,11 +466,45 @@ static void ipw_off(void);
 static void ipw_report(void);
 #endif
 
+#if RG_NATIVE_ONLY
+/* the loop's idle jumps slept to wall time (the retail cadence, throttle on): rg_pacer's algorithm with its anchor
+ * in logic-time ns (emurt kern) */
+static void pace_loop_hook(int64_t from_ns, int64_t to_ns, void *user)
+{
+    rg_pacer *p = (rg_pacer *)user;
+    if (R.pace.cfg.mode != RG_PACE_RETAIL || !p->throttle)
+        return;
+    uint64_t from = (uint64_t)from_ns, to = (uint64_t)to_ns;
+    uint64_t now = p->now_ns(p->clock_user);
+    if (!p->anchored || from < p->anchor_cycles) {
+        p->anchored = 1;
+        p->anchor_cycles = from; /* (logic ns here) */
+        p->anchor_ns = now;
+    }
+    uint64_t vns = to - p->anchor_cycles;
+    if (p->speed > 1.0)
+        vns = (uint64_t)((double)vns / p->speed); /* gameplay.battle_speed */
+    uint64_t target = p->anchor_ns + vns;
+    if (now >= target) {
+        if (now - target > p->max_lag_ns) { /* too far behind: drop the debt */
+            p->anchor_cycles = to;
+            p->anchor_ns = now;
+            p->resyncs++;
+        }
+        return;
+    }
+    uint64_t d = target - now;
+    p->sleeps++;
+    p->slept_ns += d;
+    p->sleep_ns(p->clock_user, d);
+}
+#else
 static void pace_kernel_hook(uint64_t from, uint64_t to, void *user)
 {
     if (R.pace.cfg.mode == RG_PACE_RETAIL)
         rg_pacer_hook(from, to, user);
 }
+#endif
 
 /* the display's refresh rate for display.frame_rate "display" (0: unknown / headless) */
 static double disp_hz_now(void) { return R.host ? rg_host_display_hz(R.host) : 0.0; }
@@ -617,7 +688,7 @@ static void pace_log_row(int force)
     uint64_t sec = (pace_now() - R.pace.t0_ns) / 1000000000ull;
     if (!force && sec == R.pace_sec)
         return;
-    uint64_t lt = rg_frame_logic_ticks();
+    uint64_t lt = rt_logic_ticks();
     fprintf(R.pace_log, "%llu\t%llu\t%llu\t%llu\t%llu\n", (unsigned long long)R.pace_sec,
             (unsigned long long)(R.pace.ticks - R.pace_row_ticks),
             (unsigned long long)(R.pace.presents - R.pace_row_presents), (unsigned long long)(lt - R.pace_row_logic),
@@ -637,7 +708,7 @@ static void pace_report(void)
         return;
     pace_log_row(1);
     double wall = p->t0_ns ? (double)(pace_now() - p->t0_ns) / 1e9 : 0.0;
-    uint64_t lt = rg_frame_logic_ticks();
+    uint64_t lt = rt_logic_ticks();
     fprintf(stderr,
             "rg_pace: mode=%s cap=%u vsync=%d k=%u wall=%.2fs phases=%llu (%.3f/s) logic_ticks=%llu (%.3f/s) "
             "presents=%llu (%.3f/s) between=%llu waits=%llu slept=%.2fs resyncs=%llu dropped=%llu forced=%llu "
@@ -816,6 +887,14 @@ static int pad_source(void *user, int port, uint64_t vblank, rg_pad_report *out)
     return 1;
 }
 
+/* (emurt dev) the game pad's input latch, once per field start (E4 order 20): one sample per field,
+ * keyed by the loop's field number (the input source's key, as the run hash records it) */
+static void pad_field_latch(void *user)
+{
+    (void)user;
+    rg_gamepad_latch((uint64_t)(uint32_t)rg_loop_field());
+}
+
 static void pad_rumble(void *user, int port, uint8_t small, uint8_t large)
 {
     (void)user;
@@ -843,20 +922,23 @@ static void iop_post_install(void *user)
 /* Model-side work at the exact virtual time of the VBlank edge (it may run on
  * a guest fiber: no kernel calls).  The host half (events, audio push,
  * present) runs after the field in rg_runtime_run_field. */
+/* (emurt gsin) the display description's 16 words a presentation snapshot copies: natively nr_display.c's description,
+ * else the GS model's privileged words */
+#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
+#define RT_DISP_WORDS() nr_display_block()
+#else
+#define RT_DISP_WORDS() ((const uint64_t *)R.gs->preg)
+#endif
 static void on_vblank(int which, uint64_t field, void *user)
 {
     (void)user;
     (void)field;
     if (which == PS2K_VBLANK_START) {
         R.st.vblank_start++;
-#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-        nr_hw_vsync();                    /* CSR.FIELD toggle + VSINT (native state block) */
-#else
+#if !(defined(RG_NATIVE_GS) && RG_NATIVE_GS)
         gs_vsync(R.gs);                   /* CSR.FIELD toggle + VSINT */
-#endif
-        if (rg_iop_native()) {
-            rg_npad_update(ps2k_vblank_count()); /* the native pad's per-VBlank step */
-        } else {
+#endif   /* (natively: the field parity is nr_display_field_tick, an E4 field callback) */
+        if (!rg_iop_native()) { /* (emurt dev) the native game pad latches at field start (E4) */
 #if RG_IOP_ORACLE
             padman_update(ps2k_vblank_count()); /* padman's per-frame DMA buffer write */
             snd_sync();                       /* render audio up to this VBlank */
@@ -869,6 +951,10 @@ static void on_vblank(int which, uint64_t field, void *user)
         R.st.vblank_end++;
     }
 }
+#if RG_NATIVE_ONLY
+/* (emurt kern, E4) rg-game: the field-start work above, as a field callback of the loop (order 30) */
+static void on_field_start(void *user) { on_vblank(PS2K_VBLANK_START, (uint64_t)(uint32_t)rg_loop_field() - 1u, user); }
+#endif
 
 /* ---------------------------------------------------------------- init */
 static const char *pick(const char *v, const char *env, const char *def, char *buf, size_t cap)
@@ -899,95 +985,30 @@ static void gpu_start(void);
 static void gfx_update(void);
 #ifdef RG_HAVE_NATIVE_RENDER
 #if RG_NATIVE_ONLY
-/* the GS model's SIGNAL / FINISH events (what dmac_attach_gs wired in the oracle) */
+/* the GS model's SIGNAL / FINISH events (what dmac_attach_gs wired in the oracle): a direct completion
+ * (C2); rg-game registers no GS handler, so no game function is attached (emufinal kern r3) */
 static void gs_irq_kernel(void *user, uint32_t ev)
 {
     (void)user; (void)ev;
-    ps2k_raise_intc(PS2K_INTC_GS);
+    rg_loop_complete(RG_COMPLETE_GS, 0, 0);
 }
 #endif
-#if RG_NATIVE_ONLY
-#define RG_NR_VU_DEFAULT 2
-#else
-#define RG_NR_VU_DEFAULT 1
+void nr_fl_set_consumer(int on);   /* (emurt scene) nr_fx.h: a renderer consumes the frame list */
 #endif
-#if !RG_NATIVE_ONLY
-/* VU work of a walked chain (UNPACK / MPG / VIF registers / a still-emulated VU program):
- * to the VIF1 model (oracle builds; RG_NR_VU=model), so VU memory stays what the oracle path
- * makes it */
-static void vif1_fwd(void *user, const uint8_t *d, uint32_t bytes)
+#if defined(RG_HAVE_NATIVE_RENDER) && !RG_NATIVE_ONLY
+/* (fixer r1) the oracle twin: the frame list's channel-1 send (libdma.c rg_fl_send -> sceDmaSend) runs the typed list
+ * (nr_fx.c nr_fl_send) instead of walking game memory (no list words are written there any more); the DMAC model then
+ * finishes the transfer as for any walked chain (its completion and interrupt line), as emufinal's adapter did */
+int nr_fl_send(unsigned int list);
+int nr_fl_begun(void);
+int nr_cl_on(void);   /* (lane orc) nr_cmd.h */
+static int fl_chain(uint32_t tadr, int tte, rg_vif1_chain_res *r)
 {
-    (void)user;
-    vif_write(&R.vif1, (const uint32_t *)(const void *)d, bytes / 4);
-}
-/* RG_NR_VU=check: the native consumer first (its packets queued), then the models */
-static void vif1_fwd_check(void *user, const uint8_t *d, uint32_t bytes)
-{
-    nr_vux_cmd(d, bytes);
-    vif1_fwd(user, d, bytes);
-}
-#endif
-/* the native VU1 consumer's XGKICK packets: GS PATH1, as VU1's were */
-static void vux_path1(void *user, const uint8_t *d, uint32_t bytes)
-{
-#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    nr_gs_gif_path1(user, d, bytes);   /* the native GIF input */
-#else
-    gs_vu1_gif_sink(user, d, bytes, 0);
-#endif
-}
-/* libdma's channel-1 hook: the walker feeds the GS input VIF1's DIRECT would have fed */
-static int vif1_chain(uint32_t tadr, int tte, rg_vif1_chain_res *r)
-{
-    nr_fx_out o;
-    memset(&o, 0, sizeof o);
-    /* RG_NR_VU=0: VU work dropped here too (checks that nothing needs it); RG_NR_VU=native:
-     * to the native VU1 consumer (nr_vux.c: VU memory + translated programs, no VIF / VU
-     * models; docs/NATIVE-RENDER.md "VU1 programs at the walker") */
-    /* RG_NR_VU: native (native-only builds: the only choice) | model (oracle builds' default:
-     * the VIF1 / VU1 models; demos and tests run VU1 programs nr_vux does not know) | check
-     * (oracle builds: both, nr_vux's packets compared with VU1's) | 0 (dropped) */
-    static int vu = -1;
-    static uint32_t cl = 4, wl = 4;   /* the VIF's cycle registers carry over between chains */
-    if (vu < 0) {
-        const char *e = getenv("RG_NR_VU");
-        vu = (e && e[0] == '0') ? 0 : (e && e[0] == 'n') ? 2 : (e && e[0] == 'c') ? 3 : (e && e[0] == 'm') ? 1 : RG_NR_VU_DEFAULT;
-#if RG_NATIVE_ONLY
-        if (vu == 1 || vu == 3) {
-            fprintf(stderr, "rg_runtime: RG_NR_VU=%s needs the VIF1 / VU1 models (oracle builds); native\n", e);
-            vu = 2;
-        }
-#else
-        if (vu == 3) {   /* both: the models draw, nr_vux's packets are compared with VU1's */
-            nr_vux_check_bind((nr_vux_p1_fn)R.vu1.gif_sink, R.vu1.gif_user);
-            R.vu1.gif_sink = (vu_gif_sink_fn)nr_vux_p1_tap;
-        }
-#endif
-        if (vu == 2) nr_vux_bind(vux_path1, R.gs);
-    }
-    o.cl = cl;
-    o.wl = wl;
-#if RG_NATIVE_ONLY
-#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    if (nr_fx_walk(tadr, tte, nr_gs_gif_path2, NULL, vu == 2 ? nr_vux_fwd : NULL, NULL, &o) != 0)
-        return -1;
-#else
-    if (nr_fx_walk(tadr, tte, gs_vif1_gif_sink, R.gs, vu == 2 ? nr_vux_fwd : NULL, NULL, &o) != 0)
-        return -1;
-#endif
-#else
-    if (nr_fx_walk(tadr, tte, R.vif1.gif_sink, R.vif1.gif_user,
-                   vu == 2 ? nr_vux_fwd : vu == 3 ? vif1_fwd_check : vu ? vif1_fwd : NULL, NULL, &o) != 0)
-        return -1;
-#endif
-    cl = o.cl;
-    wl = o.wl;
-    r->tags = o.tags;
-    r->qwords = o.qwords;
-    r->last_tag = o.last_tag;
-    r->tadr = o.tadr;
-    r->madr = o.madr;
-    r->irq = o.irq;
+    (void)tte;
+    if (!nr_fl_begun()) return 1;   /* (fixer r2) not a frame list (runtime demo, gpu_smoke): the DMAC walks it */
+    memset(r, 0, sizeof *r);
+    r->irq = nr_fl_send(tadr);
+    r->tadr = tadr;
     return 0;
 }
 #endif
@@ -1106,7 +1127,22 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         step_done(RG_INIT_HOST);
     }
 
-    /* 2. EE kernel */
+    /* 2. the game loop (rg-game: the native loop; the oracle twin: the EE kernel) */
+#if RG_NATIVE_ONLY
+    {
+        rg_loop_config lc;
+        rg_loop_default_config(&lc);
+        lc.vblank_start_line = R.cfg.vblank_start_line ? R.cfg.vblank_start_line : 240;
+        lc.main_priority = R.cfg.main_priority;
+        if (R.cfg.host_stack_size > lc.stack_bytes)
+            lc.stack_bytes = R.cfg.host_stack_size;
+        if (rg_loop_init(&lc) != 0) {
+            fprintf(stderr, "rg_runtime: rg_loop_init failed (a run is active)\n");
+            goto fail;
+        }
+        step_done(RG_INIT_KERNEL);
+    }
+#else
     {
         ps2k_config kc;
         ps2k_default_config(&kc);
@@ -1117,8 +1153,6 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         /* RG_THREADS=native (docs/NATIVE-THREADS.md "Slice 5"): the frame-driven kernel; it
          * needs the native sound path (its threads are driven steps there) */
 #ifdef RG_HAVE_NATIVE_AUDIO
-        if (rg_threads_mode() == RG_THREADS_NATIVE && rg_audio_mode() != RG_AUDIO_NATIVE)
-            rg_threads_force_mode(RG_THREADS_FRAME, "the frame-driven kernel needs RG_AUDIO=native");
 #else
         if (rg_threads_mode() == RG_THREADS_NATIVE)
             rg_threads_force_mode(RG_THREADS_FRAME, "the frame-driven kernel needs the native audio build");
@@ -1132,6 +1166,7 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         }
         step_done(RG_INIT_KERNEL);
     }
+#endif
 
     /* 3. graphics: GS, VU0/VU1, VIF0/VIF1, DMAC and their sinks (DMAC.md "Wiring") */
 #if RG_NATIVE_ONLY
@@ -1148,14 +1183,9 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         R.gs = (rt_gs *)calloc(1, sizeof *R.gs);
         if (!R.gs)
             goto fail;
-        nr_gs_init(R.gs);
-        nr_hw_bind_gs(R.gs, gs_irq_kernel, NULL);
-        /* (host memory: the runtime's save-state blob carries the state block and this image of
-         * the device's local memory, rg_runtime_ss_pre_save / _save / _load / _post_load) */
-        R.gs_img = (uint8_t *)malloc(GS_VRAM_BYTES);
-        if (!R.gs_img)
-            goto fail;
-        sce_graphics_bind(NULL, NULL);
+        nr_display_power_on(R.gs);   /* (emurt gsin) the device state block, draw state, display description */
+        /* (host memory: the runtime's save-state blob carries the state block and the device
+         * store's section, rg_runtime_ss_pre_save / _save / _load / _post_load; gsm stage C) */
 #else
         R.gs = gs_create();
         if (!R.gs)
@@ -1164,10 +1194,6 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         R.gs->irq_user = NULL;
         /* no VIF1 / VU1 either (docs/NATIVE-RENDER.md "VU1 programs at the walker"): the walker
          * feeds the GS directly and hands VU work to nr_vux.c */
-        sce_graphics_bind(NULL, R.gs);
-#ifdef RG_HAVE_NATIVE_RENDER
-        nr_hw_bind(R.gs, NULL);
-#endif
 #endif
         step_done(RG_INIT_GRAPHICS);
     }
@@ -1189,9 +1215,6 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         R.vu1.gif_user = R.gs;
         R.vif1.gif_sink = gs_vif1_gif_sink; /* PATH2: DIRECT/DIRECTHL */
         R.vif1.gif_user = R.gs;
-#ifdef RG_HAVE_NATIVE_RENDER
-        nr_runtime_attach_vif(&R.vif1, &R.vu1);   /* RG_RENDER=native only */
-#endif
         dmac_attach_vif(R.dmac, 0, &R.vif0);
         dmac_attach_vif(R.dmac, 1, &R.vif1);
         dmac_attach_gs(R.dmac, R.gs);       /* PATH3 + VIF1 readback; GS irq -> INTC GS */
@@ -1201,7 +1224,7 @@ int rg_runtime_init(const rg_runtime_config *cfg)
          * dmac_set_in/dmac_set_out (via rg_runtime_set_service_hook). */
         sce_graphics_bind(R.dmac, R.gs);
 #ifdef RG_HAVE_NATIVE_RENDER
-        nr_hw_bind(R.gs, &R.vif1);   /* GS privileged / VIF1_FBRST sites (port/hwaccess.h) */
+        { void nr_orc_bind(void *gs, void *vif1); nr_orc_bind(R.gs, &R.vif1); }   /* (lane orc) the frame-list adapter's models */
 #endif
         step_done(RG_INIT_GRAPHICS);
     }
@@ -1278,10 +1301,6 @@ int rg_runtime_init(const rg_runtime_config *cfg)
     {
         int want = rg_iop_requested_mode();
 #ifdef RG_HAVE_NATIVE_AUDIO
-        if (want == RG_IOP_MODE_NATIVE && rg_audio_hle_needed()) {
-            say("rg_runtime: %s\n", "RG_IOP=native needs RG_AUDIO=native (all paths): using the IOP HLE");
-            want = RG_IOP_MODE_HLE;
-        }
 #else
         want = RG_IOP_MODE_HLE;
 #endif
@@ -1293,18 +1312,20 @@ int rg_runtime_init(const rg_runtime_config *cfg)
         mccard_config mc;
         mccard_default_config(&mc);
         mc.root = R.saves_dir;
-        mc.clock = (mc_clock_fn)rg_mc_virtual_clock;
+        rg_save_set_time_source(rg_loop_time_ns); /* (emurt dev) card timestamps: 2006-01-31 12:00 + logic time */
+        mc.clock = (mc_clock_fn)rg_save_datetime;
         if (R.cfg.settings && rg_settings_find(R.cfg.settings, "saves.backup_keep") >= 0)
             mc.backup_keep = rg_settings_get_int(R.cfg.settings, "saves.backup_keep");   /* (0 = none) */
         if (mccard_init(&mc) != 0)
             say("rg_runtime: memory cards under %s unavailable\n", R.saves_dir);
         mccard_set_meta_hook(discord_meta, NULL);   /* Discord activity text (read-only) */
         if (rg_iop_native()) {
-            rg_npad_config nc;
-            rg_npad_default_config(&nc);
-            nc.start_analog = R.cfg.start_analog;
-            nc.keep_analog_lock = !R.cfg.pad_power_cycle;
-            rg_npad_reset(&nc);
+            rg_gamepad_config gc;   /* (L5dev) the same controller for the game pad service */
+            rg_gamepad_default_config(&gc);
+            gc.start_analog = R.cfg.start_analog;
+            gc.keep_analog_lock = !R.cfg.pad_power_cycle;
+            rg_gamepad_reset(&gc);
+            rg_loop_on_field(pad_field_latch, NULL, 20); /* (emurt dev) E4: the pad latch after display (10), before audio (30) */
         } else {
 #if RG_IOP_ORACLE
             padman_config pc;
@@ -1323,7 +1344,7 @@ int rg_runtime_init(const rg_runtime_config *cfg)
      *    Native: none of it; fileio's host roots for the native sceOpen. */
     if (rg_iop_native()) {
 #ifdef RG_HAVE_NATIVE_AUDIO
-        rg_audio_runtime_init(ra_clk_native, ra_clk_hle, ra_clk_hle_origin, NULL);
+        rg_audio_runtime_init(ra_clk_native, NULL, NULL, NULL);
 #endif
         rg_fio_set_roots(R.data_dir, NULL);
         step_done(RG_INIT_IOP);
@@ -1331,7 +1352,7 @@ int rg_runtime_init(const rg_runtime_config *cfg)
 #if RG_IOP_ORACLE
         iop_hle_set_post_install(iop_post_install, NULL);
 #ifdef RG_HAVE_NATIVE_AUDIO
-        rg_audio_runtime_init(ra_clk_native, ra_clk_hle, ra_clk_hle_origin, NULL);
+        rg_audio_runtime_init(ra_clk_native, NULL, NULL, NULL);
 #endif
         rg_sif_boot_config sb;
         rg_sif_default_boot_config(&sb);
@@ -1350,9 +1371,23 @@ int rg_runtime_init(const rg_runtime_config *cfg)
 
     /* 8. VBlank observers and real-time pacing */
     {
+#if RG_NATIVE_ONLY
+        rg_loop_on_field(on_field_start, NULL, 30);
+        {
+            rg_loop_host_ops ops;
+            memset(&ops, 0, sizeof ops);
+            ops.field_end = rt_loop_field_end;
+            ops.field_begin = rt_loop_field_begin;
+            if (R.cfg.throttle) /* the retail cadence only (paced mode sleeps between phases) */
+                ops.pacing = pace_loop_hook;
+            ops.user = &R.pacer;
+            rg_loop_set_host(&ops);
+        }
+#else
         R.obs_id = ps2k_add_vblank_observer(on_vblank, NULL);
         if (R.cfg.throttle) /* the retail cadence only (paced mode sleeps between phases) */
             ps2k_set_pacing_hook(pace_kernel_hook, &R.pacer);
+#endif
         step_done(RG_INIT_OBSERVERS);
     }
 
@@ -1535,7 +1570,7 @@ static void alog_field(uint32_t frames)
     double slept = (double)(R.pacer.slept_ns - R.alog_slept_ns) / 1e6;
     double wall = now - R.alog_t0;
     fprintf(R.alog, "%llu\t%llu\t%.3f\t%.3f\t%.3f\t%.3f\t%llu\t%llu\t%.3f\t%u\t%u\t%u\t%llu\t%llu\t%llu\t%llu\t%.5f\t%llu",
-            (unsigned long long)R.st.fields, (unsigned long long)ps2k_vblank_count(), wall, wall - slept,
+            (unsigned long long)R.st.fields, (unsigned long long)rt_kfields(), wall, wall - slept,
             slept, R.alog_present_ms, (unsigned long long)(io.reads - R.alog_io.reads),
             (unsigned long long)(io.sectors - R.alog_io.sectors), (double)(io.wall_ns - R.alog_io.wall_ns) / 1e6,
             frames, R.alog_q0, st.queued, (unsigned long long)(st.starves - R.alog_st.starves),
@@ -1716,10 +1751,18 @@ static void gpu_choose(void)
  * as the FIFO path would (docs/NATIVE-RENDER.md "Renderless builds and the depth probe").  Without
  * it the probe read nothing (zeros) and the kernel lost the read's two channel-1 completions, so
  * the run hash left the rendered builds' at the first lens flare (boot_insectron field 11,341). */
-static int sw_store(uint64_t bitblt, uint64_t trxpos, uint64_t trxreg, void *dst, int bytes, int fifo_bytes)
+#include "nr_draw.h"
+#include "nr_texstore.h"   /* nr_readback (gsm stage C: the read's typed request) */
+static int sw_store(const nr_readback *q, void *dst)
 {
     static uint8_t *buf;
     static int cap;
+    const int bytes = q->bytes, fifo_bytes = q->fifo_bytes;
+    /* (the software GS model's FIFO read, by its registers: this build HAS the GS model) */
+    const uint64_t bitblt = (uint64_t)(q->src.base & 0x3FFFu) | ((uint64_t)(((uint32_t)q->src.stride >> 6) & 0x3Fu) << 16) |
+                            ((uint64_t)(nr_tf_to_game(q->src.fmt) & 0x3Fu) << 24);
+    const uint64_t trxpos = (uint64_t)((uint32_t)q->x & 0x7FFu) | ((uint64_t)((uint32_t)q->y & 0x7FFu) << 16);
+    const uint64_t trxreg = (uint64_t)((uint32_t)q->w & 0xFFFu) | ((uint64_t)((uint32_t)q->h & 0xFFFu) << 32);
     if (!R.gs || bytes <= 0 || fifo_bytes < bytes) return -1;
     if (fifo_bytes > cap) {
         free(buf);
@@ -1740,6 +1783,9 @@ static int sw_store(uint64_t bitblt, uint64_t trxpos, uint64_t trxreg, void *dst
 
 static void gpu_start(void)
 {
+#if defined(RG_HAVE_NATIVE_RENDER) && !RG_NATIVE_ONLY
+    rg_vif1_chain_hook = nr_cl_on() == 1 ? fl_chain : NULL;   /* (lane orc) also without the GPU renderer (software GS) */
+#endif
 #if !(defined(RG_NATIVE_GS) && RG_NATIVE_GS)   /* (no GS model natively: nothing to leave unrasterized) */
     if (!R.cfg.gpu && getenv("RG_GS_NULL")) {
         /* RG_GS_NULL=1 (measurement only): nothing rasterizes; the GS model
@@ -1756,11 +1802,11 @@ static void gpu_start(void)
      * game stalls on the title (docs/BRINGUP.md 2026-10-22).  Here the walker feeds the
      * software GS model itself, VU1 programs run in nr_vux.c; nr_scene draws nothing (no
      * device, so the game keeps its original MSCAL + CALL); RG_GS_NULL=1 skips rasterizing. */
-    rg_vif1_chain_hook = nr_fx_on() ? vif1_chain : NULL;
+    nr_fl_set_consumer(nr_fx_on());
 #if !(defined(RG_NATIVE_GS) && RG_NATIVE_GS)
     {
-        extern int (*rg_gs_store_hook)(uint64_t, uint64_t, uint64_t, void *, int, int);
-        rg_gs_store_hook = sw_store;   /* local->host reads from the software GS (above) */
+        extern int (*nr_readback_hook)(const nr_readback *, void *);
+        nr_readback_hook = sw_store;   /* local->host reads from the software GS (above) */
     }
 #endif
     if (!R.cfg.quiet)
@@ -1815,16 +1861,29 @@ static void gpu_start(void)
         if (m) snprintf(m->status, sizeof m->status, "%s", nt);
     }
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    nr_gs_bind(R.gs, R.gpu);   /* the state block's side effects reach the device */
+    nr_display_bind(R.gs, R.gpu);   /* (emurt gsin) the device and its state block */
+    {
+        static int field_cb;   /* the field parity at each field start (E4, order 10: display work) */
+        if (!field_cb) { rg_loop_on_field(nr_display_field_tick, NULL, 10); field_cb = 1; }
+    }
 #endif
 #ifdef RG_HAVE_NATIVE_RENDER
     nr_runtime_attach_gpu(R.gpu);
     {
-        /* local->host reads (the lens-flare depth probe) natively (libgraph) */
-        extern int (*rg_gs_store_hook)(uint64_t, uint64_t, uint64_t, void *, int, int);
-        rg_gs_store_hook = nr_native_store_fn();
+        /* local->host reads (the lens-flare depth probe) natively (nr_texstore_read's typed request) */
+        extern int (*nr_readback_hook)(const struct nr_readback *, void *);
+        nr_readback_hook = nr_native_readback_fn();
+#if !RG_NATIVE_ONLY
+        {
+            extern int (*rg_gs_store_hook)(uint64_t, uint64_t, uint64_t, void *, int, int);
+            rg_gs_store_hook = nr_native_store_fn();   /* (the oracle twin's libgraph: its words onto the same read) */
+        }
+#endif
         /* the frame chain walked natively, no DMAC / VIF1 (docs/NATIVE-RENDER.md "Frame chain walker") */
-        rg_vif1_chain_hook = nr_fx_on() ? vif1_chain : NULL;
+        nr_fl_set_consumer(nr_fx_on());
+#if !RG_NATIVE_ONLY
+        rg_vif1_chain_hook = nr_cl_on() == 1 ? fl_chain : NULL;   /* (fixer r1; lane orc: both modes) the oracle twin's send */
+#endif
     }
 #endif
 #if RT_IP
@@ -1885,12 +1944,11 @@ static void gpu_stop(void)
     if (getenv("RG_NR_FXCENSUS") && R.gs) {
         /* the emulated residue census (docs/NATIVE-RENDER.md "Census of the emulated residue") */
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-        nr_gs_gif_stats(stderr);   /* (no GS model left to count) */
+        nr_display_stats(stderr);   /* (no GS model left to count) */
 #else
         gs_fx_census_dump(stderr);
 #endif
 #if RG_NATIVE_ONLY
-        sce_graphics_native_stats(stderr);
 #else
         for (int vi = 0; vi < 2; vi++) {
             const vif_state *vv = vi ? &R.vif1 : &R.vif0;
@@ -1915,8 +1973,11 @@ static void gpu_stop(void)
     if (!R.cfg.quiet) {
         const gpu_nr_stats *ns = gpu_nr_get_stats(R.gpu);
         nr_runtime_stats(stderr);
+#if !RG_NATIVE_ONLY
+        { void nr_orc_stats(FILE *f); nr_orc_stats(stderr); }   /* (lane orc) */
+#endif
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-        nr_gs_gif_stats(stderr);
+        nr_display_stats(stderr);
 #endif
 #if RT_IP
         if (nr_ip_on() || R.ip_presents)
@@ -2237,7 +2298,7 @@ static int read_present(uint32_t *w, uint32_t *h, int *same_as_display)
  *   fNNNNN_display.png  what is presented (GPU: its display, native x scale)
  *   fNNNNN_local.png    gs_read_display of local memory (GPU: after gpu_sync,
  *                       the native write-back the CPU sees)
- *   fNNNNN.vram         the 4 MB of local memory (GPU: after gpu_sync)
+ *   fNNNNN.vram         the 4 MB of local memory (the GS model's builds only)
  *   fNNNNN.regs         preg[32], reg[128] (u64 LE), clut[512] (u16 LE)
  * The same run on the software GS writes the reference set (runs are
  * deterministic: tools/gpu_validate.py compares the two directories). */
@@ -2257,23 +2318,16 @@ static void dump_field(void)
         rg_png_write(p, R.frame, w, h);
     }
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    if (R.gpu) {
-        /* fNNNNN.vram: the device's local memory (every target written back); no CPU read-out */
-        static uint8_t *img;
-        if (!img) img = (uint8_t *)malloc(GS_VRAM_BYTES);
-        snprintf(p, sizeof p, "%s/f%05llu.vram", R.dump_dir, fld);
-        FILE *vf = img ? fopen(p, "wb") : NULL;
-        if (vf) {
-            gpu_mem_save(R.gpu, img);
-            fwrite(img, 1, GS_VRAM_BYTES, vf);
-            fclose(vf);
-        }
-    }
+    /* (emurt tex) the native device's local-memory image is not dumped (its readers are retired; runs compare displays) */
     snprintf(p, sizeof p, "%s/f%05llu.regs", R.dump_dir, fld);
     FILE *rf = fopen(p, "wb");
     if (rf) {
-        fwrite(R.gs->preg, 8, 32, rf);
-        fwrite(R.gs->reg, 8, 128, rf);
+        {   /* (emurt gsin) the display description's 16 words, then zeros where the register file was (same layout) */
+            uint64_t z[16 + 128];
+            memset(z, 0, sizeof z);
+            fwrite(nr_display_block(), 8, 16, rf);
+            fwrite(z, 8, 16 + 128, rf);
+        }
         fwrite(R.gs->clut, 2, 512, rf);
         fclose(rf);
     }
@@ -2430,16 +2484,16 @@ static void ov_present_pending(void)
 #endif
 
 #ifdef RG_HAVE_GPU
-/* host pacing: the field present never waits for the worker's compose ($RG_PRESENT_NOWAIT=1;
+/* host pacing: the field present never waits for the worker's compose (default; $RG_PRESENT_NOWAIT=0 = off;
  * docs/NATIVE-RENDER.md "Interpolation throughput (2026-10-30)", round 3) */
 static int ov_nowait(void)
 {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("RG_PRESENT_NOWAIT");
-        v = e && e[0] == '1';
+        v = !(e && e[0] == '0');   /* (gfxquick) default on; RG_PRESENT_NOWAIT=0 = the game thread presents */
     }
-    return v && R.pace.cfg.mode == RG_PACE_HOST && R.overlap && !R.no_shared;
+    return v && R.pace.cfg.mode == RG_PACE_HOST && R.overlap && !R.no_shared && !R.cfg.headless;   /* (headless: no present thread) */
 }
 /* the composed frame can go on screen at the phase start (finished, interpolation off) */
 static int ov_present_at_phase(void)
@@ -2488,7 +2542,7 @@ static int ip_present(double tau)
     uint32_t w = 0, h = 0;
     if (!R.gpu || R.no_shared || !R.host) return 0;
     present_start();
-    if (!nr_ip_queue_present(tau, nr_hw_display_regs())) return 0;
+    if (!nr_ip_queue_present(tau, nr_display_block())) return 0;
     gsq_drain();
     if (gpu_present_shared(R.gpu, GS_READ_FRAME, g_post_on ? &g_post : NULL, &hd, &w, &h) != 0) return 0;
     if (R.shot_field && R.st.fields == R.shot_field)
@@ -2541,12 +2595,12 @@ static int ipa_flush(void)
 static int ipa_request(double tau, int plain)
 {
     if (ipa_busy()) return 0;
-    int ip = nr_ip_queue_present(tau + g_ipa_lat, nr_hw_display_regs());
+    int ip = nr_ip_queue_present(tau + g_ipa_lat, nr_display_block());
     if (!ip && !plain) return 0;
     if (!ip) nr_ip_settle();
     ov_present_req q;
     memset(&q, 0, sizeof q);
-    memcpy(q.preg, R.gs->preg, sizeof q.preg);
+    memcpy(q.preg, RT_DISP_WORDS(), sizeof q.preg);
     q.post = g_post;
     q.post_on = g_post_on;
     q.seq = ++g_ovp.queued;
@@ -2930,7 +2984,7 @@ static void ipw_send_disp(void)
     if (!W.on) return;
     ipw_disp d;
     memset(&d, 0, sizeof d);
-    memcpy(d.preg, R.gs->preg, sizeof d.preg);
+    memcpy(d.preg, RT_DISP_WORDS(), sizeof d.preg);
     d.post = g_post;
     d.post_on = g_post_on;
     nr_q_call(ipw_w_disp, NULL, &d, sizeof d);
@@ -3006,7 +3060,7 @@ static void ip_sim_field(void)
     }
     for (int ti = 0; ti < nt; ti++) {
         double tau = taus[ti];
-        int passed = !R.ip_sim_snap && nr_ip_queue_present(tau, nr_hw_display_regs());
+        int passed = !R.ip_sim_snap && nr_ip_queue_present(tau, nr_display_block());
         gsq_drain();
         if (read_display(&w, &h) != 0) continue;
         ip_hash_frame(w, h, &hh);
@@ -3097,7 +3151,7 @@ static void host_half(void)
     /* events: quit, hotkeys, gamepad hot-plug */
     if (!rg_host_pump(R.host))
         R.quit = 1;
-    rg_host_fps_logic(R.host, rg_frame_logic_ticks()); /* display.fps_counter's logic rate */
+    rg_host_fps_logic(R.host, rt_logic_ticks()); /* display.fps_counter's logic rate */
     double th2 = R.field_times ? wall_ms() : 0.0;
     if (R.field_times) R.field_pump_ms = th2 - th1;
 
@@ -3156,11 +3210,11 @@ static void host_half(void)
     double th3 = R.field_times ? wall_ms() : 0.0;
     if (R.field_times) R.field_audio_ms = th3 - th2;
     if (R.wav_fields) {
-        uint64_t kv = ps2k_vblank_count();
+        uint64_t kv = rt_kfields();
         uint32_t gv = R.cfg.game_vblank ? R.cfg.game_vblank(R.cfg.game_vblank_user, kv) : (uint32_t)kv;
         fprintf(R.wav_fields, "%llu\t%llu\t%u\t%llu\t%llu\n", (unsigned long long)R.st.fields,
                 (unsigned long long)kv, gv, (unsigned long long)R.wav_frames,
-                (unsigned long long)ps2k_now());
+                (unsigned long long)rt_ktime());
     }
     if (R.wav && R.st.fields % 60 == 0) {
         wav_header(R.wav, R.wav_frames); /* keep the file valid if the process dies */
@@ -3211,7 +3265,7 @@ static void host_half(void)
          * the next field's host_half */
         ov_present_req q;
         memset(&q, 0, sizeof q);
-        memcpy(q.preg, R.gs->preg, sizeof q.preg);
+        memcpy(q.preg, RT_DISP_WORDS(), sizeof q.preg);
         q.post = g_post;
         q.post_on = g_post_on;
         q.seq = ++g_ovp.queued;
@@ -3286,14 +3340,14 @@ static void host_half(void)
             fold_part(2, &R.st.run_hash, R.frame, (size_t)w * h * 4);
         }
     }
-    fold64(ps2k_trace_hash());
-    fold64(ps2k_now());
+    fold64(rt_ktrace_hash()); /* (emurt kern) rg-game: the loop's event record and logic time in ns */
+    fold64(rt_ktime());
     if (g_hash_log)
         fprintf(g_hash_log, "%llu\t%016llx\t%016llx\t%016llx\t%016llx\t%016llx\t%llu\t%llu\n",
                 (unsigned long long)R.st.fields, (unsigned long long)R.st.run_hash,
                 (unsigned long long)g_hpart[0], (unsigned long long)g_hpart[1],
-                (unsigned long long)g_hpart[2], (unsigned long long)ps2k_trace_hash(),
-                (unsigned long long)ps2k_trace_count(), (unsigned long long)ps2k_now());
+                (unsigned long long)g_hpart[2], (unsigned long long)rt_ktrace_hash(),
+                (unsigned long long)rt_ktrace_count(), (unsigned long long)rt_ktime());
     if (presenting)
         rg_pace_presented(&R.pace, pace_now()); /* presented now or queued for the worker */
     if (presenting && R.field_stats && R.gs) {
@@ -3443,23 +3497,9 @@ static void fstats_field(void)
         fflush(R.field_stats);
 }
 
-int rg_runtime_run_field(void)
+/* before a field runs (the host thread, or the loop's field boundary in rg-game) */
+static void rt_field_pre(void)
 {
-    if (!R.inited)
-        return PS2K_RUN_ERROR + 1;
-    if (R.finished)
-        return R.last_rc;
-    if (!R.started) {
-        int prio = R.cfg.main_priority;
-        if (prio < 0 || prio > PS2K_PRIO_MAX)
-            prio = 1;
-        if (ps2k_start(rg_ps2_main, NULL, prio) != 0) {
-            R.finished = 1;
-            R.last_rc = PS2K_RUN_ERROR + 1;
-            return R.last_rc;
-        }
-        R.started = 1;
-    }
     if (R.field_times && R.field_t0 == 0.0)
         R.field_t0 = R.field_end_ms = wall_ms();
     if (R.field_times) R.field_out_ms = wall_ms() - R.field_end_ms;
@@ -3480,11 +3520,17 @@ int rg_runtime_run_field(void)
     pace_before_field(); /* paced mode: until host time owes this phase */
     double ts0 = R.field_times ? wall_ms() : 0.0;
     if (R.field_times) R.field_pace_ms = ts0 - tpace;
-    int rc = ps2k_step(ps2k_vblank_count() + 1);
-    rg_threads_field_end(); /* native threads: no host job in flight at a field boundary */
-    if (R.field_times) R.field_step_ms = wall_ms() - ts0;
-    if (rc != PS2K_RUN_YIELD) {
+    R.field_ts0 = ts0;
+}
+
+/* after it: rc = RT_RUN_YIELD (the field ended) or the game loop's end reason */
+static int rt_field_post(int rc)
+{
+    if (R.field_times) R.field_step_ms = wall_ms() - R.field_ts0;
+    if (rc != RT_RUN_YIELD) {
+#if !RG_NATIVE_ONLY
         ps2k_finish(rc);
+#endif
         R.finished = 1;
         R.last_rc = rc + 1;
         host_half();
@@ -3552,6 +3598,137 @@ int rg_runtime_run_field(void)
     return R.quit ? RG_RUN_QUIT : 0;
 }
 
+#if RG_NATIVE_ONLY
+/* (emurt kern) rg-game: the loop runs the host's field work inline at each field boundary (rg_loop_host.h).  The
+ * game stack is left to have the host save a state (the app's `between`), when the host stops the run, and when
+ * it ends; a later rg_runtime_drive resumes it. */
+static struct {
+    const rg_runtime_app *app;
+    uint64_t k, n;
+    int rc;
+    int between;   /* the app's between() is due on the host stack */
+} D;
+
+static int rt_loop_field_end(void *user)
+{
+    (void)user;
+    R.st.vblank_end = rg_loop_field_ends();
+    int rc = rt_field_post(RT_RUN_YIELD);
+    if (rc) {
+        D.rc = rc;
+        return RG_LOOP_HOST_STOP;
+    }
+    D.k++;
+    if (D.app && D.app->after && D.app->after(D.app->user, D.k))
+        return RG_LOOP_HOST_STOP;
+    int f = 0;
+    if (D.app && D.app->between && (!D.app->between_due || D.app->between_due(D.app->user, D.k))) {
+        D.between = 1;
+        f |= RG_LOOP_HOST_SAVE;
+    }
+    if (D.n && D.k >= D.n)
+        f |= RG_LOOP_HOST_STOP;
+    return f;
+}
+
+static void rt_loop_field_begin(void *user)
+{
+    (void)user;
+    if (D.app && D.app->before)
+        D.app->before(D.app->user, D.k);
+    rt_field_pre();
+}
+
+int rg_runtime_drive(const rg_runtime_app *app, uint64_t first, uint64_t fields)
+{
+    if (!R.inited)
+        return RT_RUN_ERROR + 1;
+    if (R.finished)
+        return R.last_rc;
+    if (fields && first >= fields)
+        return 0;
+    D.app = app;
+    D.k = first;
+    D.n = fields;
+    D.rc = 0;
+    D.between = 0;
+    int left;
+    if (rg_loop_running()) {
+        left = rg_loop_continue();        /* a later call, or a state written back: the loop goes on */
+    } else {
+        if (app && app->before)
+            app->before(app->user, first);
+        rt_field_pre();
+        R.started = 1;
+        left = rg_loop_run(rg_ps2_main, NULL);
+    }
+    for (;;) {
+        if (D.between) {
+            D.between = 0;
+            if (D.app && D.app->between)
+                D.app->between(D.app->user, D.k);   /* on the host thread's own stack (save states) */
+        }
+        if (left != RG_LOOP_LEFT_SAVE)
+            break;
+        left = rg_loop_continue();
+    }
+    if (left >= RG_LOOP_LEFT_END)
+        return rt_field_post(left - RG_LOOP_LEFT_END);
+    return D.rc;
+}
+
+/* one field per call: each call resumes the game stack where the previous one left it */
+int rg_runtime_run_field(void)
+{
+    if (!R.inited)
+        return RT_RUN_ERROR + 1;
+    if (R.finished)
+        return R.last_rc;
+    return rg_runtime_drive(NULL, R.st.fields, R.st.fields + 1);
+}
+#else
+int rg_runtime_run_field(void)
+{
+    if (!R.inited)
+        return PS2K_RUN_ERROR + 1;
+    if (R.finished)
+        return R.last_rc;
+    if (!R.started) {
+        int prio = R.cfg.main_priority;
+        if (prio < 0 || prio > PS2K_PRIO_MAX)
+            prio = 1;
+        if (ps2k_start(rg_ps2_main, NULL, prio) != 0) {
+            R.finished = 1;
+            R.last_rc = PS2K_RUN_ERROR + 1;
+            return R.last_rc;
+        }
+        R.started = 1;
+    }
+    rt_field_pre();
+    int rc = ps2k_step(ps2k_vblank_count() + 1);
+    rg_threads_field_end(); /* native threads: no host job in flight at a field boundary */
+    return rt_field_post(rc);
+}
+
+/* the oracle twin: the app's loop around run_field */
+int rg_runtime_drive(const rg_runtime_app *app, uint64_t first, uint64_t fields)
+{
+    int rc = 0;
+    for (uint64_t k = first; !fields || k < fields; k++) {
+        if (app && app->before)
+            app->before(app->user, k);
+        rc = rg_runtime_run_field();
+        if (rc)
+            break;
+        if (app && app->after && app->after(app->user, k + 1))
+            break;
+        if (app && app->between && (!app->between_due || app->between_due(app->user, k + 1)))
+            app->between(app->user, k + 1);
+    }
+    return rc;
+}
+#endif
+
 int rg_runtime_run(uint64_t max_fields)
 {
     int rc = 0;
@@ -3607,8 +3784,10 @@ void rg_runtime_shutdown(void)
 {
     if (!R.inited)
         return;
+#if !RG_NATIVE_ONLY
     if (R.started && !R.finished && ps2k_running())
         ps2k_finish(PS2K_RUN_STOPPED);
+#endif
 #if RT_IP
     ipw_off();   /* (no worker present or present thread past this point) */
 #endif
@@ -3648,18 +3827,20 @@ void rg_runtime_shutdown(void)
             (unsigned long long)fs.errors);
     }
     rg_fs_unmount();
+#if RG_NATIVE_ONLY
+    rg_loop_shutdown();
+#else
     ps2k_shutdown();
+#endif
 #if !RG_NATIVE_ONLY
     hwbus_init();
 #endif
-#ifdef RG_HAVE_NATIVE_RENDER
-#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    nr_hw_bind_gs(NULL, NULL, NULL);
-#else
-    nr_hw_bind(NULL, NULL);
+#if defined(RG_HAVE_NATIVE_RENDER) && defined(RG_NATIVE_GS) && RG_NATIVE_GS
+    nr_display_bind(NULL, NULL);
 #endif
-#endif
+#if !RG_NATIVE_ONLY
     sce_graphics_bind(NULL, NULL);
+#endif
 #if !RG_NATIVE_ONLY
     if (R.dmac)
         dmac_destroy(R.dmac);
@@ -3789,7 +3970,8 @@ const rg_runtime_config *rg_runtime_get_config(void) { return &R.cfg; }
  * and statistics (run_hash continues), VU0/VU1 and VIF0/VIF1 (inline in R).
  * The GS model lives in the state heap and comes back raw; its host side (the
  * worker thread, the renderer hooks, the recorder) is rebuilt here. */
-#define RSS_MAGIC 0x31535352u /* "RSS1" */
+#define RSS_MAGIC 0x34535352u /* "RSS4" (gsm stage C: the device store's writers instead of RSS3's 4 MB local-memory image;
+                                * RSS3 and older states are refused) */
 
 typedef struct rss_blob {
     uint32_t magic, bytes, vu_bytes, vif_bytes;
@@ -3819,13 +4001,22 @@ int rg_runtime_ss_can_save(char *why, size_t cap)
 }
 
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-/* no GS model: the native state block and the device's local memory travel in the runtime's blob
- * (runtime.c's allocations are host memory, not part of the state heap's raw sections) */
-#define RSS_GS_BYTES (sizeof(nr_gs) + GS_VRAM_BYTES)
+/* no GS model: the native state block and the device store's section (gpu_state_save: its writers, a u32 byte count
+ * first) travel in the runtime's blob (runtime.c's allocations are host memory, not part of the state heap's raw
+ * sections) */
+#define RSS_GS_BYTES (sizeof(nr_gs) + 4u + R.gs_st_n)
 #else
 #define RSS_GS_BYTES 0
 #endif
 size_t rg_runtime_ss_size(void) { return sizeof(rss_blob) + RSS_GS_BYTES; }
+static void rss_store_free(void)
+{
+#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
+    free(R.gs_st);
+    R.gs_st = NULL;
+    R.gs_st_n = 0;
+#endif
+}
 
 /* before any section is written: everything queued has run, and the GS
  * model's local memory holds what the renderer drew */
@@ -3834,8 +4025,11 @@ void rg_runtime_ss_pre_save(void)
     if (R.gs)
         gsq_drain();
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    if (R.gpu && R.gs_img)
-        gpu_mem_save(R.gpu, R.gs_img);   /* local memory is the GPU's: into the state heap */
+    rss_store_free();
+    if (R.gpu && gpu_state_save(R.gpu, &R.gs_st, &R.gs_st_n) != 0) {   /* the device store's writers */
+        fprintf(stderr, "savestate: the device store could not be read back: the state has an empty store\n");
+        rss_store_free();
+    }
 #elif defined(RG_HAVE_GPU)
     if (R.gpu)
         gpu_sync(R.gpu);
@@ -3862,11 +4056,19 @@ int rg_runtime_ss_save(void *buf, size_t cap)
     b->vif1 = R.vif1;
     b->vu0.blk = b->vu1.blk = NULL; /* host translation caches: not state */
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    if (!R.gs || !R.gs_img)
+    if (!R.gs)
         return -1;
-    memcpy((uint8_t *)buf + sizeof *b, R.gs, sizeof(nr_gs));
-    memcpy((uint8_t *)buf + sizeof *b + sizeof(nr_gs), R.gs_img, GS_VRAM_BYTES);
-    return (int)(sizeof *b + RSS_GS_BYTES);
+    {
+        uint8_t *o = (uint8_t *)buf + sizeof *b;
+        const uint32_t sn = (uint32_t)R.gs_st_n;
+        const int bytes = (int)(sizeof *b + RSS_GS_BYTES);
+        memcpy(o, R.gs, sizeof(nr_gs));
+        memcpy(o + sizeof(nr_gs), &sn, 4);
+        if (sn)
+            memcpy(o + sizeof(nr_gs) + 4, R.gs_st, sn);
+        rss_store_free();
+        return bytes;
+    }
 #else
     return (int)sizeof *b;
 #endif
@@ -3888,13 +4090,36 @@ void rg_runtime_ss_pre_load(void)
 int rg_runtime_ss_load(const void *buf, size_t n)
 {
     const rss_blob *b = (const rss_blob *)buf;
-    if (n != sizeof(rss_blob) + RSS_GS_BYTES || b->magic != RSS_MAGIC || b->bytes != sizeof(rss_blob) ||
-        b->vu_bytes != sizeof(vu_state) || b->vif_bytes != sizeof(vif_state))
-        return -1;
+    size_t want = sizeof(rss_blob);
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
-    if (R.gs && R.gs_img) {
+    uint32_t sn = 0;
+    if (n >= sizeof(rss_blob) + sizeof(nr_gs) + 4u)
+        memcpy(&sn, (const uint8_t *)buf + sizeof(rss_blob) + sizeof(nr_gs), 4);
+    want += sizeof(nr_gs) + 4u + sn;
+#endif
+    if (n < 4 || b->magic != RSS_MAGIC || n != want || b->bytes != sizeof(rss_blob) ||
+        b->vu_bytes != sizeof(vu_state) || b->vif_bytes != sizeof(vif_state)) {
+        const uint32_t mg = n >= 4 ? b->magic : 0;
+        fprintf(stderr, "savestate: the runtime section is from another build (%s; this build writes RSS4): refused\n",
+                mg == 0x31535352u   ? "RSS1, before the GS state block lost its register file"
+                : mg == 0x32535352u ? "RSS2, before the GS state block lost its display words"
+                : mg == 0x33535352u ? "RSS3, with the 4 MB local-memory image the device store replaced (gsm stage C)"
+                                    : "unknown layout");
+        return -1;
+    }
+#if defined(RG_NATIVE_GS) && RG_NATIVE_GS
+    if (R.gs) {
         memcpy(R.gs, (const uint8_t *)buf + sizeof *b, sizeof(nr_gs));
-        memcpy(R.gs_img, (const uint8_t *)buf + sizeof *b + sizeof(nr_gs), GS_VRAM_BYTES);
+        rss_store_free();
+        if (sn) {
+            R.gs_st = (uint8_t *)malloc(sn);
+            if (!R.gs_st) {
+                fprintf(stderr, "savestate: no memory for the device store's section (%u bytes): refused\n", (unsigned)sn);
+                return -1;
+            }
+            memcpy(R.gs_st, (const uint8_t *)buf + sizeof *b + sizeof(nr_gs) + 4, sn);
+            R.gs_st_n = sn;
+        }
     }
 #endif
     /* this process's configuration of the VUs and VIFs stays */
@@ -3945,8 +4170,9 @@ void rg_runtime_ss_post_load(void)
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
     if (R.gpu) {
         gpu_attach(R.gpu, R.gs);        /* the restored state block */
-        if (R.gs_img)
-            gpu_mem_load(R.gpu, R.gs_img);   /* the saved local memory back on the GPU */
+        if (gpu_state_load(R.gpu, R.gs_st, R.gs_st_n) != 0)   /* the saved store back on the GPU */
+            fprintf(stderr, "savestate: the device store's section was refused: the store starts empty\n");
+        rss_store_free();
     }
 #else
     R.gs->async = NULL;                 /* the saver's worker (host heap) */

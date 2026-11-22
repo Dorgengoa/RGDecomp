@@ -26,7 +26,7 @@ typedef struct Tri {
 /*rgp*/
 /*rgp*/
 
-s32 CollSpherePushOutMaybe_16dea0(Tri *tri0, s32 count, Vec4 *pos, Vec4 *out, s32 mask, f32 r) { RG_VU0_FRAME;
+s32 CollSpherePushOutMaybe_16dea0(Tri *tri0, s32 count, Vec4 *pos, Vec4 *out, s32 mask, f32 r) { 
     Vec4 p __attribute__((aligned(16)));
     Vec4 hi __attribute__((aligned(16)));
     Vec4 lo __attribute__((aligned(16)));

@@ -2,11 +2,11 @@
 #define RGP_SELF_NodeObjInit_1951b0 1
 #include "port/game_protos.h"
 #line 1
-#include "port/vu0intrin.h" /* rg:vu0bind */
+#include "port/vmath.h" /* rg:vu0bind */
 #include "types.h"
 #pragma vu0_mmi_reg_binding on
 typedef rg_s128 __attribute__((aligned(4))) rgvb_vz1951b0_t; /* rg:vu0bind vf0 */
-#define vz1951b0 RG_VU0_BIND_VF(0, rgvb_vz1951b0_t)
+/* #define vz1951b0 RG_VU0_BIND_VF(0, rgvb_vz1951b0_t)  (rg:vu0plain: a local of each function) */
 
 
 typedef struct Obj1951b0 {
@@ -48,7 +48,7 @@ typedef struct Obj1951b0 {
 /*rgp*/
 
 void NodeObjInit_1951b0(Obj1951b0 *p)
-{ RG_VU0_FRAME;
+{ 
     NodeInit_185f60(p);
     FarClipRecInit_186e30(p->sub3c);
     p->w94 = 0;
@@ -67,14 +67,14 @@ void NodeObjInit_1951b0(Obj1951b0 *p)
     p->w124 = 0;
     p->w13c = 0;
     p->wa8 = 0;
-    p->vb0 = vz1951b0;
-    p->vc0 = vz1951b0;
+    p->vb0 = RGV_VF0;
+    p->vc0 = RGV_VF0;
     p->vd0 = 0;
     p->wa0 = 0;
     p->wa4 = 0;
     p->wac = 0;
-    p->ve0 = vz1951b0;
-    p->vf0_ = vz1951b0;
+    p->ve0 = RGV_VF0;
+    p->vf0_ = RGV_VF0;
     p->v100 = 0;
     p->w9c = 0;
     p->w138 = 0;

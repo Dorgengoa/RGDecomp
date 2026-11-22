@@ -1,7 +1,7 @@
 # Override lanes with a test suite: name + its test file + the override
 # sources it exercises.  Generated from build/bind-i686/lane_<lane>.tsv
 # `#test-sources` rows; edit by hand.
-set(RG_BT_LANES gamecop2 gspktee l5math platform vcallms)
+set(RG_BT_LANES gamecop2 gspktee l5math platform)
 set(RG_BT_LANE_SRCS
   ${CMAKE_SOURCE_DIR}/tests/bindings/ovr_gamecop2.c
   ${CMAKE_SOURCE_DIR}/overrides/src/main/vec/VecDot3_1cba90.c
@@ -21,15 +21,9 @@ set(RG_BT_LANE_SRCS
   ${CMAKE_SOURCE_DIR}/overrides/src/main/matrix/MatMulVec4Args_1cb7f0.c
   ${CMAKE_SOURCE_DIR}/overrides/src/main/script/FixCameraRecInit_193860.c
   ${CMAKE_SOURCE_DIR}/tests/bindings/ovr_gspktee.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktWriteAD_13ec80.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktSetRGBAQ_13ee40.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktSetRGBAQVec_13edd0.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktSetUV_13ed60.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktSetXYZPixel_13f110.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktSetXYZf_13f060.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktOpenGifTag_13f3b0.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktBeginPrimAD_13f6b0.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/gs/GsPktFinalizeTags_13f260.c
+  # (emufinal fix r1) the GsPkt setters/BeginPrimAD/FinalizeTags are wrappers on rg2d (no packet bytes, typed
+  # journal only; game-side library): not in this lane any more
+  # (emufinal api2d r4) GsPktWriteAD_13ec80 / GsPktOpenGifTag_13f3b0: deleted with the GsPkt builder
   ${CMAKE_SOURCE_DIR}/overrides/src/main/container/DListNodeAdvance_42eb00.c
   ${CMAKE_SOURCE_DIR}/overrides/src/main/container/MotionListIsFinished_171d90.c
   ${CMAKE_SOURCE_DIR}/overrides/src/main/container/MotionListFindSubEntry_172430.c
@@ -65,8 +59,6 @@ set(RG_BT_LANE_SRCS
   ${CMAKE_SOURCE_DIR}/overrides/src/main/movie/MovieVblankHandler_1d4c90.c
   ${CMAKE_SOURCE_DIR}/overrides/src/main/sys/RegisterGlobalObject_100dc0.c
   ${CMAKE_SOURCE_DIR}/game/src/main/gfx/NameTableNodeSetImage_15a640.c
-  # vcallms: VU0 micro mode on the shared register file (needs the retail ELF)
-  ${CMAKE_SOURCE_DIR}/tests/bindings/ovr_vcallms.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/matrix/MatFromSRTVu0_13bc90.c
-  ${CMAKE_SOURCE_DIR}/overrides/src/main/matrix/MatRotateVu0_13bc20.c
+  # (emufinal fold) no vcallms lane: MatFromSRTVu0 / MatRotateVu0 are plain math on rgv_srt (no shared
+  # VU0 register file to check); the program itself: ctest vu0native (bit-exact vs the interpreter)
 )

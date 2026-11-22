@@ -8,10 +8,9 @@
 #include "port/game_protos.h"
 #line 1
 #include "types.h"
+#include "port/rg_sync.h" /* rg-override: C2 kernel boundary */
 #include "port/native_fs.h"
 
-extern void SignalSema(s32);
-extern void WaitSema(s32);
 extern s32 D_0047E028;
 extern s32 D_004811C4;
 
@@ -20,7 +19,7 @@ s32 FileCdSearchLocked_180360(void *arg0, s8 *arg1)
     s32 var_2;
     s32 h;
     if (D_0047E028 >= 0) {
-        WaitSema(D_0047E028);
+        rg_sync_wait(D_0047E028);
     }
     D_004811C4 += 1;
     h = rg_fs_open((const char *)arg1);
@@ -32,7 +31,7 @@ s32 FileCdSearchLocked_180360(void *arg0, s8 *arg1)
         var_2 = 1;
     }
     if (D_0047E028 >= 0) {
-        SignalSema(D_0047E028);
+        rg_sync_signal(D_0047E028);
     }
     D_004811C4 -= 1;
     return var_2;
