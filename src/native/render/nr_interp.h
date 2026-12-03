@@ -152,6 +152,13 @@ int nr_ip_zs_mode(void);
 void nr_ip_zs_allow(int ok);
 /* during a pass: 1 when mesh record id of the frame being interpolated is a Z-scale composite part */
 int nr_ip_zs_item(uint32_t id);
+/* (ijitc) during a pass: the screen motion (previous - this frame, GS window pixels) of mesh record
+ * id's object origin when it is a matched item; 0 otherwise ($RG_INTERP_ZSANCHOR, nr_iprec.cpp) */
+int nr_ip_zs_anchor(uint32_t id, float d[2], float now[2]);   /* now: this frame's position */
+void nr_ip_zs_ancok(int ok);
+/* (ijitc) during an interpolated pass: world -> GS screen matrices (4x4 row-major) of the shown frame's
+ * main camera and of the camera at the pass's weight; 0 when none ($RG_INTERP_IMCAM, nr_iprec.cpp) */
+int nr_ip_cam_vp(float now[16], float at[16]);   /* (ijitc, the replay) the mesh draws that follow belong to a group moved by its anchors */
 
 #ifdef __cplusplus
 }

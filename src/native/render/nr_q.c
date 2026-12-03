@@ -331,12 +331,22 @@ static void *worker(void *arg)
         while (t != h) {
             nq_hdr *e = (nq_hdr *)(Q.ring + (t % NQ_RING));
             if (e->kind == NQ_CALL) {
+                /* (bhitch) $RG_NQ_SLOW=ms (measurement): a worker step (the open batch's flush + the call) slower
+                 * than that is reported on stderr, the function as an offset from nr_q_call (map: its address) */
+                static double slow_ms = -1.0;
+                double ts0 = 0.0, ts1 = 0.0;
+                if (slow_ms < 0.0) { const char *se = getenv("RG_NQ_SLOW"); slow_ms = se && *se ? atof(se) : 0.0; }
+                if (slow_ms > 0.0) ts0 = now_ms();
                 if (H.flush && e->fn != H.keep) H.flush();
+                if (slow_ms > 0.0) ts1 = now_ms();
                 qt(QT_CALL0, (uint64_t)(uintptr_t)e->fn, e->bytes);
                 if (g_qt) qt(QT_CYC, qt_cyc(), 0);
                 e->fn(e->user, (const uint8_t *)e + NQ_HDR);
                 if (g_qt) qt(QT_CYC, qt_cyc(), 1);
                 qt(QT_CALL1, 0, 0);
+                if (slow_ms > 0.0 && now_ms() - ts0 >= slow_ms)
+                    fprintf(stderr, "NQSLOW ms=%.1f flush=%.1f fn=nr_q_call%+ld bytes=%u\n", now_ms() - ts0, ts1 - ts0,
+                            (long)((intptr_t)e->fn - (intptr_t)&nr_q_call), (unsigned)e->bytes);
             }
             t += NQ_HDR + e->bytes;
             since += NQ_HDR + e->bytes;
@@ -484,6 +494,11 @@ void nr_q_stats(uint64_t out[4])
 
 void nr_q_call2(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const void *b, uint32_t bbytes)
 {
+    nr_q_call2_post(fn, user, a, abytes, b, bbytes, NULL);
+}
+void nr_q_call2_post(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const void *b, uint32_t bbytes,
+                     void (*post)(uint8_t *payload, uint32_t bytes))
+{
     uint32_t bytes = abytes + bbytes, pay = (bytes + 31u) & ~31u, need = NQ_HDR + pay, pos;
     uint64_t h;
     nq_hdr *e;
@@ -493,6 +508,7 @@ void nr_q_call2(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const vo
         if (!tmp) return;
         if (abytes) memcpy(tmp, a, abytes);
         if (bbytes) memcpy(tmp + abytes, b, bbytes);
+        if (post) post(tmp, bytes);
         if (H.flush && fn != H.keep) H.flush();
         fn(user, tmp);
         free(tmp);
@@ -520,6 +536,7 @@ void nr_q_call2(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const vo
     e->user = user;
     if (abytes) memcpy((uint8_t *)e + NQ_HDR, a, abytes);
     if (bbytes) memcpy((uint8_t *)e + NQ_HDR + abytes, b, bbytes);
+    if (post) post((uint8_t *)e + NQ_HDR, bytes);
     st64(&Q.head, h + need);
     sti(&Q.hold, 0);   /* (the worker owns the device again: ticks may run) */
     wake_worker();

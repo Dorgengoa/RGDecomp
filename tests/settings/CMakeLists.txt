@@ -138,3 +138,12 @@ if(RG_PYTHON)
   set_tests_properties(prompts.texpatch_real PROPERTIES TIMEOUT 900 LABELS "prompts;settings"
                        SKIP_RETURN_CODE 77)
 endif()
+
+# Cheats (src/settings/rg_cheats.h, docs/SETTINGS.md "Cheats"; lane cheats): ctest -L cheats
+add_executable(rg-cheats-tests cheats_tests.c)
+target_link_libraries(rg-cheats-tests PRIVATE rg_settings rg_flags)
+if(WIN32)
+  target_compile_definitions(rg-cheats-tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME cheats.settings COMMAND rg-cheats-tests)
+set_tests_properties(cheats.settings PROPERTIES TIMEOUT 60 LABELS "cheats;settings")

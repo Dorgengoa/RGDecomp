@@ -56,6 +56,7 @@ static struct {
 
 #if SFX_ON
 void gpu_nr_tgt_task(const char *task);   /* nr_dev.cpp */
+void gpu_nr_ovd_cls(int cls);              /* nr_dev.cpp (lane imovd: the RG_NR_OVD census's class of the batch) */
 static int task_class(const char *t)
 {
     static const struct { const char *name; int cls; } tab[] = {
@@ -466,6 +467,7 @@ int nr_sfx_batch(struct gpu_renderer *gr, gpu_gs *gs, gs_vertex *v, int n, int t
         else
             cls = adds_light(gs, attr) ? NR_SFX_PARTICLES : NR_SFX_NONE;   /* an effect's particles */
     }
+    gpu_nr_ovd_cls(cls);   /* (lane imovd) */
     if (log_open()) log_batch(gs, cls, v, n, type, attr, task, frame);
     if (cls == NR_SFX_NONE) return NR_SFX_DRAW;
     g_st.batches[cls]++;

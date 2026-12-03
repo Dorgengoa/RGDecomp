@@ -12,24 +12,29 @@ rebuilds everything from your own disc image.
 
 | | Download | Steps |
 | --- | --- | --- |
-| Windows 10/11 | `release/RogueGalaxyPC-1122a-win32.zip` | Unzip, put your `.iso` in the folder, run `Setup.exe` once, then `rg-game.exe`. See [QUICKSTART.md](QUICKSTART.md). |
-| Windows 10/11, 64-bit build (needed for the ray-tracing options) | `release/RogueGalaxyPC-1122a-win64.zip` | The same game and steps as the 32-bit zip. |
-| Linux x86-64 (Vulkan, X11 or Wayland) | `release/RogueGalaxyPC-1122a-linux-x86_64.zip` | Unzip, put your `.iso` in the folder, run `./rg-setup` once, then `./rg-game`. See [QUICKSTART-linux.md](QUICKSTART-linux.md). |
+| Windows 10/11 | `release/RogueGalaxyPC-1203a-win32.zip` | Unzip, put your `.iso` in the folder, run `Setup.exe` once, then `rg-game.exe`. See [QUICKSTART.md](QUICKSTART.md). |
+| Windows 10/11, 64-bit build (needed for the ray-tracing options) | `release/RogueGalaxyPC-1203a-win64.zip` | The same game and steps as the 32-bit zip. |
+| Linux x86-64 (Vulkan, X11 or Wayland) | `release/RogueGalaxyPC-1203a-linux-x86_64.zip` | Unzip, put your `.iso` in the folder, run `./rg-setup` once, then `./rg-game`. See [QUICKSTART-linux.md](QUICKSTART-linux.md). |
 
-Build 1122a (2026-11-22). Automated tests reach every story boss on both platforms; please
+Build 1203a (2026-12-03). Automated tests reach every story boss on both platforms; please
 report bugs with the steps that led there.
 
 ## New in this build
 
-- **Planet travel fixed:** travelling between planets from the ship's galaxy map works again
-  (earlier builds stopped on a dark loading screen).
-- **No PS2 hardware model left:** the game draws, plays sound and saves entirely through the
-  port's own code, with the same picture, speed and memory-card saves as before.
-- **Online Battle rebuilt:** a turn-based match between two PCs; each player loads their own
-  save and picks their team on their own screen, then only the moves travel.
-- **Lighter rendering:** the game's drawing goes straight to the renderer (about a third less
-  GPU time in towns and battles); a missing boss body and boss shadow are drawn now.
-- **64-bit Windows download** beside the 32-bit one.
+- **Insectron against the Dorgenark crew** (on by default; a setting turns it off): once the
+  Rank D tournament is won, talk to a crew member twice to challenge them; the match is
+  played on the ship, and an Insectron table stands in the bar.
+- **Wide screens:** menus, speech bubbles, the HUD and the battle popups stay put and keep
+  their shape at 16:9 / 21:9; menu side artwork fades in with the main artwork.
+- **Faster:** about a quarter less game work in fights, less GPU time, smoother frame
+  interpolation, shorter battle-end stall.
+- **Ray tracing** (64-bit, Vulkan) works again and looks better (no speckle, soft character
+  shadows).
+- **Fixes:** changing the internal resolution while playing no longer loses the graphics
+  device or leaves the map half drawn; Rockbelter Mine tunnel-wall gap closed; the Revelation
+  board flash no longer shows inverted colours with the Direct pipeline; Item Sort menu opens
+  on Yes; a Cheats list on the Help board.
+- **Known:** the first talk after a crew Insectron match can freeze the game; save first.
 
 ## Features
 

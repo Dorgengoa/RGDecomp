@@ -336,6 +336,32 @@ int rg_host_present_busy(rg_host *h);
 void rg_host_present_wait(rg_host *h);
 /* posted, presented, failed, pumps skipped, pumps without the lock */
 void rg_host_present_thread_stats(const rg_host *h, uint64_t out[5]);
+/* (lane ijitt, measurement) $RG_PRESENT_STATS: per window present on Direct3D 11 the call / return
+ * time, the GPU's finish of the window's frame, the swap chain's frame statistics, and every vblank of
+ * the window's output, as TSV rows in path (host_pstats.inc); -1 when not available.  Closed by
+ * rg_host_destroy or rg_host_present_stats_close. */
+int rg_host_present_stats(rg_host *h, const char *path);
+void rg_host_present_stats_close(void);
+/* (lane ijitt) the display's refresh clock (rg_host_present_stats running, with or without a log):
+ * the latest vblank (pacer clock, ns) and the refresh period (ns); -1 when not known */
+int rg_host_refresh_clock(rg_host *h, uint64_t *vblank_ns, double *period_ns);
+/* (lane ijitt) the latest window present whose frame the GPU finished: its tag, the finish time and the
+ * time its present call returned (pacer clock); -1 when none */
+int rg_host_present_last(rg_host *h, uint64_t *tag, uint64_t *gpu_ns, uint64_t *ret_ns);
+/* (lane ijitt) the sync interval of the present thread's window presents: -1 = display.vsync (default),
+ * 0 = immediate (tearing allowed), 1 = the next vblank */
+void rg_host_present_set_sync(rg_host *h, int interval);
+/* (lane rsoak, measurement) stall watchdog, $RG_STALL_WD=path (started with the present thread; host_stallwd.inc):
+ * slot 0 main, 1 GS worker, 2 present thread, 3 present-stats fence waiter, 4 vblank thread, 5 DWM timing read.
+ * rg_host_wd_site: the call this thread is in now (NULL = idle); rg_host_wd_beat: one step of progress. */
+void rg_host_wd_site(int slot, const char *site);
+void rg_host_wd_beat(int slot);
+int rg_host_wd_start(const char *path);
+void rg_host_wd_stop(void);
+/* (lane rsoak) a measurement log (fopen(path, "w") semantics) whose writes never block the writing thread on
+ * the disk (pipe + drain thread + writer thread; host_alog.inc); fclose as usual, then rg_host_log_wait_all() */
+void *rg_host_log_fopen(const char *path);   /* (a FILE *) */
+void rg_host_log_wait_all(void);
 /* display.fps_counter (docs/SETTINGS.md): the mode applied (0 off, 1 fps, 2 detailed), the
  * text last drawn, and the game-logic tick count the detailed line's rate is taken from (the
  * runtime reports it every field; presentation only) */

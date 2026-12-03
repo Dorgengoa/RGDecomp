@@ -39,9 +39,10 @@ def natives():
     return {int(i, 16): n for n, i in re.findall(r"\(u32\)&(\w+), 0x([0-9A-F]+)u", t)}
 
 
-def scripts(glob=None):
-    """Yield (archive name, member or None, bytes) for every SB2 script."""
-    a = gamedata.Archive()
+def scripts(glob=None, arc=None):
+    """Yield (archive name, member or None, bytes) for every SB2 script (arc: any object with .files and
+    .get(name), e.g. a caching wrapper; default gamedata.Archive())."""
+    a = arc if arc is not None else gamedata.Archive()
     rx = re.compile(glob, re.I) if glob else None
     for name in sorted(a.files):
         low = name.lower()
@@ -142,6 +143,49 @@ def entries(b):
             continue
         c, nm, slots, args = struct.unpack_from("<iiii", b, code + e)
         out[c] = (e, slots, args, lids)
+    return out
+
+
+# stack effect (pops, pushes) of each op for native_calls (ScriptVmExec_173b00); CALL / NATIVE handled there
+_STACK = {1: (0, 1), 2: (0, 1), 3: (0, 1), 4: (1, 0), 5: (1, 0), 6: (2, 1), 7: (2, 1), 8: (2, 1), 9: (2, 1),
+          10: (2, 1), 11: (1, 1), 12: (1, 1), 13: (1, 1), 14: (2, 1), 17: (1, 0), 18: (1, 0), 24: (2, 1),
+          25: (2, 1), 26: (1, 1), 29: (1, 1), 30: (1, 1)}
+
+
+def native_calls(b):
+    """[(code offset of NATIVE, native id or None, argc)]: every native call of a script.  The id is the
+    deepest of the argc+1 values the NATIVE pops (`PUSHIMM 1, ID` + arguments + `NATIVE argc+1`), found by
+    a stack simulation from the start of each routine (entries()); None when the simulation lost track
+    (a computed id or a stack shape it does not model)."""
+    _, code, _ = header(b)
+    ents = entries(b)
+    args_of = {e[0]: e[2] for e in ents.values()}
+    starts = sorted(ents)
+    end_all = len(b) - code
+    out = []
+    for k, s in enumerate(starts):
+        e = starts[k + 1] if k + 1 < len(starts) else end_all
+        st = []
+        for off in range(s, min(e, end_all - 11), 12):
+            op, x, y = struct.unpack_from("<iii", b, code + off)
+            if op in (15, 16, 22, 27):
+                st = []
+            if op == 3:
+                st.append(y if x == 1 else None)
+            elif op == 21:
+                n = max(x, 1)
+                nid = st[-n] if len(st) >= n else None
+                out.append((off, nid, n - 1))
+                del st[max(0, len(st) - n):]
+                st.append(None)
+            elif op == 19:
+                kk = args_of.get(y, 0)
+                del st[max(0, len(st) - kk):]
+                st.append(None)
+            elif op in _STACK:
+                pp, q = _STACK[op]
+                del st[max(0, len(st) - pp):]
+                st.extend([None] * q)
     return out
 
 

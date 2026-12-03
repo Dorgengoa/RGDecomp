@@ -20,7 +20,9 @@ cbuffer NrRT : register(b2)
 {
     float4 RTW[4];      // object matrix columns (VU qw60-63): world = RTW0 x + RTW1 y + RTW2 z + RTW3
     float4 RTL;         // xyz light 0 direction (world, normalised, towards the light); w > 0: on
-    float4 RTC;         // rgb: the colour multiplier of a shadowed pixel
+    float4 RTC;         // rgb: the colour multiplier of a shadowed pixel; w (rt14q) > 1.5: the characters-only ray's shadow has its own
+                        // multiplier w - 2 (graphics.rt_char_shadows = drop in a faded / enclosed place: the game's shadow is gone,
+                        // so the characters keep a ray-traced one there), else 1 (the characters' shadow is the map's, RTC.rgb)
     float4 RTP;         // x ray length, y origin offset, z origin offset per unit of eye distance, w debug colours
     float4 RTE;         // xyz camera position (world)
     float4 RTM;         // xy (as uint) the material table's device address (RT2b), z rays per pixel, w the light's radius (tangent)
@@ -46,13 +48,16 @@ cbuffer NrRT : register(b2)
                         // 16 the history clamped to the quad's current samples, RTO.x margin, 32 white-noise samples)
     float4 RTN;         // (rt9) moving receivers' history: x / y the reprojected eye-distance tolerance (fraction, units),
                         // z AO rays per pixel, w the new sample's least weight
-    float4 RTO;         // (rt9) x a moving receiver's history clamp margin (RTMV.w bit 4), y its shadow rays per pixel
+    float4 RTO;         // (rt9) x a moving receiver's history clamp margin (RTMV.w bit 4), y its shadow rays per pixel;
+                        // (rtshadow) z the characters-only ray's rays per pixel (<= 1.5: one hard ray along L; fraction .5: then the
+                        // 2 x 2 quad's same-surface mean), w their disc's radius (tangent) ($RG_RT_CHRSOFT)
     float4 RTJ;         // (rt9) emissive cost: xy (as uint) the draw's light mask (bit i: light i reaches its world box),
                         // z bit 0 the 2 x 2 quad shares the light loop and the shadow rays (nr_rt_emi), w 1 no mask (every light)
     float4 RTGI;        // (rtgi) one-bounce GI (nr_rt_gi): x mode (0 off, 1 on, 2 the added light alone), y strength, z ray length,
                         // w bits (1 one ray per 2 x 2 quad, 2 the sun's shadow at the hit, 4 emissive lights at the hit, 8 cut-out casters hit (candidate loop),
                         // 32 cut-out casters hit, traced as solid + one alpha test at the closest hit,
-                        // 16 half rate: settled pixels trace in every other 8 x 8 tile per present)
+                        // 16 half rate: settled pixels trace in every other 8 x 8 tile per present; (rt14q) 512 the history's debug
+                        // colours ($RG_RT_GI_HDBG), 1024 the nearest fragment keeps a pixel's history / a cell's request ($RG_RT_GI_ZW))
     float4 RTGJ;        // (rtgi) x the dark-pixel weight's K (K^2 / (K^2 + Y^2); 0 none), y the history's spatial taps' radius (internal pixels, 0 off),
                         // z the history's longest length (frames), w rays per pixel (measurement: a converged reference, $RG_RT_GI_RAYS)
     float4 RTGK;        // (rtgi2) the cut-out cards in bounce rays ($RG_RT_GI_CUT): x bits (1 split: the opaque casters' closest hit first, then the
@@ -76,7 +81,9 @@ cbuffer NrRT : register(b2)
                         // history leads), the window then the history's longest length (RTGJ.z); bit 12 (4096, host only) every
                         // present inside the window (cost measurement); bit 11 (2048) the
                         // cut's own present shows no bounce where a pixel has no history yet (its sample still goes to the
-                        // history); bits 16-21 presents since the last camera cut (host) (0: rtgi2 / rtnext unchanged)
+                        // history); (rt14q) bit 13 (8192) steady play too: the a-trous pass every present, a disoccluded
+                        // pixel's new sample ramped as above (no extra rays); bits 16-21 presents since the last camera cut
+                        // (host) (0: rtgi2 / rtnext unchanged)
 };
 cbuffer NrRTPrev : register(b3)   // (rt9) the previous present's bones of a skinned character receiver (RTMV.y)
 {
@@ -120,6 +127,13 @@ RasterizerOrderedTexture2D<float> g_zrov : register(u2);
 // (the output never exceeds the interpolated depth: SV_DepthLessEqual)
 #define PS_ZCTL asuint(R[23].w)
 #endif
+#ifdef NR_ZEARLY
+// (lane zcull, $RG_NR_ZCULL) the depth twin's draws WITHOUT a depth output: the rasterizer's own depth is
+// tested and written, so the GPU can reject hidden pixels before shading them (a shader depth output, even
+// SV_DepthLessEqual, measured no early rejection: docs/PERF-3D.md "Culling / overdraw census").  The mesh
+// bias (NR_ZDSV's pos.z - 2 / 2^32) comes from the rasterizer's DepthBias (nr_d3d11.cpp rs_ze)
+#define PS_ZCTL asuint(R[23].w)
+#endif
 
 #ifdef NR_DIRECT
 // graphics.pipeline = direct (lane direct 2026-11-13, docs/NATIVE-RENDER.md "Direct pipeline"): immediate
@@ -139,6 +153,8 @@ RasterizerOrderedTexture2D<float> g_zrov : register(u2);
 #define DR_LO 0x4000u                // only the pixels with F <= 1 (the others: the second draw)
 #define DR_HI 0x8000u                // the factor output is F - 1 (F > 1: S - Cd * (F - 1))
 #define DR_HIONLY 0x10000u           // only the pixels with F > 1
+#define DR_HIADD 0x20000u            // (with DR_HIONLY) S = max(Cs * F - 255, 0): the third draw adds back what the
+                                     // output merger's source clamp (S <= 1) cut from the DR_HI draw
 #endif
 
 #ifdef NR_CROV
@@ -1046,6 +1062,48 @@ float3 nr_rt_shade(float3 wp, float3 gn, float3 col, float2 px, float3 wq)
     }
     float smn = 0.0, smx = 1.0;
     if (chrq) occ = nr_rt_qavg(occ, self && !reuse, wp, n, length(v), smn, smx);
+    // the characters-only ray (with the filter: the map's history would trail a moving character's shadow), combined
+    // after the filter below.  (rtshadow) RTO.z > 1.5: RTO.z rays over a disc of radius RTO.w (tangent) around L, a
+    // Vogel disc rotated per pixel / per quad only (interleaved gradient noise, no per-present step: a still scene's
+    // pattern stands still, nothing new to flicker), then (RTO.z fraction .5) the mean over the pixel's 2 x 2 quad on
+    // the same surface (the quad's lanes then trace one stratified disc of 4 x RTO.z rays) -- a soft area-light edge instead of the single ray's hard, stair-stepped one.  The quad exchange
+    // is before the !facing return (every lane reaches it).  RTO.z <= 1.5 ($RG_RT_CHRSOFT=0): rt4's one ray along L
+    bool nearc = false;
+    [unroll] for (uint b = 0u; b < 8u; b++) {
+        // the segment o + L t, t in [0, 400], against sphere b
+        float3 oc = RTB[b].xyz - o;
+        float t = clamp(dot(oc, L), 0.0, 400.0);
+        float3 e = oc - L * t;
+        nearc = nearc || (RTB[b].w > 0.0 && dot(e, e) <= RTB[b].w * RTB[b].w);
+    }
+    float occc = 0.0;   // (rt14q) the characters-only ray's shadow (its own multiplier when RTC.w > 1.5)
+    const uint ncs = (uint)RTO.z;
+    const bool csoft = ncs > 1u && RTO.w > 0.0;
+    const bool ctr = facing && split && nearc && ((uint)RTX.x & 12u) != 0u && !(fexp & 8u);
+    if (ctr) {
+        float wg;
+        RTP_dyn = true;
+        if (!csoft) {
+            // (along L itself: a stable hard edge; a dithered one would crawl as the character moves)
+            if (nr_rt_ray(o, L, (uint)RTX.x & 12u, (uint)RTX.y & 12u, hm, wg)) { hitm = hm; occc = wg; }
+        } else {
+            // (with the quad mean: one rotation per 2 x 2 quad, each lane a quarter turn and a quarter of the radius step
+            // further, so the quad's 4 x RTO.z rays are one stratified disc; without: the pixel's own rotation and offset)
+            const bool cqm = frac(RTO.z) > 0.25;
+            const float2 cq = cqm ? floor(fp * 0.5) : fp;
+            const float cl = (float)(((uint)fp.x & 1u) + 2u * ((uint)fp.y & 1u));
+            const float crot = 6.2831853 * frac(52.9829189 * frac(dot(cq, float2(0.06711056, 0.00583715)))) + (cqm ? 1.5707963 * cl : 0.0);
+            const float crof = cqm ? (cl + 0.5) * 0.25 : frac(52.9829189 * frac(dot(cq + float2(5.0, 11.0), float2(0.06711056, 0.00583715))));
+            [loop] for (uint kc = 0u; kc < ncs; kc++) {
+                const float rr = sqrt(((float)kc + crof) / (float)ncs) * RTO.w;
+                const float th = crot + 2.39996323 * (float)kc;
+                if (nr_rt_ray(o, normalize(L + (tb * cos(th) + bb * sin(th)) * rr), (uint)RTX.x & 12u, (uint)RTX.y & 12u, hm, wg)) { hitm = hm; occc += wg; }
+            }
+            occc /= (float)ncs;
+        }
+        RTP_dyn = false;
+    }
+    if (csoft && frac(RTO.z) > 0.25) { float cmn, cmx; occc = nr_rt_qavg(occc, ctr, wp, n, length(v), cmn, cmx); }
     // (rt4) ambient occlusion darkens the ambient part of the baked light: full on faces turned
     // away from the sun or in its shadow, RTA.w of it where the sun lights the face (its direct
     // light is not occluded by what is near; $RG_RT_AO_LIT)
@@ -1057,21 +1115,7 @@ float3 nr_rt_shade(float3 wp, float3 gn, float3 col, float2 px, float3 wq)
         nr_rt_hclamp(hh, smn, smx, chrq && ((uint)RTMV.w & 16u) != 0u && !reuse);
         occ = nr_rt_filter(occ, reuse, hh, wp, pxi, 0u);
     }
-    bool nearc = false;
-    [unroll] for (uint b = 0u; b < 8u; b++) {
-        // the segment o + L t, t in [0, 400], against sphere b
-        float3 oc = RTB[b].xyz - o;
-        float t = clamp(dot(oc, L), 0.0, 400.0);
-        float3 e = oc - L * t;
-        nearc = nearc || (RTB[b].w > 0.0 && dot(e, e) <= RTB[b].w * RTB[b].w);
-    }
-    if (split && nearc && ((uint)RTX.x & 12u) != 0u && !(fexp & 8u)) {
-        float wg;
-        RTP_dyn = true;
-        // (along L itself: a stable hard edge; a dithered one would crawl as the character moves)
-        if (nr_rt_ray(o, L, (uint)RTX.x & 12u, (uint)RTX.y & 12u, hm, wg)) { hitm = hm; occ = max(occ, wg); }
-        RTP_dyn = false;
-    }
+    if (RTC.w <= 1.5) occ = max(occ, occc);   // (rtshadow: the characters-only ray, traced above the !facing return)
     if (RTS.x >= 0.0) {
         uint nt = WaveActiveCountBits(true), ns = WaveActiveCountBits(occ > 0.5);
         if (WaveIsFirstLane()) {
@@ -1084,6 +1128,7 @@ float3 nr_rt_shade(float3 wp, float3 gn, float3 col, float2 px, float3 wq)
     if (RTP.w > 1.5 && occ > 0.0) return float3((float)(hitm & 255u), (float)((hitm >> 8) & 255u), 255.0);
     if (RTP.w > 0.0) return lerp(floor(col * 0.75 + float3(0.0, 64.0, 0.0)), floor(col * 0.5 + float3(128.0, 0.0, 128.0)), occ);
     if (aov > 0.0) col = floor(col * (1.0 - RTA.y * aov * lerp(saturate(RTA.w), 1.0, occ)));
+    if (RTC.w > 1.5) return floor(min(lerp(col, col * RTC.rgb, occ), lerp(col, col * (RTC.w - 2.0), occc)));   // (rt14q)
     return floor(lerp(col, col * RTC.rgb, occ));
 }
 #endif
@@ -1269,6 +1314,28 @@ void nr_rt_gi_tap(int2 q, float wt, float dp, float tol, uint W, uint H, uint st
     ws += wt;
     a += wt * nr_rt_gi_unpack(w2);
     al += wt * (float)((w3 >> 10) & 63u);
+}
+// (rt14q, $RG_RT_GI_HDBG=1: RTGI.w 512) why a GI receiver pixel has no history: the nearest tap of the previous present's
+// image -- green found, blue off the image / behind the old camera, magenta empty (length 0), orange stored eye distance
+// above this one's (beyond the tolerance), cyan below
+float3 nr_rt_gi_hdbg(float3 wp0)
+{
+    const float3 wp = RT_mv ? RT_wq : wp0;
+    const float4 pc = RTV[0] * wp.x + RTV[1] * wp.y + RTV[2] * wp.z + RTV[3];
+    if (!(pc.w > 0.0)) return float3(0.0, 0.0, 160.0);
+    const float2 pp = (pc.xy / pc.w - R[11].xy) * RTH.y - 0.5;
+    const float dp = length(wp - RTQ.xyz), tol = nr_rt_htol(dp);
+    uint W, H;
+    const uint st = (uint)max(RTA.z, 1.0);
+    g_rthp.GetDimensions(W, H);
+    W /= st;
+    const int2 q = (int2)floor(pp + 0.5);
+    if (q.x < 0 || q.y < 0 || q.x >= (int)W || q.y >= (int)H) return float3(0.0, 0.0, 160.0);
+    const uint w3 = g_rthp[uint2((uint)q.x * st + 3u, (uint)q.y)];
+    if ((w3 & 0xFC00u) == 0u) return float3(160.0, 0.0, 160.0);
+    const float sd = f16tof32(w3 >> 16);
+    if (abs(sd - dp) < tol) return float3(0.0, 160.0, 0.0);
+    return sd > dp ? float3(200.0, 100.0, 0.0) : float3(0.0, 160.0, 160.0);
 }
 bool nr_rt_gi_hist(float3 wp0, out float3 m, out float len)
 {
@@ -1583,8 +1650,11 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
     const float hle = hok ? hl : 0.0;
     // (bit 9: the wave filter fades out over 16 presents, else 4; (rt13c) bit 10: the history's longest length RTGJ.z, so a
     // pixel leaves the window with the weight it would have had anyway -- no step)
-    const float ywin = (yb & 1024u) != 0u ? clamp(RTGJ.z, 1.0, 62.0) : (yb & 512u) != 0u ? 16.0 : 4.0;
+    const float ywin = (yb & (1024u | 8192u)) != 0u ? clamp(RTGJ.z, 1.0, 62.0) : (yb & 512u) != 0u ? 16.0 : 4.0;
     const bool young = yb != 0u && want && hle < ywin - 0.5 && (float)ysc < ywin && !RT_mv;
+    // (rt14q, RT_GI_YOUNG 8192) steady play: a disoccluded pixel (young history, no cut) takes only the a-trous pass's weight
+    // ramp below (the pass runs every present) -- no extra rays, so the fragments the depth test drops cost nothing
+    const bool youngs = (yb & 8192u) != 0u && want && hle < ywin - 0.5 && !RT_mv;
     const bool young4 = young && hle < 3.5;   // (the extra rays: the first 4 presents)
     // (rtnext) half resolution: the deferred pass's sample (none: trace here), and this quad's request for the next one
     const bool hr = ((uint)RTGI.w & 64u) != 0u && !RT_mv;
@@ -1598,10 +1668,16 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
         if (cq.x * 4u + 3u < GW && cq.y < GH) {
             // (the receiver's own eye distance: the pass's rows are another receiver's, whose camera may be another context's)
             const uint2 e = (uint2)floor(saturate(nr_rt_oct(n)) * 255.0 + 0.5);
-            g_gireq[uint2(cq.x * 4u, cq.y)] = asuint(wp.x);
-            g_gireq[uint2(cq.x * 4u + 1u, cq.y)] = asuint(wp.y);
-            g_gireq[uint2(cq.x * 4u + 2u, cq.y)] = asuint(wp.z);
-            g_gireq[uint2(cq.x * 4u + 3u, cq.y)] = (f32tof16(max(dv, 1e-3)) << 16) | e.x | (e.y << 8);
+            // (rt14q, RTGI.w 1024) the nearest fragment's request wins: the receivers write their depth (no early depth
+            // test), so a hidden surface drawn after the visible one overwrote its request and the visible one found no
+            // sample of its own (no bounce at all on such walls with half resolution: the Salgin cut-scene, golden 9,108)
+            const uint o3 = ((uint)RTGI.w & 1024u) != 0u ? g_gireq[uint2(cq.x * 4u + 3u, cq.y)] : 0u;
+            if (o3 == 0u || !(f16tof32(o3 >> 16) < dv - nr_rt_htol(dv))) {
+                g_gireq[uint2(cq.x * 4u, cq.y)] = asuint(wp.x);
+                g_gireq[uint2(cq.x * 4u + 1u, cq.y)] = asuint(wp.y);
+                g_gireq[uint2(cq.x * 4u + 2u, cq.y)] = asuint(wp.z);
+                g_gireq[uint2(cq.x * 4u + 3u, cq.y)] = (f32tof16(max(dv, 1e-3)) << 16) | e.x | (e.y << 8);
+            }
         }
     }
     // no sample: a pixel with a history keeps it this present (as the half-rate reuse); one without takes its neighbour cells'
@@ -1723,7 +1799,7 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
         // blocky) sample at a quarter of its weight, ramped back (quadratically) to the full weight over the window (a 16-present
         // window with a step at its end showed as grain coming back: hf 0.48 -> 0.57, block2 1.07 -> 1.23 at 9,140)
         const float yr = saturate(hle / ywin);
-        const float wn = (young && (yb & 1024u) != 0u ? 0.25 + 0.75 * yr * yr : 1.0) / (hl + 1.0);
+        const float wn = ((young && (yb & 1024u) != 0u) || youngs ? 0.25 + 0.75 * yr * yr : 1.0) / (hl + 1.0);
         m = lerp(hm, s, max(max(wn, 1.0 / max(RTGJ.z, 1.0)), RT_mv ? RTN.w : 0.0));
         len = min(hl + 1.0, RTGJ.z);
     }
@@ -1733,9 +1809,23 @@ float3 nr_rt_gi(float3 wp, float3 gn, float2 px)
     const uint2 pxi = (uint2)px;
     if (st >= 4u && pxi.x * st + 3u < W && pxi.y < H && !((uint)RTH.w & 4u)) {
         const float3 r3 = float3(nr_rt_hash(pxi, (uint)RTH.z * 3u + 7u), nr_rt_hash(pxi, (uint)RTH.z * 3u + 8u), nr_rt_hash(pxi, (uint)RTH.z * 3u + 9u));
-        g_rth[uint2(pxi.x * st + 2u, pxi.y)] = nr_rt_gi_pack(m, r3);
-        g_rth[uint2(pxi.x * st + 3u, pxi.y)] = ((uint)len << 10) | (f32tof16(length(wp - RTE.xyz)) << 16);
+        // (rt14q, RTGI.w 1024) the nearest fragment of this present keeps the pixel's history: word 3 bits 0-9 = the present
+        // that wrote it; a fragment farther than this present's writer (a hidden surface drawn later -- the receivers run
+        // without an early depth test) leaves it.  Before: such walls' history was reset every present -- raw one-ray
+        // samples for ever (speckle, flicker) and, with half resolution, no bounce
+        const uint pn = (uint)RTH.z & 1023u;
+        const float de = length(wp - RTE.xyz);
+        bool wr = true;
+        if ((uint)RTGI.w & 1024u) {
+            const uint o3 = g_rth[uint2(pxi.x * st + 3u, pxi.y)];
+            wr = (o3 & 1023u) != pn || (o3 & 0xFC00u) == 0u || !(f16tof32(o3 >> 16) < de - nr_rt_htol(de));
+        }
+        if (wr) {
+            g_rth[uint2(pxi.x * st + 2u, pxi.y)] = nr_rt_gi_pack(m, r3);
+            g_rth[uint2(pxi.x * st + 3u, pxi.y)] = ((uint)len << 10) | (f32tof16(de) << 16) | (((uint)RTGI.w & 1024u) != 0u ? pn : 0u);
+        }
     }
+    if ((uint)RTGI.w & 512u) return nr_rt_gi_hdbg(wp);   // (rt14q, $RG_RT_GI_HDBG=1; after the history's write)
     if (young && !hok && (yb & 2048u) != 0u) return float3(0.0, 0.0, 0.0);   // (rt13c) the cut's present: fade in from the next
     return m;
 }
@@ -1825,6 +1915,28 @@ void CS_rtgi(uint3 id : SV_DispatchThreadID)
 }
 #endif
 
+// (lane imovd 2026-11-26) lean immediate variants (nr_d3d11.cpp RG_NR_IMLEAN): PS_nr compiled for immediate
+// primitives only (VARIANT has NRV_IM, VS_im's nearf 0 / nearl 1) with the PS_FLAGS bits NR_IMOFF forced to 0, so
+// the texture paths those bits select are compiled away (PF_TME: no texture; PF_BOX, PF_NATTAP / PF_SUBPH,
+// PF_GSLIN, ...).  The arithmetic of the paths kept is the same code; the backend picks a variant only when the
+// draw's flags have none of its NR_IMOFF bits, so the output is the same.
+#if defined(NR_IMOFF)
+#define NR_LEAN_OFF ((uint)(NR_IMOFF))
+#else
+#define NR_LEAN_OFF 0u
+#endif
+#if defined(NR_IMOFF)
+#define NR_IS_IM true
+#define NR_NEARL 1.0
+#define NR_NEARF 0.0
+#else
+#define NR_IS_IM ((VARIANT & NRV_IM) != 0u)
+#define NR_NEARL i.nearl
+#define NR_NEARF i.nearf
+#endif
+#ifdef NR_RTEZ
+[earlydepthstencil]   // (rtperf) $RG_RT_ZPRE's shading pass (depth EQUAL, no write: only the fragment the depth-only pass kept)
+#endif
 PSOut PS_nr(VSOut i)
 {
     PSOut o;
@@ -1832,9 +1944,11 @@ PSOut PS_nr(VSOut i)
     float3 rt_gn = cross(ddx(i.wp), ddy(i.wp));   // (before any discard: derivatives of the whole quad)
     float3 rt_alb = float3(128.0, 128.0, 128.0);    // (rt8) the texel the emissive light multiplies
 #endif
-    if (i.nearl < 0.0) discard;
-    uint fl = PS_FLAGS, at = PS_ATEST;
-    float4 vc = i.nearf > 0.0 ? i.colp : i.col;  // 0..255 (GS units, alpha 0x80 = 1.0)
+#ifndef NR_ZNODISCARD   // (lane zcull) measurement variant PS_nr_zen: no discard at all (not exact)
+    if (NR_NEARL < 0.0) discard;
+#endif
+    uint fl = PS_FLAGS & ~NR_LEAN_OFF, at = PS_ATEST;
+    float4 vc = NR_NEARF > 0.0 ? i.colp : i.col;  // 0..255 (GS units, alpha 0x80 = 1.0)
     float4 c = vc;
     if (fl & PF_TME) {
         float3 stq = i.stq;
@@ -1847,9 +1961,9 @@ PSOut PS_nr(VSOut i)
             if (R[22].w >= 2.0) c.y = i.pos.y;   // UI-scaled 2D: neither
             stq += ddx(i.stq) * (c.x - i.pos.x) + ddy(i.stq) * (c.y - i.pos.y);
         }
-        float2 tuv = (VARIANT & NRV_IM) ? stq.xy / (stq.z != 0.0 ? stq.z : 1e-30)
+        float2 tuv = NR_IS_IM ? stq.xy / (stq.z != 0.0 ? stq.z : 1e-30)
                    : (VARIANT & NRV_REFRACT) ? i.uvs : i.uv;
-        if (VARIANT & NRV_IM) tuv *= R[12].xy;      // GS-normalised -> the sampled texture (a live target: its size)
+        if (NR_IS_IM) tuv *= R[12].xy;      // GS-normalised -> the sampled texture (a live target: its size)
         float4 t;
         if ((fl & PF_FOCLP) && (fl & PF_BOX)) {
             // (ptbugs3) the event focus blur's composite at an internal scale > 1: the frame under it
@@ -2007,7 +2121,9 @@ PSOut PS_nr(VSOut i)
         if (fl & PF_SHUF16) t.a = floor(t.g / 4.0) * 4.0 + (t.a - floor(t.a / 4.0) * 4.0);
 #ifdef NR_RT
         rt_alb = t.rgb;
+#ifndef NR_RTZP
         if (RTR.x > 0.5 && RTR.x < 1.5) t.rgb = nr_rt_refl(i.wp, rt_gn, i.wn, t.rgb, i.pos.xy);   // (rt5) reflections
+#endif
 #endif
         uint tfx = (at >> 16) & 3u;
         bool tcc = (fl & PF_TCC) != 0;
@@ -2026,7 +2142,9 @@ PSOut PS_nr(VSOut i)
         }
     }
 #ifdef NR_RT
+#ifndef NR_RTZP
     if (RTR.x > 1.5) c.rgb = nr_rt_refl_water(i.wp, rt_gn, i.wn, c.rgb, i.pos.xy);   // (rt5) water reflections
+#endif
 #endif
 #ifdef NR_CROV
     bool apass = true;
@@ -2046,10 +2164,16 @@ PSOut PS_nr(VSOut i)
         apass = ok;
 #elif defined(NR_DIRECT)
         if (ok == ((asuint(R[1].x) & DR_FAILPASS) != 0u)) discard;   // (the failing pixels' draw: the test inverted)
-#else
+#elif !defined(NR_ZNODISCARD)
         if (!ok) discard;                    // AFAIL KEEP (the only mode the census sees)
 #endif
     }
+#ifdef NR_RTZP
+    // (rtperf, $RG_RT_ZPRE) a receiver's depth-only pass: the same discards (near plane, alpha test), no colour, no ray
+    o.c0 = 0.0.xxxx;
+    o.c1 = 0.0.xxxx;
+    return o;
+#endif
 #ifdef NR_CROV
     uint rfl = asuint(R[1].x), afail = (rfl >> 8) & 3u;
     if (!apass && afail == 0u) discard;
@@ -2076,7 +2200,7 @@ PSOut PS_nr(VSOut i)
             uint2 xy = (uint2)i.pos.xy;
             // the hardware path's DepthBias -2: two Z units toward "far"
             // (immediate primitives: no bias, like the emulated path they replace)
-            float zf = (VARIANT & NRV_IM) ? i.pos.z : i.pos.z - 2.0 / 4294967296.0;
+            float zf = NR_IS_IM ? i.pos.z : i.pos.z - 2.0 / 4294967296.0;
             float zd = g_zrov[xy];
             bool zok = zfn == 2u ? zf >= zd : zf > zd;
             if (!zok) discard;
@@ -2096,10 +2220,20 @@ PSOut PS_nr(VSOut i)
         uint zfn = PS_ZCTL & 3u;
         float zf = i.pos.z;
         if (zfn >= 2u) {
-            zf = ((VARIANT & NRV_IM) || (PS_ZCTL & 32u)) ? i.pos.z : i.pos.z - 2.0 / 4294967296.0;   // as NR_ZROV
+            zf = (NR_IS_IM || (PS_ZCTL & 32u)) ? i.pos.z : i.pos.z - 2.0 / 4294967296.0;   // as NR_ZROV
             if (zf < 0.0) discard;   // below every stored value (NR_ZROV's test fails); the view would clamp it to 0
         }
         o.zo = zf;
+    }
+#endif
+#ifdef NR_ZEARLY
+    {
+        // NR_ZDSV's discard of a biased value below 0 (R[23].w bit 64: this draw's rasterizer bias is on, the
+        // limit is then the unbiased 2 / 2^32; immediates and Z ALWAYS: never below 0)
+        uint zc = PS_ZCTL;
+#ifndef NR_ZNODISCARD
+        if ((zc & 3u) >= 2u && (zc & 64u) && i.pos.z < 2.0 / 4294967296.0) discard;
+#endif
     }
 #endif
 #ifdef NR_RT
@@ -2121,7 +2255,7 @@ PSOut PS_nr(VSOut i)
     if (fl & PF_FGE) {
         uint fc = PS_FOGCOL;
         float3 fcol = float3(fc & 255u, (fc >> 8) & 255u, (fc >> 16) & 255u);
-        float f = i.nearf > 0.0 ? i.fogp : i.fog;
+        float f = NR_NEARF > 0.0 ? i.fogp : i.fog;
         c.rgb = floor((c.rgb * f + fcol * (255.0 - f)) / 256.0);
     }
 #ifdef NR_CROV
@@ -2183,6 +2317,7 @@ PSOut PS_nr(VSOut i)
         else if (sm == 4u) S = 0.0.xxx;
         else if (sm == 5u) S = c.rgb * 2.0;
         else if (sm == 6u) S = (min(Fg, 1.0) * 255.0).xxx;
+        if (dfl & DR_HIADD) { S = max(c.rgb * Fg - 255.0, 0.0); f1 = 1.0; }
         float da = c.a;
         if ((fl & PF_FBA) && da < 128.0) da += 128.0;
         if (dfl & DR_F16) da = da >= 128.0 ? 128.0 : 0.0;
@@ -2197,5 +2332,24 @@ PSOut PS_nr(VSOut i)
     float a = c.a;
     if ((fl & PF_FBA) && a < 128.0) a += 128.0;   // FBA: stored alpha | 0x80
     o.c0 = float4(c.rgb, a) / 255.0;
+    return o;
+}
+
+// (lane imclear 2026-11-26, $RG_NR_IMCLEAR bit 2) an untextured immediate draw without alpha test, fog or blend:
+// what PS_nr (NR_DIRECT: PS_nr_d) writes for it -- the interpolated vertex colour, FBA, the 16-bit frame's alpha
+// bit -- and nothing else (the depth twin's draws: the rasterizer's depth, as RG_NR_ZCULL bit 1).  nr_imclear_d3d11.inc
+PSOut PS_imfill(VSOut i)
+{
+    PSOut o;
+    float4 c = i.col;
+    float a = c.a;
+    if ((PS_FLAGS & PF_FBA) && a < 128.0) a += 128.0;
+#ifdef NR_DIRECT
+    if (asuint(R[1].x) & DR_F16) a = a >= 128.0 ? 128.0 : 0.0;
+    o.c0 = float4(min(c.rgb, 255.0), a) / 255.0;
+#else
+    o.c0 = float4(c.rgb, a) / 255.0;
+#endif
+    o.c1 = 1.0.xxxx;
     return o;
 }

@@ -16,10 +16,14 @@ Action commands (`31 CMD 50 01 <arg> [60 02 <arg>].. 50 02 70 01`):
   0x0E (B, L)   arm fixed battle B for the event whose map-script label is L (the label routine
                 runs BattleEncounterSetup, native 1534: the event ends in battle B)
   0x05 (N)      play event N (event_param5 #4: [N, 'EVcc-nnnn', '', group, _, label])
-  0x1B (B)      start fixed battle B now (area masters, Mother Type 1-3 debug rows)
+  0x1B (M)      NOT a battle (corrected E1 2026-12-02): ScriptFnMapMarkerSetAddMaybe_3d7870 ->
+                StateBlockMapMarkerSetAddMaybe_3cc170 adds 'next mark' M (rc/param next_mark2 #4 [M,
+                'To the Residential Area', type, sub]; #600 [.., location id, x, y, z]) to the state
+                block's 4-slot destination-marker set that MinimapDrawEntry_325720 draws
+                (StateBlockCollectMapMarkers_3cc390); 0x1C removes (no argument = all).  Its ids
+                (1001, 2001..) only look like fixed-battle ids; the old 'direct start' kind is gone.
 Start kinds printed by `starts`:
   field event   a trigger arms B and plays event N in the field (`scenario.py run event:EVcc-nnnn`)
-  direct        a trigger starts B by 0x1B
   chained       a battle-end trigger (battle == A) plays event N whose map-script label routine
                 calls BattleRebindEncounterMaybe (native 1603, PUSHIMM B): B starts from inside
                 battle A's end (game mode 0xB over 7), never from the field -- no event: start
@@ -43,7 +47,7 @@ _B = rb"(?:\x03(..)|\x23\x05\x98[\x99\x9a](..)\x0b)"            # battle-id expr
 _N = rb"(?:\x03(..)|\x25\x07\x01\x03(..)\x00\x00\x05)"              # number (label / event)
 RX_ARM = re.compile(rb"\x31\x0e\x50\x01" + _B + rb"\x60\x02" + _N + rb"\x50\x02\x70\x01", re.S)
 RX_EVENT = re.compile(rb"\x31\x05\x50\x01" + _N + rb"\x50\x02\x70\x01", re.S)
-RX_START = re.compile(rb"\x31\x1b\x50\x01" + _B + rb"\x50\x02\x70\x01", re.S)
+RX_MARK = re.compile(rb"\x31\x1b\x50\x01" + _B + rb"\x50\x02\x70\x01", re.S)   # next mark M (0x1B; not a battle)
 RX_END = re.compile(rb"\x23\x03\x98\x02\x0b" + _B + rb"\x80\x01", re.S)   # battle == B
 
 
@@ -184,7 +188,7 @@ def label_rebinds():
 
 
 def starts():
-    """{fixed id: [start dict]}: kind field / direct / chained (module docstring)."""
+    """{fixed id: [start dict]}: kind field event / chained (module docstring)."""
     ev = events()
     reb = label_rebinds()
     out = {}
@@ -199,8 +203,6 @@ def starts():
             for e in plays or [k for k, v in sorted(ev.items()) if v[1] == lab][:1] or [None]:
                 out.setdefault(fid, []).append({"kind": "field event", "trigger": n, "event": e,
                                                 "event_name": ev.get(e, ("", ""))[0], "label": lab})
-        for m in RX_START.finditer(act):
-            out.setdefault(_s16(m.group(1), m.group(2)), []).append({"kind": "direct", "trigger": n})
         ends = [_s16(m.group(1), m.group(2)) for m in RX_END.finditer(stream(t, 101))]
         for a in ends:
             for e in plays:
@@ -231,8 +233,6 @@ def describe(s):
         b = event_box(s["event_name"]) if s.get("event_name") else None
         where = f", event box {b['box']} zone {b['zone']} planet {b['planet']}" if b else ""
         return f"field event {s['event_name'] or '?'} (#{s['event']}, label {s['label']}) from trigger #{s['trigger']}{where}"
-    if s["kind"] == "direct":
-        return f"direct start (0x1B) in trigger #{s['trigger']}"
     return (f"chained: end of battle {s['after']} -> trigger #{s['trigger']} plays {s['event_name']} "
             f"(#{s['event']}, label {s['label']} in {s['script']}) -> BattleRebindEncounter")
 

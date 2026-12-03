@@ -175,6 +175,9 @@ static struct {
     int pace_applied;
     FILE *pace_log;            /* $RG_PACE_LOG=path: one TSV row per host second */
     FILE *present_log;         /* $RG_PRESENT_LOG=path: one TSV row per present (tools/native/present_pacing.py) */
+    uint64_t pst_anchor_ns;    /* (lane ijitt) the pacer clock the last anchor was stamped with */
+    FILE *pst_phase, *pst_rt;  /* (lane ijitt) $RG_PRESENT_STATS=prefix: phase starts (game thread) / presents
+                                  (present thread): tools/native/jitter_timeline.py */
     double present_log_t0;
     uint64_t pace_sec, pace_row_ticks, pace_row_presents, pace_row_logic;
     /* gameplay.battle_speed (rg_runtime_set_speed): requested / applied speed, audio stage */
@@ -679,6 +682,10 @@ static void pace_before_field(void)
     nr_ip_tick(R.pace.ticks); /* the phase clock of the frame starts (interpolation weights) */
     if (R.pace.cfg.mode == RG_PACE_HOST) ipw_send_anchor(); /* (the worker's presents: host time in phases) */
 #endif
+    if (R.pst_phase && R.pace.cfg.mode == RG_PACE_HOST)   /* (host time in phases at last_ns = ticks + acc; + ns from it to the anchor's send) */
+        fprintf(R.pst_phase, "%llu\t%llu\t%.6f\t%llu\t%llu\t%llu\n", (unsigned long long)R.pace.last_ns, (unsigned long long)R.pace.ticks,
+                (double)R.pace.acc / (double)RG_PACE_FIELD_U, (unsigned long long)rt_logic_ticks(), (unsigned long long)R.pace.resyncs,
+                (unsigned long long)(R.pst_anchor_ns > R.pace.last_ns ? R.pst_anchor_ns - R.pace.last_ns : 0));
 }
 
 static void pace_log_row(int force)
@@ -1117,11 +1124,28 @@ int rg_runtime_init(const rg_runtime_config *cfg)
             }
             const char *pr = getenv("RG_PRESENT_LOG");
             if (pr && *pr) {
-                R.present_log = fopen(pr, "w");
+                R.present_log = rg_host_log_fopen(pr);   /* (lane rsoak: never blocks on the disk) */
                 if (R.present_log) {
                     R.present_log_t0 = wall_ms();
                     fprintf(R.present_log, "#ms\tkind\tfield\tpresent_ms\twindow_ms\n");
                 }
+            }
+            /* (lane ijitt, measurement) $RG_PRESENT_STATS=prefix: prefix.host.tsv (rg_host_present_stats:
+             * window present / GPU finish / frame statistics / vblanks), prefix.phase.tsv (each phase
+             * start: pacer clock, ticks, owed phases, logic ticks), prefix.rt.tsv (each presented frame:
+             * its tag = the time it was made for, what it shows) */
+            const char *ps = getenv("RG_PRESENT_STATS");
+            if (ps && *ps && R.host) {
+                char pth[1024];
+                snprintf(pth, sizeof pth, "%s.host.tsv", ps);
+                if (rg_host_present_stats(R.host, pth) != 0 && !R.cfg.quiet)
+                    fprintf(stderr, "rg_runtime: RG_PRESENT_STATS: no window statistics (not Direct3D 11?)\n");
+                snprintf(pth, sizeof pth, "%s.phase.tsv", ps);
+                R.pst_phase = rg_host_log_fopen(pth);   /* (lane rsoak) */
+                snprintf(pth, sizeof pth, "%s.rt.tsv", ps);
+                R.pst_rt = rg_host_log_fopen(pth);   /* (lane rsoak) */
+                if (R.pst_phase) fprintf(R.pst_phase, "#ns\tticks\tacc_phases\tlogic\tresyncs\n");
+                if (R.pst_rt) fprintf(R.pst_rt, "#K\ttag_ns\tret_ns\tkind\ttau\tS\talpha\tcode\tframe\tbacklog | O: cf_ticks cf_logic\n");
             }
         }
         step_done(RG_INIT_HOST);
@@ -2196,6 +2220,36 @@ static void audio_pwav(const int16_t *play, uint32_t n)
 
 static void field_note(void);   /* (below: one GS-stream tick per field) */
 
+/* lane trainstn (test only): $RG_TEST_SET = "FIELD:id=value[;FIELD:id=value..]" changes a
+ * setting at that field as the settings menu would (a live change in a scripted run). */
+static void test_set_tick(void)
+{
+    static const char *spec;
+    static int init;
+    static unsigned done;   /* bit k: item k applied (once, at the first field >= FIELD) */
+    if (!init) { init = 1; spec = getenv("RG_TEST_SET"); }
+    if (!spec || !R.cfg.settings)
+        return;
+    int k = -1;
+    for (const char *p = spec; p && *p; ) {
+        k++;
+        const char *e = strchr(p, ';');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char buf[256];
+        if (n < sizeof buf) {
+            memcpy(buf, p, n); buf[n] = 0;
+            char *c = strchr(buf, ':'), *q = c ? strchr(c, '=') : NULL;
+            if (c && q && k < 32 && !(done >> k & 1u) && strtoul(buf, NULL, 10) <= (unsigned long)R.st.fields) {
+                done |= 1u << k;
+                *c = 0; *q = 0;
+                int r = rg_settings_set_string(R.cfg.settings, c + 1, q + 1, RG_SRC_MENU);
+                fprintf(stderr, "rg_runtime: RG_TEST_SET field %s: %s=%s (rc %d)\n", buf, c + 1, q + 1, r);
+            }
+        }
+        p = e ? e + 1 : NULL;
+    }
+}
+
 static void gfx_update(void)
 {
     rg_settings *s = R.cfg.settings;
@@ -2400,6 +2454,9 @@ static struct {
     uint32_t queued, presented;   /* main thread */
     int ip;                       /* the queued request is an interpolated pass (async, kind 3) */
     double tq;                    /* (present log) wall ms the request was queued */
+    uint64_t cf_ticks, cf_logic;  /* (lane ijitt) the queued field compose: phase ticks, logic ticks */
+    struct { uint64_t tag, ticks, logic; } pst[8];   /* (lane ijitt) posted frames by tag */
+    unsigned npst;
     uint64_t tq_ns;               /* pace clock the request was queued (latency estimate) */
 } g_ovp;
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
@@ -2418,7 +2475,10 @@ static void ov_present_worker(void *user, gs_state *gs, const void *data)
     (void)user; (void)gs;
 #endif
     gpu_set_display_regs(R.gpu, q->preg);
+    rg_host_wd_site(1, "ov present_shared");   /* (lane rsoak, $RG_STALL_WD) */
     int rc = gpu_present_shared(R.gpu, GS_READ_FRAME, q->post_on ? &q->post : NULL, &hd, &w, &h);
+    rg_host_wd_site(1, NULL);
+    rg_host_wd_beat(1);
     gpu_set_display_regs(R.gpu, NULL);
     g_ovp.rc = rc;
     g_ovp.handle = hd;
@@ -2432,8 +2492,14 @@ static int ov_nowait(void);
 static void ov_presented_cb(void *arg, uint64_t tag, int rc)
 {
     (void)arg;
-    (void)tag;
     if (rc != 0) return;
+    if (R.pst_rt) {
+        uint64_t ct = 0, cl = 0;
+        for (unsigned i = 0; i < 8; i++)
+            if (g_ovp.pst[i].tag == tag) { ct = g_ovp.pst[i].ticks; cl = g_ovp.pst[i].logic; }
+        fprintf(R.pst_rt, "O\t%llu\t%llu\t%llu\t%llu\n", (unsigned long long)(tag >> 1), (unsigned long long)pace_now(),
+                (unsigned long long)ct, (unsigned long long)cl);
+    }
     if (R.present_log) {
         double t = wall_ms();
         fprintf(R.present_log, "%.3f\t%d\t%llu\t%.3f\t%.3f\n", t - R.present_log_t0, 2, (unsigned long long)R.st.fields, 0.0, 0.0);
@@ -2447,7 +2513,13 @@ static void ov_present_pending(void)
          * only a finished compose, and only when the thread has taken the one before */
         if (__atomic_load_n(&g_ovp.seq, __ATOMIC_ACQUIRE) != g_ovp.queued) return;
         if (g_ovp.rc != 0 || !g_ovp.handle || !g_ovp.w || !g_ovp.h) { g_ovp.presented = g_ovp.queued; return; }
-        if (rg_host_present_post(R.host, g_ovp.handle, g_ovp.w, g_ovp.h, 0) != 0) return;   /* (busy: later) */
+        uint64_t tg = R.pst_rt ? pace_now() << 1 : 0;   /* (lane ijitt: the tag = when it was posted) */
+        if (R.pst_rt) {
+            unsigned k = g_ovp.npst & 7u;
+            g_ovp.pst[k].tag = tg; g_ovp.pst[k].ticks = g_ovp.cf_ticks; g_ovp.pst[k].logic = g_ovp.cf_logic;
+            __atomic_store_n(&g_ovp.npst, g_ovp.npst + 1u, __ATOMIC_RELEASE);
+        }
+        if (rg_host_present_post(R.host, g_ovp.handle, g_ovp.w, g_ovp.h, tg) != 0) return;   /* (busy: later) */
         g_ovp.presented = g_ovp.queued;
         R.st.presents++;
         R.last_present_ms = wall_ms();
@@ -2659,6 +2731,15 @@ static struct {
     double fw_gprev;              /* (rt4) the previous window's game speed (phases advanced / real-time phases) */
     uint64_t floor_snaps, backoff_max;
     uint64_t fw_windows, rt_kups, rt_snaps;   /* (rt4) floor windows measured; slower rate / newest-frame mode for the game's speed */
+    /* (lane ijitt) refresh-locked presents ($RG_INTERP_REFRESH): the display target of the next slot,
+     * the tick -> GPU-finish latency (moving average, decaying peak), counters */
+    uint64_t rf_D, rf_tag;
+    double rf_lat, rf_hi;
+    uint64_t rf_ticks, rf_miss, rf_nolock;
+    uint64_t rt_kept; int rt_given_up;   /* (lane ijitt, $RG_INTERP_RETRIES) fallbacks forgiven (a retry kept 60 s); retries stopped */
+    /* (lane ipass, $RG_INTERP_STEADY) steady rate: wait before a faster rate is tried, the last faster try, counters */
+    uint64_t kd_wait, kd_t, kd_tries, kd_backs, kd_refused, st_kups, bl_t;
+    int st_init;
 } W;
 static void ipw_w_anchor(void *user, const void *data)
 {
@@ -2692,6 +2773,18 @@ static void ipw_presented(void *arg, uint64_t tag, int rc)
     if (l < 0.0) l = 0.0;
     W.lat = W.lat > 0.0 ? W.lat * 0.9 + l * 0.1 : l;
     W.presents++;
+    if (R.pst_rt) {
+        double tau = NAN, S = NAN, al = NAN, age = NAN;
+        int code = -1;
+        uint32_t fr = 0;
+        for (unsigned i = 0; i < 8; i++)
+            if (W.shown[i].tag == tag) {
+                tau = W.shown[i].tau; S = W.shown[i].S; al = W.shown[i].alpha; code = W.shown[i].code; fr = W.shown[i].frame; age = W.shown[i].age;
+                break;
+            }
+        fprintf(R.pst_rt, "W\t%llu\t%llu\t%d\t%.5f\t%.5f\t%.5f\t%d\t%u\t%.4f\n", (unsigned long long)(tag >> 1), (unsigned long long)now,
+                (tag & 1) ? 4 : 5, tau, S, al, code, fr, age);
+    }
     if (R.present_log) {
         /* + what the frame shows (column 5: phases since the newest phase start the worker had
          * seen = its GS backlog; the tick's tau, tau at this present, content time S, alpha,
@@ -2755,8 +2848,29 @@ static double ipw_tick(void *user)
              * presents (144 -> every 2nd slot, 120 -> every slot) */
             int kint = per ? (int)(R.pace.cfg.cap_fps / 66u) : 1;
             double b = ((double)W.a.acc + (double)(now - W.a.ns) * 2304.0) / (double)RG_PACE_FIELD_U;
+            /* (lane ipass 2026-11-26, $RG_INTERP_STEADY=1, default 0; docs/NATIVE-RENDER.md "Interpolated passes at 5x
+             * (ipass)") a steady interpolated rate instead of falling back and retrying: the slowest rate goes down to
+             * cap / 40 Hz (144 -> every 3rd slot, 48 Hz: still above a 30 Hz game's own frame rate; $RG_INTERP_KMAX=n
+             * sets the slowest k); the rate floor judges the slots met at the current rate (cap / k), not the plain
+             * path's 59.94/s, and a miss goes to the next slower rate before newest-frame presents; a faster rate is
+             * tried only when the measured pass -> present time fits it (0.7 of its slot) and the rate has held for
+             * a while (10 s, doubled each time a faster try falls back within 10 s, up to 160 s). */
+            static int steady = -1, kmax_env = 0;
+            if (steady < 0) {
+                const char *e = getenv("RG_INTERP_STEADY"), *km = getenv("RG_INTERP_KMAX");
+                steady = e && e[0] == '1';
+                kmax_env = km && *km ? atoi(km) : 0;
+            }
+            const int stdy = steady && per;
+            if (stdy) kint = kmax_env > 0 ? kmax_env : (int)(R.pace.cfg.cap_fps / 40u);
+            if (stdy && !W.kd_wait) W.kd_wait = 10000000000ull;
             if (kint < 1) kint = 1;
             if (kint > 6) kint = 6;
+            if (stdy && !W.st_init) { W.st_init = 1; W.k = kint; W.k_ns = now; }   /* (steady: start at the slowest rate, go faster when it fits) */
+            /* (lane ipass, measurement) $RG_INTERP_KFIX=k: every k-th slot, always (no rate change, no newest-frame
+             * fallback): the GPU / game cost of a fixed interpolated rate (tools/native/ipass_prof.py jit, gpu_ms) */
+            static int kfix = -1;
+            if (kfix < 0) { const char *e = getenv("RG_INTERP_KFIX"); kfix = e && *e ? atoi(e) : 0; }
             /* back-off (pt1031b): 10 s, doubled when the overload comes back within 10 s of a
              * retry, up to 160 s; back to 10 s after 60 s of kept interpolation */
             static int fl = -1;
@@ -2770,9 +2884,20 @@ static double ipw_tick(void *user)
             }
             if (!W.backoff) W.backoff = bo0;
             W.bl = W.bl * 0.9 + b * 0.1;
+            if (W.bl <= 1.4) W.bl_t = 0;
             int over = 0;   /* 1: backlog at the lowest rate, 2: below the rate floor */
             if (W.snap) {
-                if (now >= W.snap_until) {   /* try interpolation again */
+                /* (lane ijitt, $RG_INTERP_RETRIES=n, default -1 = always): each retry that fails shows ~0.4-1.4 s
+                 * of uneven in-between images (a hold of 20-50 ms going in, a 40-100 ms jump coming out:
+                 * the USER's "back and forth" at internal resolution 5x); after n failed retries in a row
+                 * (a retry kept less than 60 s) the newest-frame presents stay (as the 60 fps cap) until the
+                 * settings change (ipw_off resets) */
+                static int retries = -2;
+                if (retries == -2) { const char *e = getenv("RG_INTERP_RETRIES"); retries = e && *e ? atoi(e) : -1; }
+                if (now >= W.snap_until && retries >= 0 && W.snaps > (uint64_t)retries + W.rt_kept) {
+                    W.snap_until = now + W.backoff;   /* (given up: no more retries) */
+                    W.rt_given_up = 1;
+                } else if (now >= W.snap_until) {   /* try interpolation again */
                     W.snap = 0;
                     W.snap_exit = now;
                     W.k = kint;
@@ -2782,9 +2907,21 @@ static double ipw_tick(void *user)
                     nr_ip_w_nopass(0);
                 }
             } else if (W.bl > 1.4 && now - W.k_ns > 300000000ull) {
-                if (W.k < kint) { W.k++; W.k_ns = now; W.k_up++; W.fw_t0 = 0; }
-                else over = 1;
-            } else if (W.bl < 0.8 && W.k > 1 && now - W.k_ns > 2000000000ull) { W.k--; W.k_ns = now; W.k_down++; W.fw_t0 = 0; }
+                if (W.k < kint) {
+                    if (stdy && W.kd_t && now - W.kd_t < 10000000000ull) { W.kd_wait *= 2; if (W.kd_wait > 160000000000ull) W.kd_wait = 160000000000ull; W.kd_backs++; }
+                    W.k++; W.k_ns = now; W.k_up++; W.fw_t0 = 0;
+                }
+                else if (!stdy) over = 1;
+                else if (!W.bl_t) W.bl_t = now;   /* (steady: at the slowest rate only a backlog that lasts 1 s) */
+                else if (now - W.bl_t > 1000000000ull) over = 1;
+            } else if (W.bl < 0.8 && W.k > 1 && now - W.k_ns > (stdy ? W.kd_wait : 2000000000ull)) {
+                /* (steady) the measured pass -> present time (phases) must fit 0.7 of the faster rate's slot */
+                const double slot_ph = (double)per * (double)(W.k - 1) * 2304.0 / (double)RG_PACE_FIELD_U;
+                if (!stdy || W.lat < 0.7 * slot_ph) {
+                    W.k--; W.k_ns = now; W.k_down++; W.fw_t0 = 0;
+                    if (stdy) { W.kd_t = now; W.kd_tries++; }
+                } else { W.k_ns = now; W.kd_refused++; }
+            }
             /* Rate floor (pt1031b; $RG_INTERP_FLOOR=0 off).  The backlog alone kept interpolation
              * on at 5x after the target-rows change while each pass + present took ~17 ms: 54-56
              * presents/s with uneven steps, worse than the plain path's even one per phase.  Over
@@ -2811,11 +2948,19 @@ static double ipw_tick(void *user)
                         double rt = 60000.0 / 1001.0, g = ph / (sec * rt);
                         double plain = rtfl ? rt : ph / sec, rate = (double)W.fw_n / sec, rel = plain > 1.0 ? rate / plain : 2.0;
                         int bad = rel < 0.92 || W.fw_long >= 2 || (rel < 1.02 && W.fw_prev > 0.0 && W.fw_prev < 1.02);
+                        if (stdy) {   /* (lane ipass) the slots met at this rate; no "faster than one per phase" rule */
+                            const double want = (double)R.pace.cfg.cap_fps / (double)W.k;
+                            bad = rate < 0.92 * want || W.fw_long >= 2;
+                        }
                         int slow = rtfl && (g < 0.90 || (g < 0.97 && W.fw_gprev > 0.0 && W.fw_gprev < 0.97));
                         if (!per || W.notready != W.fw_nr0) bad = 0;   /* (uncapped: every tick posts; only the game's speed) */
                         W.fw_windows++;
                         if (slow && W.k < kint) { W.k++; W.k_ns = now; W.k_up++; W.fw_t0 = 0; W.rt_kups++; }
                         else if (slow) { over = 2; W.rt_snaps++; }
+                        else if (bad && stdy && W.k < kint) {   /* (lane ipass) the next slower rate first */
+                            if (W.kd_t && now - W.kd_t < 10000000000ull) { W.kd_wait *= 2; if (W.kd_wait > 160000000000ull) W.kd_wait = 160000000000ull; W.kd_backs++; }
+                            W.k++; W.k_ns = now; W.k_up++; W.fw_t0 = 0; W.st_kups++;
+                        }
                         else if (bad && (rtfl || plain > 30.0)) over = 2;
                         W.fw_prev = (rtfl || plain > 30.0) ? rel : 0.0;
                         W.fw_gprev = g;
@@ -2823,11 +2968,12 @@ static double ipw_tick(void *user)
                     }
                 }
             }
+            if (kfix > 0) { W.k = kfix; over = 0; }
             if (over) {
                 /* overloaded at the lowest rate / too slow for interpolation to pay: newest-frame
                  * presents for a while (longer each time it comes back soon after a retry) */
                 if (W.snaps && now - W.snap_exit < 10000000000ull) { W.backoff *= 2; if (W.backoff > 16 * bo0) W.backoff = 16 * bo0; }
-                else if (W.snaps && now - W.snap_exit > 60000000000ull) W.backoff = bo0;
+                else if (W.snaps && now - W.snap_exit > 60000000000ull) { W.backoff = bo0; W.rt_kept = W.snaps; }
                 W.snap = 1;
                 W.snaps++;
                 if (over == 2) W.floor_snaps++;
@@ -2864,26 +3010,104 @@ static double ipw_tick(void *user)
             per = 0;
         }
     }
+    /* Refresh-locked presents (lane ijitt 2026-11-26, docs/NATIVE-RENDER.md "Interpolation timing on the
+     * real display"; $RG_INTERP_REFRESH, default 0 = off).  The cap's free-running slot grid (144 Hz
+     * against a 143.86 Hz panel) and the time each frame is made for (the tick's own time) leave the
+     * displayed content time a variable distance from the time the image is really seen.  Here the
+     * slots are the display's vblanks (rg_host_refresh_clock; every k-th with the pass budget): a slot
+     * is made a measured latency (tick -> GPU finish of the window's frame, decaying peak + 1 ms)
+     * before its vblank, for the time its image is scanned out (that vblank + half a refresh).
+     * 1: presented with sync interval 1 (shown exactly at that vblank, no tearing);
+     * 2: immediate (vsync off, tearing), made for the predicted GPU finish instead;
+     * 3: the cap's grid as before, made for the tick time + the measured latency (no lock). */
+    static int rfm = -1;
+    double dshift = 0.0;   /* ns from now to the time this frame will be seen */
+    if (rfm < 0) {
+        const char *e = getenv("RG_INTERP_REFRESH");
+        rfm = e && *e ? atoi(e) : 0;
+        /* (lane iint 2026-11-26, $RG_INTERP_REFRESH_NOVS=1, default 0) no lock with display.vsync on: vsync on + the
+         * lock measured worse than either alone (lane rsoak: 1x step sd 0.83 vs 0.37, repeats 28 vs 7 %) */
+        if (rfm > 0 && R.pace.cfg.vsync) {
+            const char *nv = getenv("RG_INTERP_REFRESH_NOVS");
+            if (nv && nv[0] == '1') {
+                rfm = 0;
+                if (!R.cfg.quiet) fprintf(stderr, "rg_runtime: display.vsync on: interpolated presents not locked to the refresh ($RG_INTERP_REFRESH_NOVS)\n");
+            }
+        }
+        if (rfm > 0) {
+            rg_host_present_stats(R.host, NULL);   /* (the clocks; a $RG_PRESENT_STATS log may be running already) */
+            rg_host_present_set_sync(R.host, rfm == 1 ? 1 : 0);
+            if (!R.cfg.quiet) fprintf(stderr, "rg_runtime: interpolated presents locked to the display refresh (mode %d)\n", rfm);
+        }
+    }
+    if (rfm > 0) {
+        uint64_t lt, lg, lr;
+        if (rg_host_present_last(R.host, &lt, &lg, &lr) == 0 && lt && lt != W.rf_tag && lg > (lt >> 1)) {
+            /* a new present finished: its tick -> GPU finish latency */
+            double l = (double)(lg - (lt >> 1));
+            if (l > 100e6) l = 100e6;
+            W.rf_tag = lt;
+            W.rf_lat = W.rf_lat > 0.0 ? W.rf_lat * 0.9 + l * 0.1 : l;
+            W.rf_hi = W.rf_hi * 0.98;
+            if (l > W.rf_hi) W.rf_hi = l;
+        }
+    }
+    if ((rfm == 1 || rfm == 2) && !W.snap) {
+        uint64_t vb;
+        double tp;
+        if (rg_host_refresh_clock(R.host, &vb, &tp) == 0) {
+            int kk = per && R.pace.cfg.cap_fps ? (int)((double)per * (double)R.pace.cfg.cap_fps / 1e9 + 0.5) : 1;   /* (budget k) */
+            /* L: the tick -> GPU finish latency (moving average); the frame is aimed to finish half a
+             * refresh before its vblank (the display's composition picks the newest finished frame at
+             * each vblank), so a tick up to half a refresh late (the worker in a GS call) still makes it */
+            double L = W.rf_lat > 0.0 ? W.rf_lat : 4e6;
+            if (L > 3.0 * tp) L = 3.0 * tp;
+            if (kk < 1) kk = 1;
+            /* the next display target: the slot after the last one, else the first vblank this tick can still make */
+            double cand = W.rf_D ? (double)W.rf_D + kk * tp : (double)vb + tp;
+            double first = (double)now + L + 300000.0;
+            if (cand < first) {
+                double n = ceil((first - (double)vb) / tp);
+                double c2 = (double)vb + n * tp;
+                if (W.rf_D) W.rf_miss++;
+                cand = c2;
+            }
+            double due = cand - 0.5 * tp - L;
+            if ((double)now + 250000.0 < due) return (due - (double)now) / 1e6;
+            W.rf_D = (uint64_t)cand;
+            W.rf_ticks++;
+            dshift = cand + 0.5 * tp - (double)now;   /* (the time its vblank's scan reaches the middle of the screen) */
+            per = 0;
+            W.next_ns = 0;
+        } else
+            W.rf_nolock++;
+    } else if (rfm == 3)
+        dshift = W.rf_lat > 0.0 ? W.rf_lat : 0.0;
     if (per && W.next_ns && now + 250000u < W.next_ns) return (double)(W.next_ns - now) / 1e6;
     if (W.next_ns && now > W.next_ns) W.late_ms += (double)(now - W.next_ns) / 1e6;
     /* host time in phases now (the pacer's ticks + owed time), and where the image will be on screen */
     double tau = (double)W.a.ticks + ((double)W.a.acc + (double)(now - W.a.ns) * 2304.0) / (double)RG_PACE_FIELD_U;
     if (tau > (double)W.a.ticks + 4.0) tau = (double)W.a.ticks + 4.0;
+    tau += dshift * 2304.0 / (double)RG_PACE_FIELD_U;
     /* $RG_INTERP_LATCOMP=k: the pass is made for tau + k x the measured pass -> present latency;
      * default 0: with 1 the time runs past the newest frame (alpha 1 holds: the smoothness check
      * failed, 14 % repeats), and a constant delay does not change the evenness */
     static double latk = -1.0;
     if (latk < 0.0) { const char *e = getenv("RG_INTERP_LATCOMP"); latk = e && *e ? atof(e) : 0.0; }
+    rg_host_wd_site(1, "ip pass");   /* (lane rsoak, $RG_STALL_WD) */
     int passed = nr_ip_w_present(tau + latk * W.lat);
     void *hd = NULL;
     uint32_t w = 0, h = 0;
     gpu_set_display_regs(R.gpu, W.d.preg);
+    rg_host_wd_site(1, "ip present_shared");
     int rc = gpu_present_shared(R.gpu, GS_READ_FRAME, W.d.post_on ? &W.d.post : NULL, &hd, &w, &h);
+    rg_host_wd_site(1, NULL);
+    rg_host_wd_beat(1);
     gpu_set_display_regs(R.gpu, NULL);
     nr_ip_w_settle();
     W.ticks++;
     W.passes += passed ? 1 : 0;
-    if (R.present_log) {
+    if (R.present_log || R.pst_rt) {
         nr_ip_wlast wl;
         unsigned k = W.nshown++ & 7u;
         nr_ip_w_last(&wl);
@@ -2911,6 +3135,7 @@ static double ipw_tick(void *user)
         double w = ((double)W.sn_last + (double)RG_PACE_FIELD_U / 2304.0 - (double)pace_now()) / 1e6;
         return w > 0.25 ? w : 0.25;
     }
+    if ((rfm == 1 || rfm == 2) && W.rf_D) return 0.5;   /* (refresh-locked: the next slot is computed at the next tick) */
     if (!per) { W.next_ns = 0; return -1.0; }   /* uncapped: the next as soon as this one is presented */
     if (!W.next_ns || now >= W.next_ns + per) W.next_ns = now + per;
     else W.next_ns += per;
@@ -2939,6 +3164,8 @@ static void ipw_update(void)
         nr_q_drain();
         W.have_a = W.have_d = 0;
         W.next_ns = 0;
+        W.rt_kept = W.snaps;   /* (lane ijitt: a new start of interpolation may retry again) */
+        W.rt_given_up = 0;
         W.on = 1;
         nr_q_set_tick(ipw_tick, NULL);
         if (!R.cfg.quiet) fprintf(stderr, "rg_runtime: interpolated presents made by the GS worker, presented on a thread\n");
@@ -2969,6 +3196,14 @@ static void ipw_report(void)
             (unsigned long long)W.k_up, (unsigned long long)W.k_down, (unsigned long long)W.snaps, (unsigned long long)W.snap_presents,
             (unsigned long long)W.floor_snaps, (double)W.backoff_max / 1e9,
             (unsigned long long)W.fw_windows, (unsigned long long)W.rt_kups, (unsigned long long)W.rt_snaps);
+    if (W.rt_given_up) fprintf(stderr, "rg_runtime: interpolation retries stopped after %llu fallbacks ($RG_INTERP_RETRIES)\n", (unsigned long long)W.snaps);
+    if (W.kd_wait)   /* (lane ipass, $RG_INTERP_STEADY) */
+        fprintf(stderr, "rg_runtime: steady interpolated rate: slower for missed slots %llu, faster tries %llu (fell back %llu, refused by the pass time %llu), wait %.0f s\n",
+                (unsigned long long)W.st_kups, (unsigned long long)W.kd_tries, (unsigned long long)W.kd_backs,
+                (unsigned long long)W.kd_refused, (double)W.kd_wait / 1e9);
+    if (W.rf_ticks || W.rf_lat > 0.0)
+        fprintf(stderr, "rg_runtime: refresh-locked presents: %llu slots, %llu missed, %llu without a clock; tick -> GPU finish %.2f ms (peak %.2f)\n",
+                (unsigned long long)W.rf_ticks, (unsigned long long)W.rf_miss, (unsigned long long)W.rf_nolock, W.rf_lat / 1e6, W.rf_hi / 1e6);
 }
 static void ipw_send_anchor(void)
 {
@@ -2977,6 +3212,15 @@ static void ipw_send_anchor(void)
     a.ticks = R.pace.ticks;
     a.acc = R.pace.acc;
     a.ns = pace_now();
+    /* (lane ijitt, $RG_INTERP_ANCHOR=1): acc is the owed time at the pacer's last accumulate (last_ns), not
+     * at this send: stamping the send time puts tau behind by the gap (nr_ip_tick / a full queue in between)
+     * -- the worker's clock then steps back at each anchor.  1: stamp last_ns (exact) */
+    {
+        static int ex = -1;
+        if (ex < 0) { const char *e = getenv("RG_INTERP_ANCHOR"); ex = e && e[0] == '1'; }
+        if (ex && R.pace.last_ns) a.ns = R.pace.last_ns;
+    }
+    if (R.pst_phase) R.pst_anchor_ns = pace_now();   /* (the send time: the gap the exact stamp removes) */
     nr_q_call(ipw_w_anchor, NULL, &a, sizeof a);
 }
 static void ipw_send_disp(void)
@@ -3228,6 +3472,7 @@ static void host_half(void)
     /* display: the PCRTC read-out of what the GS shows now.  The hash
      * always folds the display itself; the presented frame may have gone
      * through the graphics settings' post chain (presentation only). */
+    test_set_tick();
     gfx_update();
     field_note();
 #ifdef RG_HAVE_GPU
@@ -3269,6 +3514,8 @@ static void host_half(void)
         q.post = g_post;
         q.post_on = g_post_on;
         q.seq = ++g_ovp.queued;
+        g_ovp.cf_ticks = R.pace.ticks;
+        g_ovp.cf_logic = rt_logic_ticks();
 #if defined(RG_NATIVE_GS) && RG_NATIVE_GS
         nr_q_call(ov_present_worker, NULL, &q, sizeof q);
 #else
@@ -3380,7 +3627,7 @@ static void host_half(void)
  * worker traffic, GPU target / upload / read-back / flush work and native-renderer first-use
  * work.  Counters written on the GS worker are read racily (diagnostics only; nothing here
  * feeds back into the run).  tools/perf3d/stutter.py joins it with $RG_FIELD_TIMES. */
-#define FST_N 30
+#define FST_N 32
 static void fstats_field(void)
 {
     static double prev[FST_N];
@@ -3455,6 +3702,8 @@ static void fstats_field(void)
 #endif
     v[28] = (double)R.fs_presents;
     v[29] = (double)R.fs_newimg;
+    v[30] = sys.gpu_ms;       /* (lane ftime) GPU engine running time of this process */
+    v[31] = sys.gpu_all_ms;
     if (!have) {
         fprintf(R.field_stats, "# image_base=0x%08x\n", sys.image_base);
         fprintf(R.field_stats, "# field\twall_ms\tfstats_ms\tproc_cpu_ms\tmain_cpu_ms\tpage_faults\tprivate_kb\t"
@@ -3462,7 +3711,7 @@ static void fstats_field(void)
                                "gsq_kb\th2l_kpx\tlazy_mat_kb\tclut_loads\t"
                                "gpu_batches\trt_creates\trt_loads\trt_writebacks\tup_kb\tdown_kb\tdownloads\t"
                                "download_ms\tkick_ms\ttex_decodes\t"
-                               "nr_draws\tnr_tex_decodes\tnr_mesh_uploads\tnr_lazy_decodes\tpresents\tnew_images\tthreads\n");
+                               "nr_draws\tnr_tex_decodes\tnr_mesh_uploads\tnr_lazy_decodes\tpresents\tnew_images\tgpu_ms\tgpu_all_ms\tthreads\n");
         have = 1;
         memcpy(prev, v, sizeof v);
         R.fstats_t0 = now;
@@ -3470,7 +3719,7 @@ static void fstats_field(void)
     fprintf(R.field_stats, "%llu\t%.3f\t%.3f", (unsigned long long)R.st.fields, now - R.fstats_t0, self_ms);
     for (int i = 0; i < FST_N; i++) {
         double d = v[i] - prev[i]; /* every column is a delta (private_kb included) */
-        if (i <= 1 || i == 6 || i == 21 || i == 22)
+        if (i <= 1 || i == 6 || i == 21 || i == 22 || i >= 30)
             fprintf(R.field_stats, "\t%.3f", d);
         else
             fprintf(R.field_stats, "\t%.0f", d);
@@ -3800,6 +4049,13 @@ void rg_runtime_shutdown(void)
         fclose(R.present_log);
         R.present_log = NULL;
     }
+    if (R.pst_phase || R.pst_rt) {
+        rg_host_present_stats_close();
+        if (R.pst_phase) fclose(R.pst_phase);
+        if (R.pst_rt) fclose(R.pst_rt);
+        R.pst_phase = R.pst_rt = NULL;
+    }
+    rg_host_log_wait_all();   /* (lane rsoak: the measurement logs on disk) */
     /* IOP side: flush the cards, eject the disc, drop the hooks into us */
 #if RG_IOP_ORACLE
     if (rg_iop_hle())

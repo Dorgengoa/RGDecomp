@@ -285,10 +285,28 @@ def plan_burst(d: Driver):
     d.log(f"burst {c + 40}..{c + 40 + BURST_VBL} -> {bd.name}")
 
 
+def plan_mapq(d: Driver):
+    """The big map at a forced orientation (2026-11-23, play-test 1122a map seams): retail's
+    AngleToQuadrant_323fd0 is patched to `jr ra; addiu v0, zero, Q` (CARDBOOT_MAPQ, default 1 = 90
+    degrees; the map's angle quantised to quarters), then SELECT at control + 100 opens the map; shots
+    `field` before and `map` after.  Patched before the field starts (the function is first called by
+    the map code), so the recompiler compiles the patched words."""
+    q = int(os.environ.get("CARDBOOT_MAPQ", "1")) & 3
+    d.wait(lambda v, o, m: v > 300, what="game running", timeout=180)
+    d.pine.write32(0x00323FD0, 0x03E00008)            # jr ra
+    d.pine.write32(0x00323FD4, 0x24020000 | q)        # addiu v0, zero, q
+    d.log(f"patched AngleToQuadrant_323fd0 -> {q}")
+    c = boot_to_control(d)
+    d.shot("field", c + 60)
+    d.press("SELECT", c + 100)
+    d.shot("map", c + 220)
+    d.shot("map2", c + 300)
+
+
 BURST_VBL = int(os.environ.get("CARDBOOT_BURST_VBL", "120"))
 
 PLANS = {"listen": plan_listen, "lib": plan_lib, "factory": plan_factory, "loadmenu": plan_loadmenu, "revel": plan_revel,
-         "itemgrid": plan_itemgrid, "burst": plan_burst}
+         "itemgrid": plan_itemgrid, "burst": plan_burst, "mapq": plan_mapq}
 
 
 def _par(v):

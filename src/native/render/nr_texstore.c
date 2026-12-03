@@ -109,8 +109,23 @@ static void xlog(const gs_mem_rect *rc, const uint8_t *d, uint32_t bytes)
 }
 
 /* worker: one upload (header + texels) */
-typedef struct { nr_texref a; int32_t x, y, w, h; uint32_t bytes; } UpHdr;
-static void up_now(const nr_texref *a, int x, int y, int w, int h, const uint8_t *d, uint32_t bytes)
+typedef struct { nr_texref a; int32_t x, y, w, h; uint32_t bytes; uint32_t has_hash; uint64_t hash; } UpHdr;
+/* (lane updedup, $RG_NR_UPDEDUP=1) the upload bytes' content key (XXH3-64, nr_dev.cpp mem_xfer_ex) computed by the
+ * producer on the queue's copy of the bytes right after copying them (in cache then; the AVX2 kernel when the CPU has
+ * it), carried in the header: the worker does not read the bytes for it (they came from memory there: most of the cost) */
+int gpu_upd_fast(void);
+uint64_t gpu_upd_xxh3(const void *p, size_t n);
+void gpu_upd_prehash(const uint8_t *data, uint32_t bytes, uint64_t h);
+static void up_post_hash(uint8_t *payload, uint32_t bytes)
+{
+    UpHdr hd;
+    memcpy(&hd, payload, sizeof hd);
+    if (bytes < sizeof hd || bytes - (uint32_t)sizeof hd != hd.bytes) return;
+    hd.hash = gpu_upd_xxh3(payload + sizeof hd, hd.bytes);
+    hd.has_hash = 1;
+    memcpy(payload, &hd, sizeof hd);
+}
+static void up_now_h(const nr_texref *a, int x, int y, int w, int h, const uint8_t *d, uint32_t bytes, const uint64_t *pre)
 {
     gpu_renderer *gr = nr_gs_device();
     gs_mem_rect rc;
@@ -120,14 +135,20 @@ static void up_now(const nr_texref *a, int x, int y, int w, int h, const uint8_t
     area_rect(&rc, a, x, y, w, h);
     xlog(&rc, d, bytes);
     r = rg_texpatch_xfer(d, bytes);   /* texture patches: replacement bytes of the same size, or NULL */
+    if (pre && !r) gpu_upd_prehash(d, bytes, *pre);   /* (updedup) the hash of exactly these bytes */
     gpu_mem_xfer(gr, &rc, r ? r : d, (uint32_t)w * (uint32_t)h);
+    if (pre) gpu_upd_prehash(NULL, 0, 0);   /* (whatever path the transfer took: never a stale buffer) */
+}
+static void up_now(const nr_texref *a, int x, int y, int w, int h, const uint8_t *d, uint32_t bytes)
+{
+    up_now_h(a, x, y, w, h, d, bytes, NULL);
 }
 static void w_upload(void *user, const void *data)
 {
     UpHdr hd;
     (void)user;
     memcpy(&hd, data, sizeof hd);
-    up_now(&hd.a, hd.x, hd.y, hd.w, hd.h, (const uint8_t *)data + sizeof hd, hd.bytes);
+    up_now_h(&hd.a, hd.x, hd.y, hd.w, hd.h, (const uint8_t *)data + sizeof hd, hd.bytes, hd.has_hash ? &hd.hash : NULL);
 }
 static int up_check(const nr_texref *a, int x, int y, int w, int h)
 {
@@ -138,7 +159,7 @@ static int up_queue(const nr_texref *a, int x, int y, int w, int h, const uint8_
     UpHdr hd;
     memset(&hd, 0, sizeof hd);
     hd.a = *a; hd.x = x; hd.y = y; hd.w = w; hd.h = h; hd.bytes = bytes;
-    nr_q_call2(w_upload, NULL, &hd, sizeof hd, d, bytes);
+    nr_q_call2_post(w_upload, NULL, &hd, sizeof hd, d, bytes, gpu_upd_fast() ? up_post_hash : NULL);
     g_ts.up++;
     g_ts.up_bytes += bytes;
     return 1;

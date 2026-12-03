@@ -40,6 +40,8 @@ static const char *const k_ui_layout[] = { "keep", "stretch" };
 static const char *const k_ui_layout_l[] = { "Keep proportions (anchored)", "Stretch (PS2 on a 16:9 TV)" };
 static const char *const k_menu_pos[] = { "left", "centre" };   /* (menuleft) */
 static const char *const k_menu_pos_l[] = { "Left edge", "Centre" };
+static const char *const k_menu_content[] = { "off", "shift" };   /* (widecenter) */
+static const char *const k_menu_content_l[] = { "With the menu", "Centred beside the menu" };
 /* MSAA is not offered: the renderer decides coverage in the pixel shader
  * (exact triangles, docs/GPU.md), so hardware multisampling would not see
  * the GS edges; supersampling through the internal resolution does */
@@ -75,6 +77,8 @@ static const char *const k_battle_speed[] = { "original", "1.5x", "2x", "3x" };
 static const char *const k_battle_speed_l[] = { "Original (1x)", "1.5x", "2x", "3x" };
 static const char *const k_frog_log[] = { "original", "sorted" };   /* (froglog) */
 static const char *const k_frog_log_l[] = { "Original (US additions last)", "Sorted (additions in place)" };
+static const char *const k_item_sort_tabs[] = { "off", "group", "whole" };   /* (sortmenu) */
+static const char *const k_item_sort_tabs_l[] = { "Packed", "Group per tab", "Keep groups whole" };
 
 #define ORIG RG_SETF_HAS_ORIGINAL
 #define PH RG_SETF_PLACEHOLDER
@@ -170,6 +174,10 @@ static const rg_setting_def k_core[] = {
       .help = "with a wide aspect and Wide-screen UI keep: the full-screen menus (main menu and its screens, shop, save, Galaxy Map) sit at the left edge of the screen with their background continued to the right, or in the centre; help sheets and battle results stay centred. Drawing only. Centre = Original",
       .flags = ORIG, .def_i = 0, .orig_i = 1,
       .enum_names = k_menu_pos, .enum_labels = k_menu_pos_l, .enum_count = N(k_menu_pos) },
+    { .id = "graphics.menu_content", .type = RG_SET_ENUM, .label = "Menu content",
+      .help = "with the menus at the left edge (Menu position): the central content of the item and memory-card screens (and the other screens listed in docs/WIDESCREEN.md) stays beside the menu column, or is centred in the space right of it; the menu column and title stay at the left. Drawing only. With the menu = Original",
+      .flags = ORIG, .def_i = 1, .orig_i = 0,
+      .enum_names = k_menu_content, .enum_labels = k_menu_content_l, .enum_count = N(k_menu_content) },
     { .id = "graphics.menu_margin", .type = RG_SET_INT, .label = "Menu margin",
       .help = "percent of the screen width between the left edge and a menu placed at the left (Menu position), at most centred. Drawing only. 0 = Original",
       .flags = ORIG, .def_i = 0, .orig_i = 0, .min_i = 0, .max_i = 15, .step_i = 1 },
@@ -214,7 +222,7 @@ static const rg_setting_def k_core[] = {
     /* docs/RAYTRACING.md (RT2: shown in the menu, off by default); Vulkan + a ray-query capable
      * device only (x64 builds: the 32-bit NVIDIA driver exposes no ray tracing) */
     { .id = "graphics.raytracing", .type = RG_SET_ENUM, .label = "Ray tracing",
-      .help = "ray-traced sun shadows of the map and the characters (leaves cut out, soft edges, filtered over frames), layered on the baked lighting; faded out indoors; + AO: ambient occlusion too (indoors and at night as well); + reflections: ray-traced reflections on the art's environment-mapped / reflective surfaces (spike). Needs display.backend=vulkan, the 64-bit exe and a ray-tracing GPU, else off. Drawing only. Off = Original",
+      .help = "ray-traced sun shadows of the map and the characters (leaves cut out, soft edges, filtered over frames), layered on the baked lighting; faded out indoors; + AO: ambient occlusion too (indoors and at night as well); + reflections: ray-traced reflections on the art's environment-mapped / reflective surfaces. Bounce light and emissive light are the rows below. Needs Graphics API = Vulkan, the 64-bit exe (play-x64) and a ray-tracing GPU (RTX, RX 6000+, Arc); otherwise it stays off and the status line says why. Restart to apply. Suggested: Shadows + AO at internal resolution 3x or less. Drawing only. Off = Original",
       .flags = RS | ORIG, .def_i = 0, .orig_i = 0,
       .enum_names = k_rt, .enum_labels = k_rt_l, .enum_count = N(k_rt) },
     /* (rt8) docs/RAYTRACING.md "RT8": a sub-option of ray tracing (any value but off) */
@@ -229,7 +237,7 @@ static const rg_setting_def k_core[] = {
       .enum_names = k_rtgi, .enum_labels = k_rtgi_l, .enum_count = N(k_rtgi) },
     /* (rtnext) docs/RAYTRACING.md "RT12": the game's own character shadows with ray tracing on (live) */
     { .id = "graphics.rt_char_shadows", .type = RG_SET_ENUM, .label = "Game's character shadows with ray tracing",
-      .help = "the game's own shadows under the characters while ray tracing is on: replaced = left out where the ray-traced character shadows show (sunlit places), kept indoors and at night; kept = always drawn (two shadows outdoors); dropped = never drawn while ray tracing runs (no character shadow where the ray-traced ones fade out). Nothing changes without ray tracing. Drawing only",
+      .help = "the game's own shadows under the characters while ray tracing is on: replaced = left out where the ray-traced character shadows show (sunlit places), kept indoors and at night; kept = always drawn (two shadows outdoors); dropped = never drawn while ray tracing runs, and indoors the characters keep a ray-traced shadow from the area's key light instead (the map's own ray-traced shadows stay faded there). Nothing changes without ray tracing. Drawing only",
       .flags = ORIG, .def_i = 0, .orig_i = 0,
       .enum_names = k_rtcs, .enum_labels = k_rtcs_l, .enum_count = N(k_rtcs) },
     { .id = "graphics.gamma", .type = RG_SET_FLOAT, .label = "Gamma",
@@ -322,6 +330,20 @@ static const rg_setting_def k_core[] = {
       .help = "order of the Frog Log's combine lists: the US release added weapons with new item numbers, so the game lists their recipes after all the others; sorted puts each one with its weapon tree (the order of the game's item table). Display only: saves and combining are unchanged. Original = the game's order",
       .flags = GP | ORIG, .def_i = 0, .orig_i = 0, .enum_names = k_frog_log, .enum_labels = k_frog_log_l,
       .enum_count = N(k_frog_log) },
+    { .id = "gameplay.dorgenark_insectron", .type = RG_SET_BOOL, .label = "Dorgenark Insectron",
+      .help = "after the Rank D Insectron tournament is won, the crew of the Dorgenark take on Insectron matches: talk to a crew member twice for a challenge (Yes / No), beat them, take rematches; an Insectron table stands in the bar. A port addition, so Original = off; off = the ship's crew talk as on the PS2 (records kept in the save are ignored)",
+      .flags = GP | ORIG, .def_i = 1, .orig_i = 0 },
+    /* (sortmenu 2026-11-23) the item grid's sort menu (R2; docs/SETTINGS.md "Sort items by
+     * category") edits these two; hidden here: the in-game menu is their editor */
+    { .id = "gameplay.item_sort_order", .type = RG_SET_STRING, .label = "Item sort order",
+      .help = "the order of the 16 item groups when the item grid is sorted (R2 -> Sort menu): a comma list of key, consumables, shields, jaster, kisala, zegram, simon, steve, lilika, jupis, deego, others, insectron, revelation, materials, factory; missing groups follow in this default order",
+      .flags = RG_SETF_HIDDEN,
+      .def_s = "key,consumables,shields,jaster,kisala,zegram,simon,steve,lilika,jupis,deego,others,insectron,revelation,materials,factory",
+      .max_len = 255 },
+    { .id = "gameplay.item_sort_tabs", .type = RG_SET_ENUM, .label = "Item sort: tabs",
+      .help = "how a sort of the item grid uses the item tabs: off = groups packed one after another; group = each group starts on its own tab; whole = a group starts on a new tab when it does not fit in the rest of the current one. A mode the inventory does not fit (6 tabs of 40) falls back: group -> whole -> off",
+      .flags = RG_SETF_HIDDEN, .def_i = 0, .enum_names = k_item_sort_tabs, .enum_labels = k_item_sort_tabs_l,
+      .enum_count = N(k_item_sort_tabs) },
     /* (gameplay.skip_seen_movies: removed 2026-11-12, cardwide: the game already skips movies;
      * the id is retired in rg_settings.c, so old settings.ini files load quietly) */
 

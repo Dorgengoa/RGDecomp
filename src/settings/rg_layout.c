@@ -50,6 +50,10 @@ static int g_uon;
 static const void *g_vdx_task;   /* menu 3D: the task whose view packet was shifted last (rg_layout_view_dx) */
 static float g_vdx;
 static int g_wide_now, g_wide_last;   /* a wide-content bracket ran this / the last frame (menu position) */
+static int g_mc_sig_now, g_mc_sig_last;   /* (widecenter) a content screen's widget was drawn this / the last frame */
+static int mc_mode(void);
+static int mc_screen_widget(const char *name);
+static void mc_wnames_frame(int field);
 static int g_detect;
 static int g_screen_fbp, g_screen_known;   /* this frame's draw buffer (FRAME FBP) */          /* wide canvas: watch for full-screen menus even when pillarboxed */
 static unsigned g_cover_now, g_cover_last;   /* menu backgrounds this / the last drawn frame */
@@ -366,6 +370,28 @@ void rg_layout_follow_end(void)
             g_fa_next = follow_anchor(g_follow, g_fu_x0, g_fu_x1, g_fu_y0, g_fu_y1);
     }
     g_follow = NULL;
+}
+/* (bhudwide) HUD pop-up anchors (rg_layout.h rg_layout_hud_begin) */
+static int g_hud;                /* rg_layout_hud_begin depth */
+static int g_pin;                /* the widget being drawn: its pinned anchor, RG_ANCHOR_NONE none */
+void rg_layout_hud_begin(void) { g_hud++; }
+void rg_layout_hud_end(void) { if (g_hud > 0) g_hud--; g_pin = RG_ANCHOR_NONE; }
+int rg_layout_hud_pin(int root_id)
+{
+    switch (root_id) {
+    case 0x5F: case 0x73: return RG_ANCHOR_CENTER;   /* ally suggestion window */
+    case 0x79: return RG_ANCHOR_LEFT;                 /* message log */
+    default: return RG_ANCHOR_NONE;
+    }
+}
+void rg_layout_widget_root(int root_id)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RG_LAYOUT_HUD_PIN");
+        on = !(e && *e == '0');
+    }
+    g_pin = g_hud && on ? rg_layout_hud_pin(root_id) : RG_ANCHOR_NONE;
 }
 void rg_layout_get_stats(rg_layout_stats *st) { *st = g_st; }
 
@@ -713,6 +739,7 @@ typedef struct pkrec {
     int yanchor;              /* UI scale: its Y anchor and its group's scale */
     float u;
     int forced;               /* rg_layout_follow_begin: the followed anchor (filed as is), else 0 */
+    int pin;                  /* (bhudwide) rg_layout_widget_root: the pinned anchor, else 0 */
 } pkrec;
 static pkrec g_pk[MAXPK];
 static int g_npk;
@@ -787,6 +814,10 @@ static void cluster(int first, const void *task)
     for (int i = first; i < g_npk; i++)
         for (int j = first; j < i; j++) {
             pkrec *a = &g_pk[i], *b = &g_pk[j];
+            /* (bhudwide) a pinned HUD pop-up is grouped only with its own kind: the message log
+             * scrolling up against the weapon bar dragged the bar to the centre */
+            if (a->pin != b->pin)
+                continue;
             if (a->x0 <= b->x1 + slack && b->x0 <= a->x1 + slack &&
                 a->y0 <= b->y1 + slack && b->y0 <= a->y1 + slack)
                 par[find(par, i)] = find(par, j);
@@ -874,6 +905,9 @@ void rg_layout_set_frame(float s, int field)
     g_field = field;
     g_wide_last = g_wide_now;
     g_wide_now = 0;
+    g_mc_sig_last = g_mc_sig_now;
+    g_mc_sig_now = 0;
+    mc_wnames_frame(field - 1);
     const char *e = getenv("RG_LAYOUT");
     if (e && *e == '0')
         s = 1.0f;
@@ -1091,6 +1125,84 @@ typedef struct rep_job {
     int side;       /* 0 left, 1 right */
 } rep_job;
 static int g_repeat = -1;
+
+/* (widedlg 2026-11-25) Tile seams.  A frame's border or a panel's fill drawn as a row of identical
+ * abutting tiles (the item grid's bottom border: 30-texel tiles u 30..60; the card screens' empty
+ * file boxes: 64-texel tiles u 192..256) showed a thin dark line at every joint on a squeezed
+ * screen: the renderer's sharp-bilinear X filter for squeezed point-sampled 2D (nr_draw.hlsl
+ * PF_SHARPX) blends a pixel near a sprite's edge with the texel just outside the sprite's UV
+ * range (the tile's other end in the texture, not its neighbour), at every internal resolution
+ * once the joint falls inside an output pixel.  Each tile of such a row has its U range inset by
+ * half a texel at each end (+1/16 at the right: the tap rounds up), so every tap of every pixel
+ * stays inside the tile's own texels: a stretch of one texel over the tile (3 % of a 30-texel
+ * border tile), no joint.  A row = tiles of one size and U range, drawn 1:1, >= 16 texels wide,
+ * abutting, most of the packet's sprites (not a string's repeated glyph: "???", "mm").
+ * Only on a squeezed screen (g_s < 1): 4:3 / Original never get here.
+ * RG_LAYOUT_TILE_INSET=0: as before. */
+static int g_tile_inset = -1;
+static void tile_inset(rg_layout_xref *xs, int n)
+{
+    static rep_spr sp[4096];
+    static uint8_t used[4096];
+    static int mem[4096];
+    const float px = 16.0f;
+    int ns = 0;
+    if (g_tile_inset < 0) {
+        const char *e = getenv("RG_LAYOUT_TILE_INSET");
+        g_tile_inset = !(e && *e == '0');
+    }
+    if (!g_tile_inset || !(g_s < 0.999f))
+        return;
+    for (int j = 0; j + 1 < n && ns < 4096; j++) {
+        rg_layout_xref *a = &xs[j], *b = &xs[j + 1];
+        if (a->kind || b->kind || a->prim != 6 || b->prim != 6 || (a->vix & 1) || b->vix != a->vix + 1)
+            continue;
+        rg_layout_xref *l = XV(a->x) <= XV(b->x) ? a : b, *r = l == a ? b : a;
+        /* a tile is drawn 1:1 (texels = 4:3 screen pixels) and at least 16 texels wide; a glyph is
+         * not (the font's 16-texel cells are drawn 15 px apart: "???" / "mm" stay as they were) */
+        if (TCK_UV(l->tck) && TCK_UV(r->tck) && XV(r->x) > XV(l->x) && tc_get(r) - tc_get(l) >= 16.0f &&
+            fabsf((XV(r->x) - XV(l->x)) / 16.0f - (tc_get(r) - tc_get(l))) < 0.5f) {
+            float ya = XV(a->y), yb = XV(b->y);
+            sp[ns++] = (rep_spr){ j, XV(l->x), XV(r->x), ya < yb ? ya : yb, ya < yb ? yb : ya, tc_get(l), tc_get(r) };
+        }
+        j++;
+    }
+    memset(used, 0, (size_t)ns);
+    int nfix = 0;
+    for (int i = 0; i < ns; i++) {
+        if (used[i])
+            continue;
+        int nm = 0;
+        for (int k = i; k < ns; k++)
+            if (!used[k] && fabsf(sp[k].y0 - sp[i].y0) <= px && fabsf(sp[k].y1 - sp[i].y1) <= px &&
+                fabsf((sp[k].xr - sp[k].xl) - (sp[i].xr - sp[i].xl)) <= px &&
+                fabsf(sp[k].ul - sp[i].ul) < 0.5f && fabsf(sp[k].ur - sp[i].ur) < 0.5f) {
+                used[k] = 1;
+                mem[nm++] = k;
+            }
+        if (nm < 2 || 2 * nm < ns)               /* most of the packet: not a string's "mm" */
+            continue;
+        /* at least one joint: a tile whose left edge is another's right edge */
+        int joint = 0;
+        for (int p = 0; p < nm && !joint; p++)
+            for (int q = 0; q < nm && !joint; q++)
+                joint = p != q && fabsf(sp[mem[p]].xl - sp[mem[q]].xr) <= px;
+        if (!joint)
+            continue;
+        if (g_log)
+            fprintf(g_log, "  tile row: %d of %d sprites, u %g..%g, w %g h %g psm %d tbp %d\n", nm, ns, sp[i].ul, sp[i].ur,
+                    (sp[i].xr - sp[i].xl) / 16.0f, (sp[i].y1 - sp[i].y0) / 16.0f, g_scan_psm, g_scan_tbp);
+        for (int p = 0; p < nm; p++) {
+            rg_layout_xref *a = &xs[sp[mem[p]].j], *b = &xs[sp[mem[p]].j + 1];
+            rg_layout_xref *l = XV(a->x) <= XV(b->x) ? a : b, *r = l == a ? b : a;
+            tc_set(l, sp[mem[p]].ul + 0.5f);
+            tc_set(r, sp[mem[p]].ur - 0.5625f);
+            nfix++;
+        }
+    }
+    if (nfix && g_log)
+        fprintf(g_log, "  tile inset: %d tiles\n", nfix);
+}
 
 static int rep_find(rg_layout_xref *xs, int n, float L, float w, uint8_t *rep, rep_job *jobs, int maxjobs)
 {
@@ -1379,6 +1491,301 @@ static float menu_off(int m, float margin, float w, float s)
     return off;
 }
 
+/* Menu content placement (lane widecenter 2026-11-23, EXPERIMENT; USER: with the menus at the
+ * left, the "central" content of some screens -- the item grid, the memory-card slot / file
+ * lists -- hugs the menu column and leaves the right of the canvas empty).  With the menu block
+ * at the left (menu_position left / margin), a stage 3 menu piece classified as CONTENT
+ * (mc_class: reaching right of the menu column -- the frame pillar, x 5..61 of the 4:3 screen --
+ * and below the header row -- title tab, currency box, top bar: bottom y > 50) is placed by
+ * mc_map instead: centred in the canvas right of the column.  The column, the header row and
+ * the backdrop (background tiles, strips) stay where the left position puts them.
+ * $RG_MENU_CONTENT: 0 / unset = off (as before); 1 = shift (content keeps its proportions,
+ * centred in the free space: at 16:9 = where menu_position centre puts it); 2 = shift + mild
+ * stretch (content widened by sqrt(1/s), halfway (geometric) between 4:3 and stretched, at most
+ * filling the free space); 3 = stretch to fill the free space.
+ * Wide pieces reaching into the column (x0 more than 8 px left of the column's edge, wider
+ * than 64 px) keep their left edge and stretch to the content's right edge (class 2). */
+static int g_wide;     /* (widecenter) forward: the wide-content bracket, below */
+#define MC_XB 61.5f   /* the menu column's right edge (the frame pillar's, 4:3 screen px) */
+#define MC_YH 50.0f   /* the header row's bottom (4:3 frame rows) */
+#define MC_XH 240.0f  /* the header row's info box starts right of this */
+#define MC_XC 100.0f  /* the column's top corner (frame arc from x 0 / 5, portrait 48..90) ... */
+#define MC_YC 80.0f   /* ... down to row 79 */
+static int g_mc_env = -2;
+static int g_popup_top;   /* rg_layout_popup_top */
+void rg_layout_popup_top(int y) { g_popup_top = y; }
+static int g_mc_set;  /* graphics.menu_content (rg_layout_set_menu_content) */
+void rg_layout_set_menu_content(int mode) { g_mc_set = mode < 0 ? 0 : mode > 3 ? 3 : mode; }
+static int g_mc;      /* the piece being mapped: 0 menu block, 1 content, 2 content right of MC_XB */
+static int g_mc_pk;   /* this packet may hold content (not a backdrop reaching into the column) */
+static char g_wname[17];   /* the widget being drawn (UiDrawWidgets_291910 override), "" none */
+static int g_wx;           /* its origin x (4:3 screen px) */
+static int g_wy;           /* its origin y */
+/* (widedlg 2026-11-25) one window = one class.  mc_class decided per piece, so a window reaching
+ * from the column into the content (Toady's / a shopkeeper's speech bubble, the Insector trap
+ * dialogue) split: its left cap stayed, its middle stretched, its right cap moved, and of its
+ * text the glyphs left of x 61.5 stayed ("N" ... "eed anythin' else?"); the card screens' hand
+ * cursor (Pty_06, x 26..59 bobbing) jumped between the column and the content as it crossed
+ * x 61.5; the card screens' "Checking the memory card" window kept its left border at the
+ * column and stretched (its text clipped).  Below the header row, an OBJECT that starts right of
+ * the screen's edge pieces (x0 >= MC_OX) and reaches past the column's edge moves whole:
+ *  - a widget: its sprites' extent (rg_layout_widget_extent, from the UiDrawWidgets override; its
+ *    text pass looks the extent up by name and origin), also a widget wholly right of the column
+ *    (the column's top-corner rule no longer splits it), but not one inside that corner (the
+ *    portrait circle 48..90); a widget's own long string is not a backdrop packet;
+ *  - outside widgets: a packet (a string, a line list, a quad) straddling the column's edge;
+ *  - the hand cursor Pty_06 always.
+ * Sliding windows (x0 < 0, menu transitions) keep the per-piece rules.  $RG_MC_OBJ=0: as before.
+ * Census: $RG_MC_CLOG=1 + tools/wide/mcsplit.py / mcdiff.py. */
+#define MC_OX 16.0f
+static float g_mc_pkx0, g_mc_pkx1;   /* the packet's extent (4:3 screen px) */
+static int g_mc_pkn;                 /* its vertex count (-1 = not a vertex list) */
+static int g_wext_ok;                /* the widget's extent is known */
+static float g_wext0, g_wext1;
+#define MC_WEXT 32
+static struct { char name[17]; int x, y; float x0, x1; } g_wext_tab[MC_WEXT];
+static int g_wext_n;
+static int g_mc_obj = -1;
+static int g_mc_clog = -1;           /* $RG_MC_CLOG=1: an "mc:" line per classified piece (census) */
+static int g_wserial;
+/* $RG_MC_WNAMES=FILE (census): per frame, the field and the distinct widget texture names drawn */
+static FILE *g_wn_f;
+static int g_wn_init, g_wn_n;
+static char g_wn[64][17];
+static void mc_wnames_add(const char *n)
+{
+    if (!g_wn_init) {
+        g_wn_init = 1;
+        const char *e = getenv("RG_MC_WNAMES");   /* a directory: <dir>/<input script name>.wn.txt */
+#ifdef _WIN32
+        const char *cl = GetCommandLineA(), *in = cl ? strstr(cl, "--input ") : NULL;
+#else
+        const char *in = NULL;   /* census aid (RG_MC_WNAMES): Windows only */
+#endif
+        if (e && *e && in) {
+            char nm[260] = {0}, path[600];
+            in += 8;
+            if (*in == '"') in++;
+            int k = 0;
+            for (; in[k] && in[k] != ' ' && in[k] != '"' && k < 259; k++) nm[k] = in[k];
+            nm[k] = 0;
+            const char *b = nm;
+            for (const char *q = nm; *q; q++)
+                if (*q == '/' || *q == '\\') b = q + 1;
+            snprintf(path, sizeof path, "%s/%s.wn.txt", e, b);
+            g_wn_f = fopen(path, "w");
+        }
+    }
+    if (!g_wn_f || !n[0])
+        return;
+    for (int i = 0; i < g_wn_n; i++)
+        if (!strcmp(g_wn[i], n))
+            return;
+    if (g_wn_n < 64)
+        memcpy(g_wn[g_wn_n++], n, 17);
+}
+static void mc_wnames_frame(int field)
+{
+    if (!g_wn_f)
+        return;
+    fprintf(g_wn_f, "%d", field);
+    for (int i = 0; i < g_wn_n; i++)
+        fprintf(g_wn_f, " %s", g_wn[i]);
+    fputc('\n', g_wn_f);
+    fflush(g_wn_f);
+    g_wn_n = 0;
+}
+void rg_layout_widget_begin(const void *ctx, const void *name, int x, int y)
+{
+    memcpy(g_wname, name, 16);
+    g_wname[16] = 0;
+    g_wx = x;
+    g_wy = y;
+    g_wserial++;
+    g_wext_ok = 0;   /* the text pass: the extent its sprite pass recorded this frame */
+    for (int i = 0; i < g_wext_n; i++)
+        if (g_wext_tab[i].x == x && g_wext_tab[i].y == y && !strcmp(g_wext_tab[i].name, g_wname)) {
+            g_wext_ok = 1;
+            g_wext0 = g_wext_tab[i].x0;
+            g_wext1 = g_wext_tab[i].x1;
+        }
+    if (mc_mode() > 0 && mc_screen_widget(g_wname))
+        g_mc_sig_now |= 1;
+
+    static int wl = -1;
+    if (wl < 0) {
+        const char *e = getenv("RG_MC_WLOG");
+        wl = e && *e == '1';
+    }
+    if (wl && g_log)
+        fprintf(g_log, "  widget: %p %s at %d,%d\n", ctx, g_wname, x, y);
+    mc_wnames_add(g_wname);
+}
+void rg_layout_widget_end(void) { g_wname[0] = 0; g_wext_ok = 0; g_pin = RG_ANCHOR_NONE; }
+/* (widedlg) the widget's sprites span x0..x1 (4:3 screen px), called inside its bracket */
+void rg_layout_widget_extent(float x0, float x1)
+{
+    if (!g_wname[0] || !(x1 > x0))
+        return;
+    g_wext_ok = 1;
+    g_wext0 = x0;
+    g_wext1 = x1;
+    int i = 0;
+    for (; i < g_wext_n; i++)
+        if (g_wext_tab[i].x == g_wx && g_wext_tab[i].y == g_wy && !strcmp(g_wext_tab[i].name, g_wname))
+            break;
+    if (i == g_wext_n) {
+        if (g_wext_n == MC_WEXT)
+            i = (g_wserial & 0x7fffffff) % MC_WEXT;   /* full: overwrite one */
+        else
+            g_wext_n++;
+    }
+    memcpy(g_wext_tab[i].name, g_wname, 17);
+    g_wext_tab[i].x = g_wx;
+    g_wext_tab[i].y = g_wy;
+    g_wext_tab[i].x0 = x0;
+    g_wext_tab[i].x1 = x1;
+}
+static int mc_obj_on(void)
+{
+    if (g_mc_obj < 0) {
+        const char *e = getenv("RG_MC_OBJ");
+        g_mc_obj = !(e && *e == '0');
+    }
+    return g_mc_obj;
+}
+/* (widedlg) the column's own command rows (the shop's Buy / Sell, Shop_01 / Shop_05a, also sliding
+ * in from x < 0): a Shop_01 widget that starts inside the column and ends left of the header's
+ * info box, and the rows' labels (Shop_05a), stay with the column whole at their 4:3 shape (the rows
+ * were class 2, stretched towards the content, and the labels moved right) */
+static int mc_colrow(void)
+{
+    if (!mc_obj_on() || !g_wname[0] || !g_wext_ok || !(g_wext1 <= MC_XH))
+        return 0;
+    if (!strcmp(g_wname, "Shop_05a"))       /* the rows' labels (Buy / Sell): only there */
+        return 1;
+    return !strcmp(g_wname, "Shop_01") && g_wext0 < MC_XB;   /* the rows (the texture also has the frame) */
+}
+/* (widedlg) the piece belongs to an object that reaches from inside the column past its edge */
+static int mc_object(float x0, float y1)
+{
+    if (!mc_obj_on())
+        return 0;
+    if (!strcmp(g_wname, "Pty_06") && x0 >= MC_OX)   /* the hand cursor */
+        return 1;
+    if (g_wname[0] && g_wext_ok)   /* not the column's portrait / arc (a widget inside its top corner) */
+        return g_wext0 >= MC_OX && g_wext1 > MC_XB && !(g_wext1 <= MC_XC && y1 <= MC_YC);
+    return g_mc_pkn > 0 && g_mc_pkx0 >= MC_OX && g_mc_pkx0 < MC_XB && g_mc_pkx1 > MC_XB;
+}
+static int mc_mode(void)
+{
+    if (g_mc_env == -2) {
+        const char *e = getenv("RG_MENU_CONTENT");
+        g_mc_env = e && *e >= '0' && *e <= '3' ? *e - '0' : -1;
+    }
+    return g_mc_env >= 0 ? g_mc_env : g_mc_set;
+}
+/* Per screen: only screens with "central" content.  A screen is recognised by a widget it
+ * draws (the texture name UiDrawWidgets_291910 looks the widget's sprites up by): Itm_05 = the
+ * item grid's frame (Items and its context / target / Item Storage / Insector screens, Shop,
+ * equipment comparison), TP_save02 = the memory-card slot / file panels (title load screens,
+ * in-game save), Pty_01 = the party panel (Allies, Equipment, Strategy, Revelation's ability
+ * list; the Revelation board is wide content and never moves), BR_01a = the Battle Recorder
+ * (and its mob preview) and Exchange Points; and the
+ * screen must draw the menu column's pillar (a menu sprite x 0..8 -> 40..64 of the 4:3
+ * screen, >= 200 rows tall; not the Insectron team select, whose TP_save02 list has no
+ * column beside it).  The
+ * gate holds for the frame after the last one that drew such a widget (the column, drawn
+ * first, never moves; content drawn before the widget in a screen's first frame is placed as
+ * before for that one frame).  $RG_MENU_CONTENT_SCREENS: a comma list of texture names
+ * instead (default MC_SCREENS), "*" = every menu screen (geometry only). */
+#define MC_SCREENS "Itm_05,TP_save02,Pty_01,BR_01a"
+static char g_mc_scr[512];
+static int g_mc_scr_init;
+static void mc_screens_init(void)
+{
+    if (g_mc_scr_init)
+        return;
+    g_mc_scr_init = 1;
+    const char *e = getenv("RG_MENU_CONTENT_SCREENS");
+    snprintf(g_mc_scr, sizeof g_mc_scr, ",%s,", e && *e ? e : MC_SCREENS);
+}
+static int mc_all_screens(void)
+{
+    mc_screens_init();
+    return strcmp(g_mc_scr, ",*,") == 0;
+}
+static int mc_screen_widget(const char *name)
+{
+    char k[24];
+    mc_screens_init();
+    if (!name[0])
+        return 0;
+    snprintf(k, sizeof k, ",%s,", name);
+    return strstr(g_mc_scr, k) != NULL;
+}
+static int mc_on(int m)
+{
+    return (m == 1 || m == 2) && !g_menu_ctr && mc_mode() > 0 && g_s < 0.999f &&
+           !(g_wide || g_wide_now || g_wide_last) && (mc_all_screens() || ((g_mc_sig_now | g_mc_sig_last) & 7) == 3);
+}
+static int mc_class1(float x0, float x1, float y0, float y1);
+/* x0..x1 / y0..y1 in 4:3 screen pixels (0..512, 0..448) */
+static int mc_class(float x0, float x1, float y0, float y1)
+{
+    float margin;
+    /* (widedlg) a backdrop packet stays whole -- unless it is a window's (a widget's) own string */
+    if (!mc_on(mleft_mode(&margin)) || (!g_mc_pk && !(g_wname[0] && g_wext_ok)))
+        return 0;
+    int c = mc_colrow() ? 0 : !g_mc_pk ? (y1 > MC_YH && mc_object(x0, y1)) : mc_class1(x0, x1, y0, y1);
+    if (g_mc_clog < 0) {
+        const char *e = getenv("RG_MC_CLOG");
+        g_mc_clog = e && *e == '1';
+    }
+    if (g_mc_clog && g_log)
+        fprintf(g_log, "  mc: %d %.1f %.1f %.1f %.1f w=%s#%d pk=%.1f..%.1f/%d ext=%.1f..%.1f\n", c, x0, x1, y0, y1,
+                g_wname[0] ? g_wname : "-", g_wname[0] ? g_wserial : 0, g_mc_pkx0, g_mc_pkx1, g_mc_pkn,
+                g_wext_ok ? g_wext0 : -1.0f, g_wext_ok ? g_wext1 : -1.0f);
+    return c;
+}
+static int mc_class1(float x0, float x1, float y0, float y1)
+{
+    /* (widedlg) a window / string / cursor reaching into the column moves whole (below the header) */
+    if (y1 > MC_YH && mc_object(x0, y1))
+        return 1;
+    if (x1 <= MC_XB)
+        return 0;
+    /* the header row: only its info box at the right (money / item / storage counts, the
+     * equipment comparison's character box) goes with the content; the top bar (rows -1..24),
+     * the title tab and the frame's corner stay */
+    if (y1 <= MC_YH && !(g_wname[0] && g_wx >= MC_XH && y0 >= 10.0f))
+        return 0;
+    /* the column's top corner: frame arc, portrait circle -- not a popup window's pieces
+     * (Itm_01: the item sort menu, merge 2026-11-23, reaches up to row 44 at x 56; its first
+     * row was split, the part left of x 100 staying behind) */
+    if (y1 <= MC_YC && x0 < MC_XC && strcmp(g_wname, "Itm_01") != 0 && !(g_popup_top > 0 && y0 >= (float)g_popup_top))
+        return 0;
+    return x0 < MC_XB - 8.0f && x1 - x0 > 64.0f ? 2 : 1;
+}
+static float mc_map(float x, float v, float left, float w, float s, int m, float margin)
+{
+    float xb = left + MC_XB * w / 512.0f;
+    if (g_mc == 2 && x < xb)
+        return v;
+    float base = left + menu_off(m, margin, w, s) + (xb - left) * s;   /* the column's edge on the canvas */
+    float fre = left + w - base;                                        /* the canvas right of it */
+    float cw = (left + w - xb) * s;                                     /* the content as laid out now */
+    float fill = cw > 0.0f ? fre / cw : 1.0f, k = 1.0f;
+    if (mc_mode() == 2) {
+        k = sqrtf(1.0f / s);
+        if (k > fill) k = fill;
+    } else if (mc_mode() == 3) {
+        k = fill;
+    }
+    if (k < 1.0f) k = 1.0f;
+    return base + 0.5f * (fre - cw * k) + (x - xb) * s * k;
+}
+
 /* a menu piece's X (bg: a background tile, which mode 3 leaves centred) */
 static float menu_map(float x, float left, float w, float s, int bg)
 {
@@ -1386,7 +1793,8 @@ static float menu_map(float x, float left, float w, float s, int bg)
     int m = mleft_mode(&margin);
     if (m == 0 || g_menu_ctr || (m == 3 && bg))
         return rg_layout_map(x, RG_ANCHOR_CENTER, left, w, s);
-    return left + menu_off(m, margin, w, s) + (x - left) * s;
+    float v = left + menu_off(m, margin, w, s) + (x - left) * s;
+    return g_mc ? mc_map(x, v, left, w, s, m, margin) : v;
 }
 
 /* 3D drawn by a menu task (lane froglog 2026-11-11; docs/WIDESCREEN.md "Menu 3D models").
@@ -1416,7 +1824,13 @@ float rg_layout_menu_view_x(float ox)
     const float left = 2048.0f - 256.0f, w = 512.0f;
     if (m == 0)
         return ox;                       /* centre: the stage 3 layout (Original), unchanged */
-    return left + menu_off(m, margin, w, g_s) + (ox - left) * g_s;   /* = menu_map */
+    float v = left + menu_off(m, margin, w, g_s) + (ox - left) * g_s;   /* = menu_map */
+    if (mc_on(m)) {                      /* (widecenter) a menu's models go with the content */
+        g_mc = 1;
+        v = mc_map(ox, v, left, w, g_s, m, margin);
+        g_mc = 0;
+    }
+    return v;
 }
 
 /* the shift the current menu task's last view packet got (0 none): the offscreen composite
@@ -1512,6 +1926,8 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
     g_strip_L = L;
     g_strip_R = R;
     int nrj = 0;
+    if (!bg)
+        tile_inset(xs, n);                       /* (widedlg) no joint lines in tile rows */
     if (!bg && n <= 8192) {
         memset(rep, 0, (size_t)n);
         nrj = rep_find(xs, n, L, w, rep, rj, 8);
@@ -1521,6 +1937,18 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
         if (a->kind || b->kind || a->prim != 6 || b->prim != 6 || (a->vix & 1) || b->vix != a->vix + 1)
             continue;
         done[j] = done[j + 1] = 1;
+        {   /* (widecenter) content or menu block: by the sprite's rectangle */
+            float cx0 = XV(a->x) < XV(b->x) ? XV(a->x) : XV(b->x), cx1 = XV(a->x) < XV(b->x) ? XV(b->x) : XV(a->x);
+            float cy0 = XV(a->y) < XV(b->y) ? XV(a->y) : XV(b->y), cy1 = XV(a->y) < XV(b->y) ? XV(b->y) : XV(a->y);
+            g_mc = mc_class((cx0 - L) * 512.0f / w, (cx1 - L) * 512.0f / w, (cy0 - top) / 16.0f, (cy1 - top) / 16.0f);
+            float px0 = (cx0 - L) * 512.0f / w, px1 = (cx1 - L) * 512.0f / w;
+            if (px0 <= 8.0f && px1 >= 40.0f && px1 <= 64.0f && (cy1 - cy0) / 16.0f >= 200.0f)
+                g_mc_sig_now |= 2;                   /* the menu column's pillar */
+            if (fabsf(px1 - px0 - 270.0f) <= 6.0f && fabsf((cy1 - cy0) / 16.0f - 270.0f) <= 6.0f) {
+                g_mc_sig_now |= 4;                   /* the main menu's portrait circle: not a content screen */
+                g_mc = 0;
+            }
+        }
         if (nrj && rep[j]) {                         /* a tile of a repeated frame strip: whole */
             set_x(a, menu_map(XV(a->x), left, w, g_s, 0));
             set_x(b, menu_map(XV(b->x), left, w, g_s, 0));
@@ -1534,6 +1962,8 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
         float sy0 = ya < yb ? ya : yb, sy1 = ya < yb ? yb : ya;
         /* a background tile: at least an eighth of the screen each way */
         int sbg = bg && xr - xl >= 0.125f * w && sy1 - sy0 >= 0.125f * (bot - top);
+        if (sbg && ((xl - L) * 512.0f / w < MC_XB || xr > R + px))
+            g_mc = 0;                                /* (widecenter) the backdrop (from the column / past the screen) stays */
         float ml = menu_map(xl, left, w, g_s, sbg);
         float mr = menu_map(xr, left, w, g_s, sbg);
         int tck1 = TCK_UV(l->tck) && TCK_UV(r->tck);
@@ -1655,6 +2085,7 @@ static void menu_sprites(void *pkt, rg_layout_xref *xs, int n, float left, float
             sj[nst++] = (strip_job){ a, l, r, ml, mr, uin, uout, vy0, vy1, pcap, side };
         }
     }
+    g_mc = 0;
     if (nrj) {
         int kr = rep_emit(xs, rj, nrj, L, R, val, reg);
         int okr = kr > 0 && append_ad(pkt, val, reg, kr);
@@ -1786,6 +2217,10 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
      * anchors) of the same task's other packets (the opening's sparkles) frame to frame */
     if (g_follow)
         ck = mix(ck, 0x666F6C6Cu);
+    /* (bhudwide) and a pinned HUD pop-up's packets: the suggestion window opening shifted the
+     * identities of the HUD's later packets */
+    if (g_pin > RG_ANCHOR_NONE && !g_follow)
+        ck = mix(ck, 0x70696E00u + (uint32_t)g_pin);
     uint32_t key = mix(ck, ordinal(ck ? ck : 1));
     if (!key)
         key = 1;
@@ -1945,6 +2380,11 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
             anchor = forced;
             g_st.followed++;
         }
+        int pin = !g_follow && g_pin > RG_ANCHOR_NONE ? g_pin : RG_ANCHOR_NONE;
+        if (pin > RG_ANCHOR_NONE) {
+            anchor = forced = pin;           /* (bhudwide) a HUD pop-up: its fixed anchor */
+            g_st.pinned++;
+        }
         from_prev = anchor >= 0;
         if (anchor < 0) {
             /* a packet new this frame (no anchor filed under its identity): the anchor of a
@@ -1956,7 +2396,7 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
             for (int i = g_npk - 1; i >= first && anchor < 0 && !g_elem; i--) {
                 const pkrec *b = &g_pk[i];
                 if (ex0 <= b->x1 + slack && b->x0 <= ex1 + slack && y0 <= b->y1 + slack && b->y0 <= y1 + slack &&
-                    b->anchor > RG_ANCHOR_NONE) {
+                    b->anchor > RG_ANCHOR_NONE && b->pin == RG_ANCHOR_NONE) {
                     anchor = b->anchor;
                     yanchor = b->yanchor;
                     ue = b->u;
@@ -1989,6 +2429,7 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
             k->yanchor = yanchor;
             k->u = ue;
             k->forced = forced > RG_ANCHOR_NONE ? forced : 0;
+            k->pin = pin;
         }
     }
     float u0 = 1e30f, u1 = -1e30f;   /* texture coordinate range (U texels / S) */
@@ -2003,7 +2444,7 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
                 (unsigned long)(task ? task - image_base() : 0), (unsigned long)((uintptr_t)caller - image_base()),
                 (x0 - left) / 16.0f, (x1 - left) / 16.0f, y0 / 16.0f, y1 / 16.0f, nv, g_scan_psm, g_scan_fbp, g_scan_fbw,
                 why ? why : aname(anchor), menu ? " (menu)" : why || from_prev ? "" : " (own)", g_scan_tbp,
-                u0 < 1e29f ? u0 : -1.0f, u0 < 1e29f ? u1 : -1.0f, g_elem && !why ? " elem" : g_follow && !why ? " follow" : "");
+                u0 < 1e29f ? u0 : -1.0f, u0 < 1e29f ? u1 : -1.0f, g_elem && !why ? " elem" : g_follow && !why ? " follow" : g_pin > RG_ANCHOR_NONE && !why ? " pin" : "");
     if (g_about && why && why[0] == 'a') {
         /* world-anchored text: about its own projected point (no grouping, no scissor) */
         float a = g_about_px ? left + 16.0f * g_about_x : g_about_x;
@@ -2045,6 +2486,12 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
     static uint8_t done[sizeof xs / sizeof xs[0]];
     memset(done, 0, (size_t)n);
     g_pk_task = (uintptr_t)caller;   /* strips: per drawing function */
+    /* (widecenter) a packet at least 0.4 of the screen wide that reaches into the menu column is
+     * a backdrop (scrolling card background, a window behind the screen): it stays whole */
+    g_mc_pk = !(nv > 0 && x0 < left + (MC_XB - 8.0f) * w / 512.0f && x1 - x0 >= 0.4f * w);
+    g_mc_pkx0 = (x0 - left) * 512.0f / w;   /* (widedlg) the packet's extent: one object */
+    g_mc_pkx1 = (x1 - left) * 512.0f / w;
+    g_mc_pkn = nv;
     if (menu)
         menu_sprites(pkt, xs, n, left, w,
                      tall && x1 - x0 >= 0.4f * w && indexed_psm(g_scan_psm) && !(task == (uintptr_t)&g_loading_task && loading_mode() != 2)
@@ -2056,7 +2503,10 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
             continue;
         if (x->kind == 0) {
             float o = XV(x->x);
+            g_mc = menu ? mc_class((o - left) * 512.0f / w, (o - left) * 512.0f / w, (XV(x->y) - top) * 448.0f / h,
+                                   (XV(x->y) - top) * 448.0f / h) : 0;   /* (widecenter) */
             float v = menu ? menu_map(o, left, w, sx, 0) : rg_layout_map(o, anchor, left, w, sx);
+            g_mc = 0;
             /* stage 3: a menu piece that bleeds off the screen (title bars, frame
              * strips) keeps reaching the canvas edge: its vertices outside the screen
              * are pinned there (a slight stretch of that piece instead of a gap).  Not
@@ -2081,8 +2531,14 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
             float a0 = (float)(sc & 0x7FF), a1 = (float)((sc >> 16) & 0x7FF);
             if (a1 - a0 + 1.0f >= RG_LAYOUT_FULL * wpx)
                 continue;
+            g_mc = menu ? mc_class(a0 * 512.0f / wpx, (a1 + 1.0f) * 512.0f / wpx, (float)((sc >> 32) & 0x7FF) * 448.0f / hpx,
+                                   (float)((sc >> 48) & 0x7FF) * 448.0f / hpx) : 0;   /* (widecenter) */
             float b0 = menu ? menu_map(a0, 0.0f, wpx, sx, 0) : rg_layout_map(a0, anchor, 0.0f, wpx, sx);
             float b1 = (menu ? menu_map(a1 + 1.0f, 0.0f, wpx, sx, 0) : rg_layout_map(a1 + 1.0f, anchor, 0.0f, wpx, sx)) - 1.0f;
+            g_mc = 0;
+            if (g_log && menu)
+                fprintf(g_log, "  scissor: x %g..%g y %d..%d -> %g..%g (wpx %g)\n", a0, a1, (int)((sc >> 32) & 0x7FF),
+                        (int)((sc >> 48) & 0x7FF), b0, b1, wpx);
             if (b0 < 0.0f) b0 = 0.0f;
             if (b1 < b0) b1 = b0;
             sc &= ~((uint64_t)0x7FF | ((uint64_t)0x7FF << 16));
@@ -2099,6 +2555,12 @@ static int layout_run(void *pkt, const void *caller, uint8_t *items, int nitems)
             }
             *x->sc = sc;
         }
+    }
+    if (g_log && menu && getenv("RG_MC_LOG")) {   /* (widecenter) where the packet went */
+        float m0 = 1e30f, m1 = -1e30f;
+        for (int j = 0; j < n; j++)
+            if (xs[j].kind == 0) { float v = XV(xs[j].x); if (v < m0) m0 = v; if (v > m1) m1 = v; }
+        fprintf(g_log, "  mapped: %.1f..%.1f%s", (m0 - left) / 16.0f, (m1 - left) / 16.0f, "\n");
     }
     if (g_log && menu && (x0 < left || x1 > left + w)) {   /* pieces off the 4:3 screen: where they went */
         fprintf(g_log, "  ->");

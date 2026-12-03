@@ -19,6 +19,10 @@ int nr_q_on(void);
 void nr_q_call(nr_q_fn fn, void *user, const void *data, uint32_t bytes);
 /* the same with the data in two pieces (a header and a payload), copied once */
 void nr_q_call2(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const void *b, uint32_t bbytes);
+/* (lane updedup) nr_q_call2, then post(payload, abytes + bbytes) on the entry's copy of the bytes before the worker can see it
+ * (the producer adds what it derives from them: nr_texstore.c's upload hash) */
+void nr_q_call2_post(nr_q_fn fn, void *user, const void *a, uint32_t abytes, const void *b, uint32_t bbytes,
+                     void (*post)(uint8_t *payload, uint32_t bytes));
 /* keep = the call that may leave the immediate draws' batch open (nr_imm.c); flush draws it before any other call;
  * tick(1) / tick(0) sets it aside around a tick */
 void nr_q_set_batch_hooks(nr_q_fn keep, void (*flush)(void), void (*tick)(int begin));

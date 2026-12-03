@@ -18,6 +18,8 @@ typedef struct rg_fstats_sys {
     uint32_t tid[RG_FSTATS_MAX_THREADS];
     uint32_t start[RG_FSTATS_MAX_THREADS]; /* start address (map to a symbol offline) */
     double thr_cpu_ms[RG_FSTATS_MAX_THREADS];
+    double gpu_ms;        /* (lane ftime) this process's GPU running time, busiest engine node, cumulative */
+    double gpu_all_ms;    /* (lane ftime) the same summed over every node of every adapter */
 } rg_fstats_sys;
 
 void rg_fstats_sys_refresh(void); /* pick up threads started since the last refresh */

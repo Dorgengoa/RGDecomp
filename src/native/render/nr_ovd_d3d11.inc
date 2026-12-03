@@ -49,6 +49,8 @@ struct OvdRec {
     uint64_t ps = 0, cprim = 0, back_ps = 0, vis = 0, bvis = 0, boxs = 0, geq_ps = 0, geq_s = 0, cov_ps = 0, geqp_ps = 0, occ = 0, cov_s = 0;
     int q_geq = -1, q_geqs = -1, q_cov = -1, q_geqp = -1, q_occ = -1, q_covs = -1;   /* (flush records) */
     uint32_t mesh_id = 0;
+    uint32_t imk = 0, nim = 0;   /* (lane imovd) immediate draws: the kind (ovd_imkeys index), vertices, box area (native px) */
+    double imarea = 0, imtri = 0, imfail = 0;   /* (triangle area, of it the triangles every vertex of which fails the alpha test) */
     uint16_t got = 0;         /* bits: 1 ps, 2 back, 4 vis, 8 bvis, 16 box, 32 geq, 64 geqs, 128 cov, 256 geqp, 512 occ, 1024 covs */
     /* re-draw state (depth-tested meshes until their target's flush) */
     ID3D11Buffer *vb = NULL, *ib = NULL;
@@ -81,6 +83,83 @@ std::vector<float> ovd_tx;   /* per-vertex sx, sy, z, ok */
 struct OvdMeshAcc { uint64_t draws = 0, ps = 0, cnw = 0, back_ps = 0, bvis = 0; uint32_t closed = 0, closed_tris = 0, tris = 0; };
 std::map<std::pair<uint32_t, uint32_t>, OvdMeshAcc> ovd_mesh;
 std::string ovd_out_path;
+/* (lane imovd 2026-11-26) immediate draws by kind: (game frame, kind) -> draws, vertices, PS, box area;
+ * the kind = game task | screen-effect class | target size | path | texture | blend | coverage | depth | mask
+ * (written at exit as $RG_NR_OVD_OUT.im.tsv; tools/native/imovd.py groups it) */
+std::vector<std::string> ovd_imkeys;
+std::unordered_map<std::string, uint32_t> ovd_imkid;
+struct OvdImAcc { uint64_t draws = 0, verts = 0, ps = 0; double area = 0, tri = 0, fail = 0; };
+std::map<std::pair<uint32_t, uint32_t>, OvdImAcc> ovd_imagg;
+void ovd_imkey(const GpuNrDraw &g, OvdRec &r)
+{
+    static const char *cls[] = { "none", "glare", "tbox_bloom", "dof", "focus", "cblur", "tint", "fade", "pause", "flash", "particles", "shadow" };
+    static const char *ab[] = { "s", "d", "0", "?" }, *cc[] = { "as", "ad", "fx", "?" };
+    char k[512], bl[32];
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    uint32_t aor = 0, cor = 0;   /* vertex alpha / colour bits over the draw */
+    for (uint32_t i = 0; i < g.nim; i++) {
+        aor |= g.im[i].rgba >> 24; cor |= g.im[i].rgba & 0xFFFFFFu;
+        x0 = std::min(x0, g.im[i].x); x1 = std::max(x1, g.im[i].x);
+        y0 = std::min(y0, g.im[i].y); y1 = std::max(y1, g.im[i].y);
+    }
+    x0 -= g.cb[11][0]; x1 -= g.cb[11][0]; y0 -= g.cb[11][1]; y1 -= g.cb[11][1];
+    x0 = std::max(x0, (float)g.scissor.x0); y0 = std::max(y0, (float)g.scissor.y0);
+    x1 = std::min(x1, (float)g.scissor.x1); y1 = std::min(y1, (float)g.scissor.y1);
+    double a = x1 > x0 && y1 > y0 ? (double)(x1 - x0) * (y1 - y0) : 0.0;
+    double tp = (double)std::max(1, g.rt_w) * std::max(1, g.rt_h);
+    const char *cov = a >= 0.9 * tp ? "full" : a >= 0.25 * tp ? "large" : a >= 0.02 * tp ? "mid" : "small";
+    if (!g.abe) snprintf(bl, sizeof bl, "none");
+    else snprintf(bl, sizeof bl, "(%s-%s)%s+%s", ab[g.alpha_abcd & 3], ab[(g.alpha_abcd >> 2) & 3], cc[(g.alpha_abcd >> 4) & 3], ab[(g.alpha_abcd >> 6) & 3]);
+    uint32_t fl;
+    memcpy(&fl, &g.cb[23][0], 4);
+    uint32_t at;
+    memcpy(&at, &g.cb[23][1], 4);
+    const uint32_t C = (g.alpha_abcd >> 4) & 3;
+    /* the source term's vertex side: a0 every vertex alpha 0, fix0 FIX 0 (C = FIX), rgb0 every vertex colour 0 */
+    const char *src = g.abe && C == 2 && (at >> 24) == 0 ? "fix0" : !aor ? "a0" : !cor ? "rgb0" : "-";
+    /* the shader paths the flags select (PS_nr): tex = plain Sample, gslin, nattap, subph, box, foclp, sharp, shuf, snap, fog, ate */
+    char fls[96];
+    snprintf(fls, sizeof fls, "%s%s%s%s%s%s%s%s%s%s%s%s",
+             !(fl & 1u) ? "notex" : (fl & 0x10000000u) ? "foclp" : (fl & 0x4000000u) ? (g.cb[22][2] != 0.0f ? "boxtwin" : "box")
+             : (fl & 0x800u) ? "nattap" : (fl & 0x1000u) ? "subph" : (fl & 0x4000u) ? "gslin" : (fl & 0x8000u) ? "sharp" : "sample",
+             (fl & 0x400u) ? "+snap" : "", (fl & 2u) ? "+fog" : "", (fl & 4u) ? "+ate" : "", (fl & 0x8000000u) ? "+shuf" : "",
+             (fl & 0x200u) ? "+ct24" : "", (fl & 0x2000u) ? "+ct16" : "", (fl & 8u) ? "+fba" : "", (fl & 0x40u) ? "+fixf" : "",
+             (fl & 0x80u) ? "+adest" : "", (fl & 0x100u) ? "+fault" : "", g.direct && g.d_pass3 ? "+p3" : g.direct && g.d_pass2 ? "+p2" : g.direct && g.d_twice ? "+x2" : "");
+    const char *tex = !g.tme ? "notex" : g.tex_rt >= 0 ? (g.tex_snap ? "snap" : "rt") : g.rep ? "rep" : "dec";
+    snprintf(k, sizeof k, "%s\t%s\t%dx%d\t%s\t%s\t%s\t%s\t%s%s\tm%X%s%s\t%s\t%s",
+             g.ovd_task ? g.ovd_task : "(null)", g.ovd_cls >= 0 && g.ovd_cls < 12 ? cls[g.ovd_cls] : "-", g.rt_w, g.rt_h,
+             g.crov ? "crov" : g.direct ? "direct" : "om", tex, bl, cov,
+             g.depth_rt < 0 || g.zfunc == GZ_OFF ? "z-" : g.zfunc == GZ_ALWAYS ? "zA" : "zT", g.depth_rt >= 0 && g.zwrite ? "w" : "",
+             g.cmask, (fl & 4u) ? " ate" : "", g.nruns > 0 ? " runs" : "", src, fls);
+    auto it = ovd_imkid.find(k);
+    if (it == ovd_imkid.end()) { it = ovd_imkid.emplace(k, (uint32_t)ovd_imkeys.size()).first; ovd_imkeys.push_back(k); }
+    r.imk = it->second;
+    r.nim = g.nim;
+    r.imarea = a;
+    /* triangle area (native px) and the share whose three vertex alphas all fail the alpha test where the source
+     * alpha is the vertex's (no texture, or no TCC / MODULATE... only the vertex's: untextured or TCC off): an
+     * estimate of what culling those primitives would save (interpolated alpha lies between the vertices') */
+    {
+        uint32_t at2;
+        memcpy(&at2, &g.cb[23][1], 4);
+        const bool va = !(fl & 1u) || !(fl & 16u);
+        const uint32_t atst = at2 & 7u, aref = (at2 >> 8) & 255u;
+        double ta = 0, fa = 0;
+        for (uint32_t i = 0; i + 2 < g.nim; i += 3) {
+            const GpuImVtx *v = &g.im[i];
+            double ar = 0.5 * fabs((double)(v[1].x - v[0].x) * (v[2].y - v[0].y) - (double)(v[2].x - v[0].x) * (v[1].y - v[0].y));
+            ta += ar;
+            if (!(fl & 4u) || !va) continue;
+            uint32_t a0 = v[0].rgba >> 24, a1 = v[1].rgba >> 24, a2 = v[2].rgba >> 24;
+            uint32_t mn = std::min(a0, std::min(a1, a2)), mx = std::max(a0, std::max(a1, a2));
+            bool f = atst == 0u || (atst == 2u && mn >= aref) || (atst == 3u && mn > aref) || (atst == 4u && mn == mx && mn != aref) ||
+                     (atst == 5u && mx < aref) || (atst == 6u && mx <= aref) || (atst == 7u && mn == mx && mn == aref);
+            if (f) fa += ar;
+        }
+        r.imtri = ta;
+        r.imfail = fa;
+    }
+}
 struct nr_ovd_vtx { int16_t p[4]; int8_t n[4]; int16_t uv[2]; uint8_t col[4]; uint8_t bi[4]; uint8_t bw[4]; };   /* nr_mesh.h nr_vtx */
 OvdRec ovd_tmp;
 
@@ -288,6 +367,7 @@ void ovd_pre(const GpuNrDraw &g, NrMeshBuf *mb, bool zd, bool zr, bool clip, Ovd
     r.rt_h = targets[g.color_rt].h;
     if (zr) return;   /* depth through the ordered view (RG_NR_ZDSV=0 / colour ROV): not measured */
     r.measured = 1;
+    if (g.im) ovd_imkey(g, r);   /* (lane imovd) */
     if (!g.im) {
         const gpu_nr_draw *d = g.d;
         uint32_t fl, at;
@@ -621,7 +701,12 @@ void ovd_add(const OvdRec &r)
     if (ins.second) memset(v, 0, sizeof(OvdAgg));
     if (!ovd_dims.count(key) && r.rt_w) ovd_dims[key] = std::make_pair(r.rt_w, r.rt_h);
     if (r.flushrec) { v[41] += r.ps; v[46] += r.geq_ps; v[47] += r.geq_s; v[48] += r.cov_ps; v[50] += r.geqp_ps; v[57] += r.cov_s; return; }
-    if (r.im) { v[4]++; v[5] += r.ps; return; }
+    if (r.im) {
+        v[4]++; v[5] += r.ps;
+        OvdImAcc &A = ovd_imagg[std::make_pair(r.frame, r.imk)];   /* (lane imovd) */
+        A.draws++; A.verts += r.nim; A.ps += r.ps; A.area += r.imarea; A.tri += r.imtri; A.fail += r.imfail;
+        return;
+    }
     v[0]++; v[1] += r.tris; v[2] += r.cprim; v[3] += r.ps; v[56] += r.occ;
     if (r.mirror) v[42]++;
     if (r.cull) { v[6]++; v[7] += r.tris; }
@@ -691,6 +776,16 @@ void ovd_finish()
                 fprintf(mf, "%u\t%u\t%u\t%u\t%u\t%llu\t%llu\t%llu\t%llu\t%llu\n", e.first.first, e.first.second, e.second.closed,
                         e.second.closed_tris, e.second.tris, (unsigned long long)e.second.draws, (unsigned long long)e.second.ps,
                         (unsigned long long)e.second.cnw, (unsigned long long)e.second.back_ps, (unsigned long long)e.second.bvis);
+            fclose(mf);
+        }
+    }
+    if (!ovd_out_path.empty()) {   /* (lane imovd) */
+        FILE *mf = fopen((ovd_out_path + ".im.tsv").c_str(), "w");
+        if (mf) {
+            fprintf(mf, "frame\ttask\tcls\trt\tpath\ttex\tblend\tcover\tz\tmask\tsrc\tfl\tdraws\tverts\tps\tarea\ttri\tfail\n");
+            for (auto &e : ovd_imagg)
+                fprintf(mf, "%u\t%s\t%llu\t%llu\t%llu\t%.0f\t%.0f\t%.0f\n", e.first.first, ovd_imkeys[e.first.second].c_str(),
+                        (unsigned long long)e.second.draws, (unsigned long long)e.second.verts, (unsigned long long)e.second.ps, e.second.area, e.second.tri, e.second.fail);
             fclose(mf);
         }
     }

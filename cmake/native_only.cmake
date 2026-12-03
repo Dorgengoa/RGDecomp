@@ -17,6 +17,9 @@
 #
 # Included by cmake/game_link.cmake when RG_NATIVE_ONLY is ON.
 
+# (lane updedup) the clones' sources with their own per-source options (the renderer's -O2); OFF = as before (-O1); (perfint) default ON
+option(RG_NONLY_SRCOPTS "native-only clones: per-source COMPILE_OPTIONS of the original directory (renderer -O2)" ON)
+
 # libraries rg-game must not link (the ctest native_only.link_audit checks the result)
 set(RG_NONLY_DROP
   rg_ps2_sif rg_ps2_iop rg_ps2_iop_hle rg_ps2_padmc rg_ps2_sound rg_snd_tools rg_ps2_spu
@@ -205,6 +208,20 @@ function(_rg_nonly_item item out)
           list(APPEND abs "${s}")
         endforeach()
         add_library(${v} STATIC ${abs})
+        # (lane updedup, RG_NONLY_SRCOPTS) per-source options (set_source_files_properties COMPILE_OPTIONS: the
+        # renderer's -O2, src/native/render/CMakeLists.txt) are directory-scoped: the clone, made in this directory,
+        # compiled those sources with the plain flags (-O1).  ON: each source's options as its own directory set them.
+        if(RG_NONLY_SRCOPTS)
+          foreach(s ${abs})
+            if(s MATCHES "^\\$<")
+              continue()
+            endif()
+            get_source_file_property(so "${s}" DIRECTORY "${sdir}" COMPILE_OPTIONS)
+            if(so)
+              set_source_files_properties("${s}" TARGET_DIRECTORY ${v} PROPERTIES COMPILE_OPTIONS "${so}")
+            endif()
+          endforeach()
+        endif()
         foreach(p INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS COMPILE_FEATURES
                   C_STANDARD CXX_STANDARD C_EXTENSIONS CXX_EXTENSIONS MSVC_RUNTIME_LIBRARY
                   INTERFACE_INCLUDE_DIRECTORIES INTERFACE_COMPILE_DEFINITIONS

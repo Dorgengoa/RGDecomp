@@ -11,14 +11,14 @@ scripted play test (docs/SETTINGS.md "Sort items by category", lane invsort 2026
   1. mkcard -> DIR/saves (save2 = Salgin transporter, + 30 items of every group, in a mixed
      order; tools/fixtures/saveedit.py add_items),
   2. run A (tools/invsort/sort_save.input.txt): CONTINUE, main menu -> Items, shot before,
-     R2 (sort), shot after, back to the field, transporter -> Save over FILE 01;
+     R2 (the sort menu) -> Yes (sort, default order; sortmenu 2026-11-23), shot after, back to the field, transporter -> Save over FILE 01;
      check: the card's list 0 is in rank order (census/invsort_category.tsv), the same
      objects (unique id, item, count, every other byte but the slot) as before, the
      characters' equipped unique ids unchanged and still in the inventory,
   3. run B (tools/invsort/use_after_sort.input.txt) on the card run A wrote: CONTINUE, Items
      (shot: the sorted order loaded from the save), Stealth Pills -> Use, back, save again;
      check: Stealth Pills count - 1, slots and equipment as after run A,
-  4. control run (run A's input without the R2 line) -> the saved inventory equals the
+  4. control run (run A's input without the R2 / sort menu lines) -> the saved inventory equals the
      card's before (no trigger, no change).
   The Salgin transporter refills HP on load, so run B uses Stealth Pills (usable at full HP).
 Prints PASS / FAIL lines; exit 1 on any FAIL.
@@ -156,8 +156,9 @@ def cmd_play(a) -> int:
     if not a.reuse:
         cmd_mkcard(ctl / "saves")
     ctl_inp = ctl / "nosort.input.txt"
+    # (sortmenu 2026-11-23) the sort is a menu now: drop its whole key sequence, not only R2
     ctl_inp.write_text("".join(l for l in open(HERE / "sort_save.input.txt", encoding="utf-8")
-                               if "R2" not in l), encoding="utf-8")
+                               if "R2" not in l and "sortmenu" not in l), encoding="utf-8")
     if not a.reuse:
         run(a.exe, ctl / "saves", ctl_inp, a.fields_a, ctl, [])
     s1, inv1 = snapshot(ctl / "saves")
@@ -220,7 +221,7 @@ def main() -> int:
     p = sp.add_parser("play")
     p.add_argument("--exe", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--fields-a", type=int, default=5600)
+    p.add_argument("--fields-a", type=int, default=6000)     # (sortmenu: the menu adds 400 fields)
     p.add_argument("--fields-b", type=int, default=5600)
     p.add_argument("--shot-a", type=int, action="append", default=[])
     p.add_argument("--shot-b", type=int, action="append", default=[])

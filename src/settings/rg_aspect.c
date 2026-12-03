@@ -98,6 +98,8 @@ void rg_aspect_step_settings(rg_aspect_ctl *c, const rg_settings *s, int title, 
         rg_layout_set_menu_position(rg_settings_get_enum(s, "graphics.menu_position") == 0,
                                     rg_settings_find(s, "graphics.menu_margin") >= 0
                                         ? (float)rg_settings_get_int(s, "graphics.menu_margin") / 100.0f : 0.0f);
+    if (s && rg_settings_find(s, "graphics.menu_content") >= 0)   /* (widecenter) */
+        rg_layout_set_menu_content(rg_settings_get_enum(s, "graphics.menu_content"));
     /* accessibility (presentation only, docs/SETTINGS.md): the 2D UI scale (rg_layout.h) and
      * the camera shake amount (CameraShakeApply_3056b0 override) */
     if (s && rg_settings_find(s, "accessibility.ui_scale") >= 0)
@@ -110,6 +112,9 @@ void rg_aspect_step_settings(rg_aspect_ctl *c, const rg_settings *s, int title, 
     /* gameplay.frog_log_order (display only, off in Original): WeaponCombineLogCollect_3e9270 */
     if (s && rg_settings_find(s, "gameplay.frog_log_order") >= 0)
         rg_froglog_order_set(rg_settings_get_enum(s, "gameplay.frog_log_order"));
+    /* gameplay.dorgenark_insectron (a port addition, off in Original): src/game/rg_dorgins.c */
+    if (s && rg_settings_find(s, "gameplay.dorgenark_insectron") >= 0)
+        rg_dorgins_setting_set(rg_settings_get_bool(s, "gameplay.dorgenark_insectron"));
     rg_aspect_resolve(mode, win_w, win_h, &n, &d);
     /* stage 2 showed a full-screen menu whole at 4:3 like the title; stage 3 (no aspect
      * switch for menus) keeps the canvas wide and lays the menu out as one centred 4:3
@@ -191,6 +196,9 @@ void rg_aspect_set_current(const rg_aspect_frame *f)
     aspect_log(f);
 }
 
+static int g_dorgins = 1;   /* gameplay.dorgenark_insectron (src/game/rg_dorgins.c reads it) */
+void rg_dorgins_setting_set(int on) { g_dorgins = on != 0; }
+int rg_dorgins_setting(void) { return g_dorgins; }
 static int g_froglog_sorted;
 void rg_froglog_order_set(int v) { g_froglog_sorted = v == 1; }
 /* called when the Frog Log builds a list; RG_FROG_LOG_ORDER=0/1 overrides the setting (tests) */

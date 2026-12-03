@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>   /* (lane imclear) ID3D11DeviceContext1::ClearView */
 #include <dxgi.h>
 
 #include <stdio.h>
@@ -99,8 +100,45 @@
 #include "PS_nr_z.h"
 #include "PS_nr_zd.h"
 #include "PS_nr_zdp.h"
+/* (lane imovd) */
+#include "PS_nri_n.h"
+#include "PS_nri_nzd.h"
+#include "PS_nri_nd.h"
+#include "PS_nri_ndzd.h"
+#include "PS_nri_s.h"
+#include "PS_nri_szd.h"
+#include "PS_nri_sd.h"
+#include "PS_nri_sdzd.h"
+#include "PS_nri_g.h"
+#include "PS_nri_gzd.h"
+#include "PS_nri_gd.h"
+#include "PS_nri_gdzd.h"
+#include "PS_nri_t.h"
+#include "PS_nri_tzd.h"
+#include "PS_nri_td.h"
+#include "PS_nri_tdzd.h"
+#include "PS_nri_b.h"
+#include "PS_nri_bzd.h"
+#include "PS_nri_bd.h"
+#include "PS_nri_bdzd.h"
+/* (lane imclear) the lean immediate variants without a depth output (RG_NR_ZCULL bit 1 with RG_NR_IMLEAN) */
+#include "PS_nri_nze.h"
+#include "PS_nri_ndze.h"
+#include "PS_nri_sze.h"
+#include "PS_nri_sdze.h"
+#include "PS_nri_gze.h"
+#include "PS_nri_gdze.h"
+#include "PS_nri_tze.h"
+#include "PS_nri_tdze.h"
+#include "PS_nri_bze.h"
+#include "PS_nri_bdze.h"
+#include "PS_imfill.h"     /* (lane imclear) */
+#include "PS_imfill_d.h"
 #include "PS_nr_d.h"
 #include "PS_nr_dzd.h"
+#include "PS_nr_ze.h"    /* (lane zcull) */
+#include "PS_nr_dze.h"   /* (lane zcull) */
+#include "PS_nr_zen.h"   /* (lane zcull, measurement) */
 #include "PS_nr_c.h"
 #include "PS_nr_cz.h"
 #include "PS_nr_cu.h"
@@ -263,11 +301,15 @@ public:
     bool pq_active = false;
     std::vector<ID3D11Query *> pq;
     size_t pq_next = 0;
-    struct PEv { int cat; size_t q0, q1; double px; };
+    struct PEv { int cat; size_t q0, q1; double px; uint32_t dn; };
+    /* (lane imovd) GPU ms of every profiled event per game frame (the mesh records' frame number, nr_scene.c: headless
+     * runs make no display per field) (RG_GPU_PROFILE_LAST=N: the last N frames' sum and median at exit) */
+    uint32_t pd_no = 0;
+    std::vector<double> pd_ms, pd_im;   /* (all events; the native immediate draws) */
     std::vector<PEv> pev;
     double p_ms[64] = {}, p_px[64] = {};
     uint64_t p_n[64] = {};
-    enum { PC_DECODE = 32, PC_WB, PC_LOAD, PC_DISPLAY, PC_SNAP, PC_NR, PC_N };
+    enum { PC_DECODE = 32, PC_WB, PC_LOAD, PC_DISPLAY, PC_SNAP, PC_NR, PC_NRIM, PC_N };   /* (lane imovd: PC_NRIM native immediate draws, apart from the meshes) */
     /* $RG_GPU_PROFILE=2 (docs/NATIVE-RENDER.md "Throughput"): no timestamp around each draw
      * (a timestamp per draw serializes the GPU and measured ~0.01 ms per draw whatever its
      * size); one at each display(), "frame" = GPU time from one display's start to the next
@@ -343,6 +385,10 @@ public:
                 fprintf(stderr, "  %-30s %8llu segs %10.1f ms %5.1f%% %10.1f MB\n", nm[c], (unsigned long long)t_n[c], t_ms[c],
                         tot > 0 ? 100.0 * t_ms[c] / tot : 0.0, t_mb[c]);
         fprintf(stderr, "  total %.1f ms\n", tot);
+        for (int c = 0; c < GPT_N; c++)   /* (lane ipass, $RG_IPASS_GTAG) the real frames' commands */
+            if (t_n[GPT_GTAG + c])
+                fprintf(stderr, "  game: %-24s %8llu segs %10.1f ms %10.1f MB\n", nm[c], (unsigned long long)t_n[GPT_GTAG + c],
+                        t_ms[GPT_GTAG + c], t_mb[GPT_GTAG + c]);
     }
     /* $RG_GPU_PROFILE=3: one timestamp pair around each run of consecutive native draws (no
      * other work between them): their GPU time without a timestamp per draw */
@@ -420,7 +466,7 @@ public:
     void pev_add(int cat, size_t q0, double px)
     {
         size_t q1 = pts();
-        if (q0 != (size_t)-1 && q1 != (size_t)-1) pev.push_back(PEv{ cat, q0, q1, px });
+        if (q0 != (size_t)-1 && q1 != (size_t)-1) pev.push_back(PEv{ cat, q0, q1, px, pd_no });
         if (pq_next > 8192) prof_collect();
     }
     void prof_collect()
@@ -439,6 +485,10 @@ public:
                     p_ms[e.cat] += (double)(b - a) * 1000.0 / (double)dj.Frequency;
                     p_n[e.cat]++;
                     p_px[e.cat] += e.px;
+                    if (pd_ms.size() <= e.dn) pd_ms.resize((size_t)e.dn + 1, 0.0);   /* (lane imovd) */
+                    pd_ms[e.dn] += (double)(b - a) * 1000.0 / (double)dj.Frequency;
+                    if (pd_im.size() <= e.dn) pd_im.resize((size_t)e.dn + 1, 0.0);
+                    if (e.cat == PC_NRIM) pd_im[e.dn] += (double)(b - a) * 1000.0 / (double)dj.Frequency;
                 }
             }
         }
@@ -459,12 +509,27 @@ public:
                          c & 4 ? " decoded" : "", c & 8 ? " exact" : "", c & 16 ? " tex" : " flat");
             else
                 snprintf(nm, sizeof nm, "%s", c == PC_DECODE ? "decode" : c == PC_WB ? "write-back"
-                         : c == PC_LOAD ? "load" : c == PC_DISPLAY ? "display+copy" : c == PC_NR ? (prof_mode == 3 ? "native draw runs (Mpx = draws / 1e6)" : "native model draws") : "snapshot");
+                         : c == PC_LOAD ? "load" : c == PC_DISPLAY ? "display+copy" : c == PC_NR ? (prof_mode == 3 ? "native draw runs (Mpx = draws / 1e6)" : "native model draws") : c == PC_NRIM ? "native immediate draws" : "snapshot");
             fprintf(stderr, "  %-36s %8llu calls %10.1f ms %5.1f%% %8.3f ms/call %10.1f Mpx\n", nm,
                     (unsigned long long)p_n[c], p_ms[c], tot > 0 ? 100.0 * p_ms[c] / tot : 0.0,
                     p_ms[c] / (double)p_n[c], p_px[c] / 1e6);
         }
         fprintf(stderr, "  total %.1f ms\n", tot);
+        const char *ln = getenv("RG_GPU_PROFILE_LAST");   /* (lane imovd) */
+        if (ln && atoi(ln) > 0 && pd_ms.size() > 1) {
+            size_t e = pd_ms.size() - 1, n = std::min((size_t)atoi(ln), e);   /* (the last, partial display left out) */
+            double sm = 0;
+            for (size_t i = e - n; i < e; i++) sm += pd_ms[i];
+            std::vector<double> v(pd_ms.begin() + (e - n), pd_ms.begin() + e);   /* (the median: a display another GPU user held up counts once) */
+            std::sort(v.begin(), v.end());
+            std::vector<double> vi;
+            double si = 0;
+            for (size_t i = e - n; i < e; i++) { const double x = i < pd_im.size() ? pd_im[i] : 0.0; vi.push_back(x); si += x; }
+            std::sort(vi.begin(), vi.end());
+            fprintf(stderr, "gpu profile last %zu game frames (%zu .. %zu): %.1f ms, %.4f ms/frame, median %.4f; immediate draws %.4f ms/frame, median %.4f\n",
+                    n, e - n, e - 1, sm, n ? sm / (double)n : 0.0, v.empty() ? 0.0 : v[v.size() / 2], n ? si / (double)n : 0.0,
+                    vi.empty() ? 0.0 : vi[vi.size() / 2]);
+        }
     }
     void nd_print()
     {
@@ -477,8 +542,9 @@ public:
                 (unsigned long long)n_z_out, (unsigned long long)n_nb_skips, (unsigned long long)n_rt_alloc,
                 (unsigned long long)n_rt_pool_hits, (unsigned long long)n_crov_follow, (unsigned long long)n_crov_same, (unsigned long long)n_crov_cbsame, (unsigned long long)n_crov_merged, (unsigned long long)n_cplain, (unsigned long long)n_om_uav_switch);
         if (n_direct)
-            fprintf(stderr, "native draws (d3d11) direct pipeline: %llu immediate draws (second draws: alpha-fail / As > 0x80 %llu, drawn twice for factor Ad %llu)\n",
-                    (unsigned long long)n_direct, (unsigned long long)n_direct_pass2, (unsigned long long)n_direct_twice);
+            fprintf(stderr, "native draws (d3d11) direct pipeline: %llu immediate draws (second draws: alpha-fail / As > 0x80 %llu, drawn twice for factor Ad %llu, third draws for As > 0x80 %llu)\n",
+                    (unsigned long long)n_direct, (unsigned long long)n_direct_pass2, (unsigned long long)n_direct_twice, (unsigned long long)n_direct_pass3);
+        zc_print();   /* (lane zcull) */
         if (n_z_twin) fprintf(stderr, "native draws (d3d11): depth clones / restores twin to twin %llu (RG_NR_ZCLONE)\n", (unsigned long long)n_z_twin);
         if (n_z_wb) fprintf(stderr, "native draws (d3d11): depth write-backs read from the twin %llu (RG_NR_ZWB)\n", (unsigned long long)n_z_wb);
         if (z_out_site[0].line) {   /* (lane vkdirect, measurement) */
@@ -494,6 +560,10 @@ public:
                     "decoded-texture mip chains generated %llu (RG_NR_TEXMIPS)\n",
                     (unsigned long long)n_share[0], (unsigned long long)n_share[1], (unsigned long long)n_tex_mipgen);
         if (n_nd_clip) fprintf(stderr, "native draws (d3d11): meshes through the VU clipper (GS_nr) %llu\n", (unsigned long long)n_nd_clip);
+        if (imlean_on > 0)   /* (lane imovd) */
+            fprintf(stderr, "native draws (d3d11): immediate draws through the lean shaders (RG_NR_IMLEAN): notex %llu, sample %llu, gslin %llu, nattap/subph %llu, box %llu\n",
+                    (unsigned long long)n_imlean[0], (unsigned long long)n_imlean[1], (unsigned long long)n_imlean[2],
+                    (unsigned long long)n_imlean[3], (unsigned long long)n_imlean[4]);
     }
     struct LagSlot { ID3D11Texture2D *st = NULL; int w = 0, h = 0; bool pending = false; } lagq[2];
     int lag_cur = 0;
@@ -549,6 +619,11 @@ public:
         if (prof_mode == 2 && ctx) fr_print();
         if (prof_mode == 4 && ctx && pq_dis) tag_print();
         nd_print();
+        if (ctx) ft_print();   /* (lane ftime) */
+        if (represent > 0)
+            fprintf(stderr, "native draws (d3d11 present): repeats handed out again without compose / copy %llu (slot busy %llu, "
+                            "not a repeat %llu) (RG_NR_REPRESENT)\n", (unsigned long long)n_rep, (unsigned long long)n_rep_busy,
+                    (unsigned long long)n_rep_miss);
         for (ID3D11Query *q : pq) q->Release();
         REL(pq_dis);
         if (ctx) { ctx->ClearState(); ctx->Flush(); }
@@ -857,6 +932,7 @@ public:
 #if NR_IMG
     void mirror_upload(uint32_t off, uint32_t len, const uint8_t *src) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         D3D11_BOX b = { off, 0, 0, off + len, 1, 1 };
         ctx->UpdateSubresource(mem, 0, &b, src, len, len);
     }
@@ -865,6 +941,7 @@ public:
 #if NR_IMG
     void mirror_download(const uint32_t *runs, int nruns, uint8_t *vram) override
     {
+        ft_tag(FT_WB);   /* (lane ftime) a read: no op_gen step */
         if ((store_rd & SR_HOST) && st_uav) {   /* (gsm stage B) through the store */
             std::vector<uint32_t> w;
             for (int i = 0; i < nruns; i++) {
@@ -893,6 +970,7 @@ public:
 #if NR_IMG
     void mirror_merge(uint32_t w0, uint32_t n, const uint32_t *dm) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         if (!n) return;
         D3D11_BOX b = { w0 * 8, 0, 0, (w0 + n) * 8, 1, 1 };
         ctx->UpdateSubresource(merge_buf, 0, &b, dm, n * 8, n * 8);
@@ -941,6 +1019,7 @@ public:
     }
     bool store_grow(uint32_t cap) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         ID3D11Buffer *b = NULL;
         ID3D11ShaderResourceView *s = NULL;
         ID3D11UnorderedAccessView *u = NULL;
@@ -957,6 +1036,7 @@ public:
     }
     void store_put(const uint32_t *runs, uint32_t nruns, const uint8_t *blob, uint32_t nblob) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         if (!st_buf || !nruns) return;
         uint64_t q = tr_prof_on ? tr_prof_now() : 0;
         /* the ranges (word-aligned) as one CS_store_scatter dispatch: descriptors (dst, len, src, first word),
@@ -1029,6 +1109,7 @@ public:
     }
     bool store_wb(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r, uint32_t off, const uint32_t *prev) override
     {
+        op_tag(FT_WB);   /* (lane ftime) */
         if (!st_uav || id < 0 || (size_t)id >= targets.size()) return false;
         Target &t = targets[id];
         unbind_all();
@@ -1075,6 +1156,7 @@ public:
     }
     bool store_copy(const uint32_t u[3][4], uint32_t off) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         if (!st_uav) return false;
         unbind_all();
         uint32_t uu[8][4] = {};
@@ -1093,6 +1175,7 @@ public:
     }
     void store_compose(uint32_t block, uint32_t off) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         if (!st_uav) return;
         unbind_all();
         uint32_t uu[8][4] = {};
@@ -1136,6 +1219,7 @@ public:
     }
     bool store_get(uint32_t off, uint32_t len, uint8_t *out) override
     {
+        ft_tag(FT_WB);   /* (lane ftime) a read: no op_gen step */
         if (!st_buf || (uint64_t)off + len > st_cap) return false;
         if (!st_out && !st_read_gpu(0, 0, 0)) return false;   /* (makes the staging buffer) */
         unbind_all();
@@ -1153,6 +1237,7 @@ public:
     }
     bool store_read(uint32_t w0, uint32_t nw, uint32_t *out) override
     {
+        ft_tag(FT_WB);   /* (lane ftime) a read: no op_gen step */
         if (!st_uav) return false;
         spre();
         while (nw) {
@@ -1273,6 +1358,7 @@ public:
 
     int rt_create(int depth, int w, int h) override
     {
+        op_tag(FT_CREATE);   /* (lane ftime) */
         size_t i = 0;
         while (i < targets.size() && targets[i].used) i++;
         if (i == targets.size()) targets.push_back(Target());
@@ -1283,6 +1369,7 @@ public:
 
     void rt_clear(int id) override
     {
+        op_tag(FT_CLEAR);   /* (lane ftime) */
         if (id < 0 || (size_t)id >= targets.size() || !targets[id].used) return;
         if (ovd_on > 0) ovd_flush(id, 0);   /* (lane ovd) */
         Target &t = targets[id];
@@ -1315,6 +1402,7 @@ public:
     void rt_destroy(int id) override
     {
         if (id < 0 || (size_t)id >= targets.size() || !targets[id].used) return;
+        op_gen++;   /* (lane ftime) RG_NR_REPRESENT: a display reading this id is not the one composed before */
         if (ovd_on > 0) ovd_flush(id, 3);   /* (lane ovd) */
         unbind_all();
         if (rt_pool_on < 0) { const char *e = getenv("RG_GPU_RT_POOL"); rt_pool_on = !(e && e[0] == '0'); }
@@ -1329,6 +1417,18 @@ public:
              * 24 entries missed ~6 times a field at x3, each a CreateTexture2D of up to 12 MB);
              * $RG_GPU_RT_POOL_MB, default 512 */
             if (rt_pool_cap < 0) { const char *e = getenv("RG_GPU_RT_POOL_MB"); rt_pool_cap = (e ? atoll(e) : 512) << 20; }
+            /* (lane alistex) the pool is matched by the native size: a target made before a change of the internal
+             * resolution (destroyed after set_scale emptied the pool: a cache's entry) is not kept, or the next
+             * target of that size came out at the old scale (copies with invalid boxes, the D3D11 device removed,
+             * the map's textures missing).  $RG_GPU_RT_POOL_ANYSCALE=1: kept anyway (1128a) */
+            static int anyscale = -1;
+            if (anyscale < 0) { const char *e = getenv("RG_GPU_RT_POOL_ANYSCALE"); anyscale = e && e[0] == '1'; }
+            D3D11_TEXTURE2D_DESC pd = {};
+            targets[id].tex->GetDesc(&pd);
+            if (!anyscale && (pd.Width != (UINT)(targets[id].w * scale) || pd.Height != (UINT)(targets[id].h * scale))) {
+                free_target(targets[id]);
+                return;
+            }
             int64_t add = rt_bytes(targets[id]);
             while (!rt_pool.empty() && (rt_pool_bytes + add > rt_pool_cap || rt_pool.size() >= 256)) {
                 rt_pool_bytes -= rt_bytes(rt_pool.front());
@@ -1401,6 +1501,7 @@ public:
 
     void rt_resize(int id, int w, int h) override
     {
+        op_tag(FT_CREATE);   /* (lane ftime) */
         Target &o = targets[id];
         Target n;
         if (!make_target(n, o.depth, w, h)) { free_target(n); return; }
@@ -1432,6 +1533,7 @@ public:
 
     void rt_load(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) override
     {
+        op_tag(FT_LOAD);   /* (lane ftime) */
         if (store_rd & SR_LOAD) spre();
         Target &t = targets[id];
         unbind_all();
@@ -1482,6 +1584,7 @@ public:
     std::vector<uint32_t> px_tmp;
     bool rt_load_px(int id, const GpuRect &r, const uint32_t *px) override
     {
+        op_tag(FT_LOAD);   /* (lane ftime) */
         if (id < 0 || (size_t)id >= targets.size()) return false;
         Target &t = targets[id];
         if (!t.used || t.depth || !t.tex || r.x0 < 0 || r.y0 < 0 || r.x1 > t.w || r.y1 > t.h || r.x1 <= r.x0 || r.y1 <= r.y0) return false;
@@ -1490,8 +1593,16 @@ public:
         const uint32_t *src = px;
         if (s > 1) {
             px_tmp.resize((size_t)w * s * (size_t)h * s);
-            for (int y = 0; y < h * s; y++)
-                for (int x = 0; x < w * s; x++) px_tmp[(size_t)y * (size_t)(w * s) + (size_t)x] = px[(size_t)(y / s) * (size_t)w + (size_t)(x / s)];
+            /* (bprewarm) each source row widened once, then copied s - 1 times: the same pixels as the per-pixel
+             * x / s, y / s loop it replaces (~8 ms of GS-worker time for a whole-frame load at scale 2) */
+            const size_t ws = (size_t)w * (size_t)s;
+            for (int y = 0; y < h; y++) {
+                uint32_t *row = px_tmp.data() + (size_t)y * (size_t)s * ws;
+                const uint32_t *sp = px + (size_t)y * (size_t)w;
+                for (int x = 0; x < w; x++)
+                    for (int k = 0; k < s; k++) row[(size_t)x * (size_t)s + (size_t)k] = sp[x];
+                for (int k = 1; k < s; k++) memcpy(row + (size_t)k * ws, row, ws * 4u);
+            }
             src = px_tmp.data();
         }
         D3D11_BOX b = { (UINT)(r.x0 * s), (UINT)(r.y0 * s), 0, (UINT)(r.x1 * s), (UINT)(r.y1 * s), 1 };
@@ -1504,6 +1615,7 @@ public:
 #if NR_IMG
     void rt_writeback(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) override
     {
+        op_tag(FT_WB);   /* (lane ftime) */
         Target &t = targets[id];
         unbind_all();
         /* (lane vkdirect) the twin holds the newer depth and is shader-readable: read it, no copy */
@@ -1553,6 +1665,7 @@ public:
     bool rt_reinterpret(int dst, uint32_t dbp, uint32_t dbw, int dpsm, const GpuRect &dr, int src, uint32_t sbp, uint32_t sbw,
                         int spsm, const GpuRect &sr) override
     {
+        op_tag(FT_LOAD);   /* (lane ftime) */
         if (dst == src || dst < 0 || src < 0 || (size_t)dst >= targets.size() || (size_t)src >= targets.size() ||
             !targets[dst].used || !targets[src].used || targets[dst].depth || targets[src].depth)
             return false;
@@ -1643,6 +1756,7 @@ public:
 
     bool rt_copy(int dst, int dx, int dy, int src, const GpuRect &sr) override
     {
+        op_tag(FT_COPY);   /* (lane ftime) */
         if (dst == src || dst < 0 || src < 0 || (size_t)dst >= targets.size() || (size_t)src >= targets.size() ||
             !targets[dst].used || !targets[src].used)
             return false;
@@ -1663,6 +1777,7 @@ public:
 
     int rt_read(int id, const GpuRect &r, uint32_t *out) override
     {
+        ft_tag(FT_WB);   /* (lane ftime) a read: no op_gen step */
         if (id < 0 || (size_t)id >= targets.size() || !targets[id].used || targets[id].depth)
             return -1;
         Target &t = targets[id];
@@ -1695,11 +1810,13 @@ public:
     /* --------------------------------------------------------- drawing */
     void set_clut(const GpuClutCB &c) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         ctx->UpdateSubresource(cb_clut, 0, NULL, &c, 0, 0);
     }
     /* the words (two cells each) whose own[] is 0; the others hold a GPU-side load */
     void set_clut_part(const GpuClutCB &c, const uint8_t *own) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         const uint32_t *w = &c.c[0][0];
         for (uint32_t i = 0; i < 256;) {
             if (own[i]) { i++; continue; }
@@ -1712,6 +1829,7 @@ public:
     }
     bool clut_load_gpu(const uint32_t u[3][4]) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
 #if NR_IMG
         if (!cs_clut || !clut_uav) return false;
 #else
@@ -1745,6 +1863,7 @@ public:
 #if NR_IMG
     bool mem_copy(const uint32_t u[3][4]) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         if (!cs_l2l_read || !cs_l2l_write) return false;
         uint32_t n = u[1][1] * u[1][2];
         if (!n || n > (1u << 22)) return false;
@@ -1781,6 +1900,7 @@ public:
 #if NR_IMG
     bool mem_xfer_batch(const uint8_t *bytes, uint32_t nbytes, const uint32_t *desc, uint32_t ndesc, uint32_t npx) override
     {
+        op_tag(FT_MEM);   /* (lane ftime) */
         if (!cs_xfer || !merge_srv || !ndesc || !npx || nbytes > XFER_BYTES || ndesc > XFER_DESCS) return false;
         if (!xdesc_buf) {
             D3D11_BUFFER_DESC bd = {};
@@ -1824,6 +1944,7 @@ public:
 
     bool clut_read(GpuClutCB *out) override
     {
+        ft_tag(FT_WB);   /* (lane ftime) a read: no op_gen step */
         if (!clut_stage) return false;
         ctx->CopyResource(clut_stage, cb_clut);
         D3D11_MAPPED_SUBRESOURCE ms;
@@ -1846,6 +1967,7 @@ public:
     /* copy the native rect r of target t into its snapshot (same place) */
     void snapshot_rect(Target &t, const GpuRect &r)
     {
+        op_tag(FT_SNAP);   /* (lane ftime) */
         ensure_snapshot(t);
         int x0 = r.x0 < 0 ? 0 : r.x0, y0 = r.y0 < 0 ? 0 : r.y0;
         int x1 = r.x1 > t.w ? t.w : r.x1, y1 = r.y1 > t.h ? t.h : r.y1;
@@ -1859,6 +1981,7 @@ public:
 #if NR_IMG
     void draw(const GpuDraw &g) override
     {
+        op_tag(FT_IM);   /* (lane ftime) */
 #if NR_EXACT
         Target &ct = targets[g.color_rt];
         Target *zt = g.depth_rt >= 0 ? &targets[g.depth_rt] : NULL;
@@ -2039,7 +2162,14 @@ public:
     ID3D11PixelShader *ps_nr_cu = NULL, *ps_nr_czu = NULL;
     /* graphics.pipeline = direct (GpuNrDraw.direct): immediate draws, without / with the depth twin */
     ID3D11PixelShader *ps_nr_d = NULL, *ps_nr_dzd = NULL;
-    uint64_t n_direct = 0, n_direct_pass2 = 0, n_direct_twice = 0;
+    /* (lane imovd 2026-11-26) $RG_NR_IMLEAN=1: an immediate output-merger draw whose flags select none of the
+     * removed paths runs a lean PS_nr variant (nr_draw.hlsl NR_IMLEAN; NR_IMNOTEX untextured); [k][zd] */
+    enum { NRI_N = 5 };
+    ID3D11PixelShader *ps_nri[NRI_N][6] = {};   /* [variant][0 om, 1 om twin, 2 direct, 3 direct twin, 4 om twin NR_ZEARLY, 5 direct twin NR_ZEARLY (lane imclear)] */
+    const uint32_t nri_off[NRI_N] = { 0x1C00D901u, 0x1C00D900u, 0x1C009900u, 0x1C00C100u, 0x1800D900u };   /* nr_draw.hlsl NR_IMOFF of each (CMakeLists) */
+    int imlean_on = -1;
+    uint64_t n_imlean[NRI_N] = {};
+    uint64_t n_direct = 0, n_direct_pass2 = 0, n_direct_twice = 0, n_direct_pass3 = 0;
     int cplain_on = -1;
     uint64_t n_cplain = 0, n_om_uav_switch = 0;
     ID3D11Texture2D *nb_last_rtv_tex = NULL, *nb_last_uav_tex = NULL;
@@ -2150,6 +2280,7 @@ public:
         if (zclone_env == -2) { const char *e = getenv("RG_NR_ZCLONE"); zclone_env = e ? (atoi(e) != 0) : -1; }
         if (!(zclone_env >= 0 ? zclone_env != 0 : direct_hint != 0)) return false;
         if (!zdsv_on || !s.depth || !d.depth || s.zst != 2 || !s.ztex || s.w != d.w || s.h != d.h) return false;
+        op_tag(FT_TWIN);   /* (lane ftime) */
         if (!d.ztex) {
             D3D11_TEXTURE2D_DESC td = {};
             td.Width = (UINT)(d.w * scale);
@@ -2178,6 +2309,7 @@ public:
     void zsync(Target &t, int site = __builtin_LINE())
     {
         if (t.zst == 2 && t.ztex) {
+            op_tag(FT_TWIN);   /* (lane ftime) only a real copy: an empty segment would take the GPU time of the draw around it */
             ctx->CopyResource(t.tex, t.ztex);
             n_z_out++;
             for (auto &q : z_out_site) if (q.line == site || !q.line) { q.line = site; q.n++; break; }
@@ -2370,7 +2502,40 @@ public:
         if (rov_ok && FAILED(dev->CreatePixelShader(g_PS_nr_c, sizeof g_PS_nr_c, NULL, &ps_nr_c))) return false;
         if (rov_ok && zrov_ok && FAILED(dev->CreatePixelShader(g_PS_nr_cz, sizeof g_PS_nr_cz, NULL, &ps_nr_cz))) return false;
         dev->CreatePixelShader(g_PS_nr_d, sizeof g_PS_nr_d, NULL, &ps_nr_d);
+        {   /* (lane imovd) */
+            dev->CreatePixelShader(g_PS_nri_n, sizeof g_PS_nri_n, NULL, &ps_nri[0][0]);
+            dev->CreatePixelShader(g_PS_nri_nzd, sizeof g_PS_nri_nzd, NULL, &ps_nri[0][1]);
+            dev->CreatePixelShader(g_PS_nri_nd, sizeof g_PS_nri_nd, NULL, &ps_nri[0][2]);
+            dev->CreatePixelShader(g_PS_nri_ndzd, sizeof g_PS_nri_ndzd, NULL, &ps_nri[0][3]);
+            dev->CreatePixelShader(g_PS_nri_nze, sizeof g_PS_nri_nze, NULL, &ps_nri[0][4]);   /* (lane imclear) */
+            dev->CreatePixelShader(g_PS_nri_ndze, sizeof g_PS_nri_ndze, NULL, &ps_nri[0][5]);
+            dev->CreatePixelShader(g_PS_nri_s, sizeof g_PS_nri_s, NULL, &ps_nri[1][0]);
+            dev->CreatePixelShader(g_PS_nri_szd, sizeof g_PS_nri_szd, NULL, &ps_nri[1][1]);
+            dev->CreatePixelShader(g_PS_nri_sd, sizeof g_PS_nri_sd, NULL, &ps_nri[1][2]);
+            dev->CreatePixelShader(g_PS_nri_sdzd, sizeof g_PS_nri_sdzd, NULL, &ps_nri[1][3]);
+            dev->CreatePixelShader(g_PS_nri_sze, sizeof g_PS_nri_sze, NULL, &ps_nri[1][4]);   /* (lane imclear) */
+            dev->CreatePixelShader(g_PS_nri_sdze, sizeof g_PS_nri_sdze, NULL, &ps_nri[1][5]);
+            dev->CreatePixelShader(g_PS_nri_g, sizeof g_PS_nri_g, NULL, &ps_nri[2][0]);
+            dev->CreatePixelShader(g_PS_nri_gzd, sizeof g_PS_nri_gzd, NULL, &ps_nri[2][1]);
+            dev->CreatePixelShader(g_PS_nri_gd, sizeof g_PS_nri_gd, NULL, &ps_nri[2][2]);
+            dev->CreatePixelShader(g_PS_nri_gdzd, sizeof g_PS_nri_gdzd, NULL, &ps_nri[2][3]);
+            dev->CreatePixelShader(g_PS_nri_gze, sizeof g_PS_nri_gze, NULL, &ps_nri[2][4]);   /* (lane imclear) */
+            dev->CreatePixelShader(g_PS_nri_gdze, sizeof g_PS_nri_gdze, NULL, &ps_nri[2][5]);
+            dev->CreatePixelShader(g_PS_nri_t, sizeof g_PS_nri_t, NULL, &ps_nri[3][0]);
+            dev->CreatePixelShader(g_PS_nri_tzd, sizeof g_PS_nri_tzd, NULL, &ps_nri[3][1]);
+            dev->CreatePixelShader(g_PS_nri_td, sizeof g_PS_nri_td, NULL, &ps_nri[3][2]);
+            dev->CreatePixelShader(g_PS_nri_tdzd, sizeof g_PS_nri_tdzd, NULL, &ps_nri[3][3]);
+            dev->CreatePixelShader(g_PS_nri_tze, sizeof g_PS_nri_tze, NULL, &ps_nri[3][4]);   /* (lane imclear) */
+            dev->CreatePixelShader(g_PS_nri_tdze, sizeof g_PS_nri_tdze, NULL, &ps_nri[3][5]);
+            dev->CreatePixelShader(g_PS_nri_b, sizeof g_PS_nri_b, NULL, &ps_nri[4][0]);
+            dev->CreatePixelShader(g_PS_nri_bzd, sizeof g_PS_nri_bzd, NULL, &ps_nri[4][1]);
+            dev->CreatePixelShader(g_PS_nri_bd, sizeof g_PS_nri_bd, NULL, &ps_nri[4][2]);
+            dev->CreatePixelShader(g_PS_nri_bdzd, sizeof g_PS_nri_bdzd, NULL, &ps_nri[4][3]);
+            dev->CreatePixelShader(g_PS_nri_bze, sizeof g_PS_nri_bze, NULL, &ps_nri[4][4]);   /* (lane imclear) */
+            dev->CreatePixelShader(g_PS_nri_bdze, sizeof g_PS_nri_bdze, NULL, &ps_nri[4][5]);
+        }
         dev->CreatePixelShader(g_PS_nr_dzd, sizeof g_PS_nr_dzd, NULL, &ps_nr_dzd);
+        zc_init();   /* (lane zcull) */
         if (rov_ok) {
             dev->CreatePixelShader(g_PS_nr_cu, sizeof g_PS_nr_cu, NULL, &ps_nr_cu);
             if (zrov_ok) dev->CreatePixelShader(g_PS_nr_czu, sizeof g_PS_nr_czu, NULL, &ps_nr_czu);
@@ -2463,6 +2628,9 @@ public:
     void nr_release()
     {
         REL(ps_nr_d); REL(ps_nr_dzd);
+        for (int i = 0; i < NRI_N * 6; i++) REL(ps_nri[i / 6][i % 6]);   /* (lane imovd) */
+        zc_release();   /* (lane zcull) */
+        imc_release();   /* (lane imclear) */
         REL(vs_nr); REL(gs_nr); REL(ps_nr); REL(ps_nr_z); REL(ps_nr_zd); REL(ps_nr_cu); REL(ps_nr_czu); REL(ps_nr_c); REL(ps_nr_cz); REL(layout_nr); REL(cb_nr); REL(cb_nr_bones);
         REL(vs_im); REL(layout_im); REL(im_vb); REL(rs_im);
         im_vb_bytes = im_vb_off = 0;
@@ -2514,6 +2682,7 @@ public:
         nr_clock++;
         auto it = nr_mesh.find(m.id);
         if (it != nr_mesh.end()) { it->second.used = nr_clock; return &it->second; }
+        op_tag(FT_TEX);   /* (lane ftime) a mesh upload */
         if (pre_n.load()) {
             std::vector<std::pair<uint32_t, NrMeshBuf>> got;
             {
@@ -2594,6 +2763,7 @@ public:
     /* interpolated presentation (nr_interp.h): whole-target copies (pre-images, saved state) */
     int rt_clone(int src) override
     {
+        op_tag(FT_CLONE);   /* (lane ftime) */
         if (src < 0 || (size_t)src >= targets.size() || !targets[src].used) return -1;
         int depth = targets[src].depth, w = targets[src].w, h = targets[src].h;
         mk_noclear = true;
@@ -2609,6 +2779,7 @@ public:
     }
     int rt_clone_rect(int src, const GpuRect &r) override
     {
+        op_tag(FT_CLONE);   /* (lane ftime) */
         if (src < 0 || (size_t)src >= targets.size() || !targets[src].used) return -1;
         const Target &s0 = targets[src];
         if ((s0.depth && !zrov_ok) || r.x0 < 0 || r.y0 < 0 || r.x1 > s0.w || r.y1 > s0.h || r.x1 <= r.x0 || r.y1 <= r.y0) return -1;
@@ -2622,6 +2793,7 @@ public:
     }
     bool rt_put(int dst, int src) override
     {
+        op_tag(FT_LOAD);   /* (lane ftime) */
         if (dst == src || dst < 0 || src < 0 || (size_t)dst >= targets.size() || (size_t)src >= targets.size() ||
             !targets[dst].used || !targets[src].used)
             return false;
@@ -2650,6 +2822,7 @@ public:
             f->used = nr_clock;
             return f;
         }
+        op_tag(FT_TEX);   /* (lane ftime) a decode */
         if (g.tex_cached_only) return NULL;   /* replay: never from local memory */
         {
             /* $RG_NR_TEXLOG=FIRST:COUNT: log misses FIRST .. FIRST + COUNT - 1 (key, rect, cache size) */
@@ -2946,6 +3119,9 @@ public:
     }
 
 #include "nr_ovd_d3d11.inc"   /* (lane ovd 2026-11-16) $RG_NR_OVD: culling / overdraw census, measurement only */
+#include "nr_ftime_d3d11.inc"   /* (lane ftime 2026-11-26) $RG_NR_FTIME: GPU time by category per display, measurement only */
+#include "nr_zcull_d3d11.inc"   /* (lane zcull 2026-11-26) $RG_NR_ZCULL: depth-twin draws without a shader depth output */
+#include "nr_imclear_d3d11.inc"   /* (lane imclear 2026-11-26) $RG_NR_IMCLEAR: clears drawn as quads -> ClearView */
 
     bool nr_draw(const GpuNrDraw &g) override
     {
@@ -2958,6 +3134,7 @@ public:
          * store: a flush before EVERY textured draw (the store_put Map + unbind_all + a full rebind per draw) cost
          * town D3D11 ~10 % wall (out/emurt/lanes/perf/REPORT.md, source A).  A hit reads no store words, and its key
          * (content keys, nr_texreg tr_key) changes with any pending write that would reach its texels */
+        op_tag(g.im ? FT_IM : FT_MESH);   /* (lane ftime) the draw's own set-up; decodes / snapshots / twin copies below tag themselves */
         if (g.tme && g.tex_rt < 0 && !nr_find(g.dec_key, g.dec_rect, nr_hash(g.dec_key, g.dec_rect))) spre();
         if (nrt_on < 0) { const char *e = getenv("RG_NR_CPUTIME"); nrt_on = e && atoi(e) != 0; }
         if (nb_on < 0) { const char *e = getenv("RG_NR_STATECACHE"); nb_on = !(e && e[0] == '0'); }
@@ -2970,6 +3147,7 @@ public:
         const bool zr = zv && (g.crov || !zdsv_on);
         const bool zd = zv && !zr;
         if (ovd_on && ovd_enabled()) ovd_draw_check(g, zd);   /* (lane ovd) */
+        if (prof && !g.im && g.d && g.d->rt_frame) pd_no = g.d->rt_frame;   /* (lane imovd) */
         if (zr && (!ps_nr_z || !zt->uav)) return false;
         if (g.crov && (!g.im || !ct.uav || (zr ? !ps_nr_cz : (!ps_nr_c || zt)))) return false;
         const gpu_nr_draw *d = g.d;
@@ -2983,6 +3161,7 @@ public:
         /* graphics.pipeline = direct: an immediate draw with the direct shaders (never with a depth
          * ordered view: RG_NR_ZDSV=0 keeps the plain output-merger path) */
         const bool dm = g.direct && g.im && !g.crov && !zr && (zd ? ps_nr_dzd : ps_nr_d);
+        if (imc_try(g, ct, zt, zr, dm)) return true;   /* (lane imclear) */
         ID3D11BlendState *bst = dm ? nr_blend_direct(g.abe, g.d_dst, g.d_op, g.d_src, g.cmask) : nr_blend(g.abe, g.alpha_abcd, g.cmask);
         if (!bst) return false;
         if (dm) n_direct++;
@@ -3036,6 +3215,7 @@ public:
             zsync(*zt);
         }
         if (nrt_on) nt1 = nrt_now();
+        op_tag(g.im ? FT_IM : FT_MESH);   /* (lane ftime) */
         uint32_t vstart = 0;   /* the first vertex, from the bound offset */
         if (!g.im) {
             UINT stride = 28, off = 0;
@@ -3092,12 +3272,16 @@ public:
             if (force || nb.il != layout_im) { S(); ctx->IASetInputLayout(layout_im); nb.il = layout_im; }
         }
         if (force) ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        int zck = 0;   /* (lane zcull) */
         {
             float all[26][4];
             uint32_t zc = (uint32_t)(zt ? g.zfunc : GZ_OFF) | (zt && g.zwrite ? 16u : 0u);
             static int zsub = -1;
             if (zsub < 0) { const char *e = getenv("RG_NR_ZD_SUB"); zsub = !(e && e[0] == '0'); }
             if (zd && !zsub) zc |= 32u;
+            zck = zc_pick(g, zd, dm, zc);   /* (lane zcull) */
+            if (zck == 2) zc |= 64u;
+            if (zck == 3) zc |= 128u;
             memcpy(all, g.cb, sizeof g.cb);
             memcpy(&all[23][3], &zc, 4);
             nb_cb_same = nb_cb_ok && !memcmp(all, nb_cb, sizeof all);
@@ -3134,8 +3318,20 @@ public:
             }
             ID3D11PixelShader *ps = g.crov ? (zr ? (cplain ? ps_nr_czu : ps_nr_cz) : (cplain ? ps_nr_cu : ps_nr_c))
                                    : dm ? (zd ? ps_nr_dzd : ps_nr_d) : zr ? ps_nr_z : zd ? ps_nr_zd : ps_nr;
+            if (zck) ps = dm ? ps_nr_dze : (!g.im && ps_nr_zen) ? ps_nr_zen : ps_nr_ze;   /* (lane zcull) */
+            if (g.im && !g.crov && !zr) {   /* (lane imovd) the lean immediate variants: the first whose removed bits the draw has none of */
+                if (imlean_on < 0) { const char *e = getenv("RG_NR_IMLEAN"); imlean_on = e ? atoi(e) : 1; }   /* (perfint) default 1 */
+                if (imlean_on) {
+                    uint32_t fl;
+                    memcpy(&fl, &g.cb[23][0], 4);
+                    const int kd = zck ? (dm ? 5 : 4) : (dm ? 2 : 0) + (zd ? 1 : 0);   /* (lane imclear) zcull bit 1: the lean no-depth-output twins */
+                    for (int v = imlean_on == 2 ? 2 : 0; v < NRI_N; v++)   /* (2: from gslin on: fewer shader switches) */
+                        if (!(fl & nri_off[v]) && ps_nri[v][kd]) { ps = ps_nri[v][kd]; n_imlean[v]++; break; }
+                }
+            }
+            if (imc_fill) ps = imc_fill;   /* (lane imclear) */
             if (force || nb.ps != ps) { S(); ctx->PSSetShader(ps, NULL, 0); nb.ps = ps; }
-            ID3D11RasterizerState *r = g.im ? rs_im : (zd ? rs_nrzd : rs_nr)[g.cull >= 0 && g.cull <= 2 ? g.cull : 0];
+            ID3D11RasterizerState *r = g.im ? rs_im : (zck == 2 ? rs_ze : zck ? rs_ze0 : zd ? rs_nrzd : rs_nr)[g.cull >= 0 && g.cull <= 2 ? g.cull : 0];
             if (force || nb.rs != r) { S(); ctx->RSSetState(r); nb.rs = r; }
         }
         {
@@ -3223,6 +3419,17 @@ public:
         }
         OvdRec *ovr = ovd_on > 0 && !dbg_stats && !(g.im && mc) ? &ovd_tmp : NULL;   /* (lane ovd) */
         if (ovr) { ovd_tmp = OvdRec(); ovd_pre(g, mb, zd, zr, !g.im && g.cb[25][2] != 0.0f && gs_nr, *ovr); }
+        if (zck && (zc_mode & 4) && !dbg_stats && !(g.im && (mc || g.nruns > 0))) {   /* (lane zcull) check */
+            S();
+            const bool clip = !g.im && g.cb[25][2] != 0.0f && gs_nr;
+            const int ci = g.cull >= 0 && g.cull <= 2 ? g.cull : 0;
+            zc_check(g.im ? 0 : zck == 3 ? 2 : zck, zck == 3, zdv, g.im ? rs_im : rs_nrzd[ci], dm ? ps_nr_dzd : ps_nr_zd, nb.rs, nb.ps, [&]() {
+                if (g.im) { ctx->Draw(g.nim, vstart); return; }
+                if (clip) { ctx->GSSetShader(gs_nr, NULL, 0); ctx->GSSetConstantBuffers(0, 1, &cb_nr); }
+                ctx->DrawIndexed(mb->nidx, 0, 0);
+                if (clip) ctx->GSSetShader(nb_gs ? gs_nr : NULL, NULL, 0);
+            });
+        }
         if (g.im && g.nruns > 0) {
             /* runs of alternating ALPHA (A, B swapped): one blend state each */
             ID3D11BlendState *bsw = dm ? nr_blend_direct(g.abe, g.d_dst_sw, g.d_op_sw, g.d_src, g.cmask)
@@ -3273,6 +3480,21 @@ public:
                     if (ds2 != nb.ds) { ctx->OMSetDepthStencilState(ds2, 0); nb.ds = ds2; }
                     ctx->Draw(g.nim, vstart);
                     n_direct_pass2++;
+                    if (g.d_pass3 && g.d_cmask3) {
+                        /* the third draw (factor above 1): + max(Cs * F - 1, 0), the part the source clamp cut */
+                        memcpy(&all[1][0], &g.d_fl3, 4);
+                        if (SUCCEEDED(ctx->Map(cb_nr, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                            memcpy(ms.pData, all, sizeof all);
+                            ctx->Unmap(cb_nr, 0);
+                            memcpy(nb_cb, all, sizeof all);
+                            ID3D11BlendState *b3 = nr_blend_direct(g.abe, 1, 0, 0, g.d_cmask3);
+                            ID3D11DepthStencilState *ds3 = ds[ff ? g.zfunc : GZ_OFF][0];
+                            if (b3 && b3 != nb.bs) { ctx->OMSetBlendState(b3, bf, 0xFFFFFFFFu); nb.bs = b3; }
+                            if (ds3 != nb.ds) { ctx->OMSetDepthStencilState(ds3, 0); nb.ds = ds3; }
+                            ctx->Draw(g.nim, vstart);
+                            n_direct_pass3++;
+                        }
+                    }
                 }
             }
         } else if (dbg_stats && dbg_seen++ >= dbg_skip && dbg_n < 4000) {
@@ -3322,7 +3544,7 @@ public:
             if (zd) zt->zst = 2;
             else if (zr) zt->zst = 0;
         }
-        if (prof_mode == 1) pev_add(PC_NR, q0, (double)(g.scissor.x1 - g.scissor.x0) * (g.scissor.y1 - g.scissor.y0) * scale * scale);
+        if (prof_mode == 1) pev_add(g.im ? PC_NRIM : PC_NR, q0, (double)(g.scissor.x1 - g.scissor.x0) * (g.scissor.y1 - g.scissor.y0) * scale * scale);
         if (nrt_on) nt3 = nrt_now();
         if (!nb_on) unbind_all();
         if (nrt_on) {
@@ -3345,6 +3567,7 @@ public:
     int snap_next = 0;
     int snap_copy(const uint32_t *runs, int nruns) override
     {
+        ft_tag(FT_WB);   /* (lane ftime) a read: no op_gen step */
         int k = snap_next;
         if (!snap[k]) {
             D3D11_BUFFER_DESC bd = {};
@@ -3505,6 +3728,7 @@ public:
     /* the PCRTC composition into disp_tex ((out_w*scale) x (out_h*scale)) */
     bool compose(const GpuDisplay &d)
     {
+        op_tag(FT_COMPOSE);   /* (lane ftime) */
         int W = d.out_w * d.scale, H = d.out_h * d.scale;
         if (!disp_tex || disp_w != W || disp_h != H) {
             REL(disp_rtv); REL(disp_srv); REL(disp_tex); REL(disp_staging);
@@ -3651,6 +3875,7 @@ public:
     }
     int share_out(ID3D11Texture2D *src, int W, int H)
     {
+        op_tag(FT_OUT);   /* (lane ftime) */
         ShareSlot *sp = share_acquire(W, H, false);
         if (!sp) return -1;
         ctx->CopyResource(sp->tex, src);
@@ -3686,6 +3911,7 @@ public:
 
     int readback(ID3D11Texture2D *staging, ID3D11Texture2D *src, int W, int H, uint32_t *out)
     {
+        op_tag(FT_OUT);   /* (lane ftime) */
         if (!out) return share_out(src, W, H);
         if (lag) return readback_lag(src, W, H, out);
         ctx->CopyResource(staging, src);
@@ -3698,6 +3924,67 @@ public:
         return 0;
     }
 
+    /* ---- (lane ftime 2026-11-26) $RG_NR_REPRESENT=1 (default 0): a window present whose display is the one
+     * composed for the present before -- the same display description (the field parity only when the display
+     * reads fields, U[0].w) and no backend operation since that could change what it reads (op_gen: every
+     * hooked write op -- draws, target / store / mirror / CLUT operations, clears, copies, creates, destroys,
+     * a scale change -- counts; composing and presenting do not) -- is not composed and copied again: the
+     * shared slot holding that image is handed to the presenter once more (keyed mutex 0 -> 1, no GPU work).
+     * Retail cadence and host pacing present every field while the game draws a frame every second one, so
+     * every other present is such a repeat.  Only when the slot is free at once (AcquireSync(0, 0)); else the
+     * ordinary compose + copy.  The picture is the slot's own bytes: identical by construction. */
+    uint64_t op_gen = 1;
+    int represent = -1;
+    bool rep_ok = false;
+    uint64_t rep_gen = 0;
+    GpuDisplay rep_d = {};
+    HANDLE rep_h = NULL;
+    uint64_t n_rep = 0, n_rep_busy = 0, n_rep_miss = 0;
+    void op_tag(int cat)
+    {
+        if (cat != FT_COMPOSE && cat != FT_POST && cat != FT_OUT) op_gen++;
+        ft_tag(cat);
+    }
+    static GpuDisplay rep_norm(const GpuDisplay &d)
+    {
+        GpuDisplay n;
+        memset(&n, 0, sizeof n);
+        n = d;
+        if (!n.field_sel) n.field = 0;   /* (PS_display reads the parity only with field_sel) */
+        return n;
+    }
+    /* the repeat, when it applies: 1 = presented (sh_last = the slot), 0 = compose as usual */
+    int represent_try(const GpuDisplay &d)
+    {
+        if (represent < 0) { const char *e = getenv("RG_NR_REPRESENT"); represent = e && e[0] == '1'; }
+        if (!represent || !disp_tex) return 0;
+#if NR_IMG
+        const bool st = (store_rd & SR_DISP) && st_srv && ((d.c[0].en && d.c[0].rt < 0) || (d.c[1].en && d.c[1].rt < 0));
+#else
+        const bool st = true;
+#endif
+        if (st) spre();   /* (pending store writes reach the store first: they count in op_gen) */
+        const GpuDisplay n = rep_norm(d);
+        if (!rep_ok || rep_gen != op_gen || memcmp(&n, &rep_d, sizeof n) != 0) { n_rep_miss++; return 0; }
+        ShareSlot &s = shs[sh_cur ^ 1];   /* the slot share_done handed out last */
+        if (!s.tex || s.h != rep_h || s.w != disp_w || s.ht != disp_h) { n_rep_miss++; return 0; }
+        if (s.km->AcquireSync(0, 0) != S_OK) { n_rep_busy++; return 0; }   /* the presenter still has it */
+        op_tag(FT_OUT);
+        s.km->ReleaseSync(1);
+        ctx->Flush();
+        sh_last = (void *)s.h;
+        n_rep++;
+        return 1;
+    }
+    void represent_note(const GpuDisplay &d, int rc)
+    {
+        if (represent <= 0) return;
+        rep_ok = rc == 0 && sh_last != NULL;
+        rep_gen = op_gen;
+        rep_d = rep_norm(d);
+        rep_h = (HANDLE)sh_last;
+    }
+
     int display(const GpuDisplay &d, uint32_t *out) override
     {
         if (ovd_on > 0) ovd_display();   /* (lane ovd) */
@@ -3707,6 +3994,10 @@ public:
         /* (gfxquick) RG_PRESENT_NOCOPY: the window's frame (out == NULL) composed straight into the
          * shared texture (the display size of the frame before; a size change composes again) */
         if (share_nocopy < 0) { const char *e = getenv("RG_PRESENT_NOCOPY"); share_nocopy = e && e[0] == '1'; }
+        if (!out && share_nocopy <= 0 && represent_try(d)) {   /* (lane ftime) RG_NR_REPRESENT */
+            ft_display_end();
+            return 0;
+        }
         if (!out && share_nocopy > 0 && disp_tex) {
             ShareSlot *shd = share_acquire(disp_w, disp_h, true);
             if (shd) {
@@ -3722,6 +4013,9 @@ public:
             rc = readback(disp_staging, disp_tex, disp_w, disp_h, out);
         }
         if ((prof_mode == 1 || prof_mode == 3) && pq_next > 1024) prof_collect();
+        if (!out && share_nocopy <= 0) represent_note(d, rc);   /* (lane ftime) RG_NR_REPRESENT */
+        else rep_ok = false;
+        ft_display_end();   /* (lane ftime) */
         return rc;
     }
 
@@ -3753,6 +4047,7 @@ public:
     void post_pass(ID3D11PixelShader *ps, ID3D11ShaderResourceView *src, PostTex &dst,
                    const float pf[4][4], const uint32_t pq[2][4])
     {
+        op_tag(FT_POST);   /* (lane ftime) */
         unbind_all();
         uint8_t cbd[6 * 16];
         memcpy(cbd, pf, 64);
@@ -3797,6 +4092,7 @@ public:
 
     int display_post(const GpuDisplay &d, const GpuPost &p, uint32_t *out) override
     {
+        rep_ok = false;   /* (lane ftime) RG_NR_REPRESENT: display() only */
         if (ovd_on > 0) ovd_display();   /* (lane ovd) */
         if (!compose(d)) return -1;
         ID3D11ShaderResourceView *cur = disp_srv;
@@ -3854,15 +4150,20 @@ public:
                 st.w = cw; st.h = ch; st.fmt = DXGI_FORMAT_R8G8B8A8_UNORM; st.tex = shd->tex; st.rtv = shd->rtv;
                 post_pass(ps_final, cur, st, pf, pq);
                 n_share[1]++;
-                return share_done(*shd, cw, ch);
+                const int rs = share_done(*shd, cw, ch);
+                ft_display_end();   /* (lane ftime) */
+                return rs;
             }
             post_pass(ps_final, cur, post[2], pf, pq);
         }
-        return readback(post_staging, post[2].tex, cw, ch, out);
+        const int rb = readback(post_staging, post[2].tex, cw, ch, out);
+        ft_display_end();   /* (lane ftime) */
+        return rb;
     }
 
     void set_scale(int s) override
     {
+        op_gen++;   /* (lane ftime) RG_NR_REPRESENT */
         unbind_all();
         rt_pool_free();
         scale = s;

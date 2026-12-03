@@ -1904,6 +1904,12 @@ static void gs_marker(void *user, gpu_renderer *gr, gpu_gs *gs, uint64_t value)
 }
 /* the native draw of record id (worker): from the marker's register write, or queued as a
  * typed draw at an order token (nr_api3d.h) */
+static int proj_keep(void)
+{
+    static int k = -1;
+    if (k < 0) { const char *e = getenv("RG_RT_PROJKEEP"); k = e && e[0] == '1'; }
+    return k;
+}
 static void rec_draw(gpu_renderer *gr, gpu_gs *gs, uint32_t id)
 {
     nr_rec *r;
@@ -2030,6 +2036,10 @@ static void rec_draw(gpu_renderer *gr, gpu_gs *gs, uint32_t id)
         lmat = r->src[6];
         memcpy(lc, r->c, sizeof lc);
     }
+    /* (rtshadow) the game's projected shadow map (TaskDrawShadowMap_1f70f0: caster pass into the map and receiver pass,
+     * both NRV_PROJ) gives way to the ray-traced character shadows, as the shadow volumes do (draw_shadow_im); the
+     * skipped program's state above is kept.  $RG_RT_PROJKEEP=1: drawn anyway (the double shadow) */
+    if ((r->variant & NRV_PROJ) && !proj_keep() && gpu_nr_rt_chars_shadow(gr)) { g_sh_rtsup++; g_st.drawn++; c3_end(C3_W_MESH, t0); return; }
     gpu_ip_set_mesh(id);   /* (interpolated presentation: the recorder tags the draw) */
     t1 = c3_begin();
     nr_c3_sample_enter();   /* (cut3d2) RG_NR_C3DSAMPLE */

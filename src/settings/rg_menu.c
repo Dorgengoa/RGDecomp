@@ -13,7 +13,7 @@ static const char *const k_page_titles[][2] = {
     { "display", "Display" }, { "graphics", "Graphics" }, { "audio", "Audio" },
     { "accessibility", "Accessibility" }, { "saves", "Saves" },
     { "controls", "Controls" }, { "controls_ui", "Menu controls" }, { "gameplay", "Gameplay" },
-    { "system", "System" }, { "presets", "Presets & save" },
+    { "system", "System" }, { "cheats", "Cheats" }, { "presets", "Presets & save" },
 };
 
 /* Bindings of these categories can't drop to zero (the menu must stay

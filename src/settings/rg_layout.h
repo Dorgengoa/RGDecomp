@@ -65,6 +65,18 @@ void rg_layout_set_ui_scale(float u);
  * menus' 4:3 block flush left (left != 0; margin = fraction of the canvas width in, at most
  * centred) or centred (0: the stage 3 layout, Original).  $RG_MENU_LEFT overrides it. */
 void rg_layout_set_menu_position(int left, float margin);
+/* graphics.menu_content (lane widecenter): 0 off (with the menu), 1 shift (the content of the
+ * listed screens centred right of the menu column); $RG_MENU_CONTENT=0..3 overrides it */
+void rg_layout_set_menu_content(int mode);
+/* the widget UiDrawWidgets_291910 draws (its texture name): screen recognition for menu_content */
+void rg_layout_widget_begin(const void *ctx, const void *name, int x, int y);
+void rg_layout_widget_end(void);
+/* (widedlg) the widget's sprites span x0..x1 (4:3 screen px): a window reaching into the menu
+ * column moves with the content as a whole (menu content placement) */
+void rg_layout_widget_extent(float x0, float x1);
+/* a popup over the menu column's top corner is open (the item sort menu): its pieces there go
+ * with the content instead of staying with the corner (0 = none; y = the popup's top row) */
+void rg_layout_popup_top(int y);
 /* a menu task that stays centred whatever the menu position (help sheets, battle results) */
 void rg_layout_menu_centred_task(const void *fn);
 /* (lane inswide 2026-11-13, docs/WIDESCREEN.md "Insectron versus screens") a task whose 2D is a
@@ -172,6 +184,23 @@ void rg_layout_elem_end(void);
  * Not nested; one bracket a frame. */
 void rg_layout_follow_begin(const void *task_fn);
 void rg_layout_follow_end(void);
+/* (bhudwide 2026-11-30) the field / battle HUD's own widget set is being drawn
+ * (normal_FieldHudDraw_4f54e0 override, around UiDrawWidgets_291910 of the HUD object), and the
+ * widget about to be drawn belongs to the tree under widget `root_id` (UiDrawWidgets_291910
+ * override, after rg_layout_widget_begin; rg_layout_widget_end clears it).  The HUD's pop-ups
+ * get a fixed anchor (rg_layout_hud_pin) instead of the per-frame cluster rule: the ally
+ * suggestion window (roots 0x5F, 0x73) the centre, like the party row it sits on (the whole
+ * window, x 33..388, is centre by the cluster rule; its badge alone while it opens, x 33..103,
+ * was left, then the window jumped 64 4:3 px when its bar appeared); the message log (root
+ * 0x79, text flush left at x 40 under the weapon bar) the left (a long line's centre crossed
+ * x 171: centre; a short one, or the log scrolling up against the weapon bar, flipped it and
+ * the bar).  Pinned packets are counted apart in the identities and grouped only with each
+ * other.  RG_LAYOUT_HUD_PIN=0: off (as before).  docs/WIDESCREEN.md "Battle HUD pop-ups". */
+void rg_layout_hud_begin(void);
+void rg_layout_hud_end(void);
+void rg_layout_widget_root(int root_id);
+/* the anchor a HUD widget tree is pinned to (RG_ANCHOR_NONE: not pinned) */
+int rg_layout_hud_pin(int root_id);
 /* stage 3: the main menu's portrait-circle copy of the field frame
  * (MenuCaptureScreenTex_298810 override): resampled from the wide frame so it holds what
  * the 4:3 copy holds.  src = the frame download at row 106 (512 RGBA32 pixels a row),
@@ -210,6 +239,7 @@ typedef struct rg_layout_xref {
 typedef struct rg_layout_stats {
     unsigned packets, groups, moved, full, ztest, suppressed, verts, about, menu, capture, strips, inherited;
     unsigned followed;   /* rg_layout_follow_begin: packets that took the followed task's anchor */
+    unsigned pinned;     /* rg_layout_widget_root: HUD pop-up packets drawn with a pinned anchor */
 } rg_layout_stats;
 void rg_layout_get_stats(rg_layout_stats *st);
 

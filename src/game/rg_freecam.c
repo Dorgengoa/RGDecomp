@@ -308,6 +308,16 @@ int rg_freecam_draw_copy(void *cam)
         return 0;
     if (!g_pose_ok)
         pose_from(e, t);   /* starts at the game camera (and R / North comes back here) */
+    if (logon() && g_last_fc == 0)
+        fprintf(stderr, "FREECAM game camera eye=%.1f,%.1f,%.1f at=%.1f,%.1f,%.1f\n", e[0], e[1], e[2], t[0], t[1], t[2]);
+    {   /* RG_FREECAM_LOOK="ex,ey,ez,tx,ty,tz" (tests, lane dorginsect): a fixed world pose to start from */
+        static int done;
+        float le[3], lt[3];
+        const char *lk = getenv("RG_FREECAM_LOOK");
+        if (!done && lk && sscanf(lk, "%f,%f,%f,%f,%f,%f", &le[0], &le[1], &le[2], &lt[0], &lt[1], &lt[2]) == 6)
+            pose_from(le, lt);
+        done = 1;
+    }
     float dt = g_last_fc ? (float)(g_field - g_last_fc) : 0.0f;
     if (dt > 4)
         dt = 4;

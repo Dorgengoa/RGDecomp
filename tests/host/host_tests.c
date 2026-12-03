@@ -26,6 +26,7 @@
 #include "rg_menu.h"
 #include "rg_settings.h"
 #include "ps2k.h"   /* the pacing hook must have ps2k_pacing_fn's exact type */
+static int tile_inset_off(void) { const char *e = getenv("RG_LAYOUT_TILE_INSET"); return e && *e == '0'; }
 
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { g_fail++; if (g_fail < 40) \
@@ -1359,6 +1360,50 @@ static void wide_layout(void)
         CHECK_EQ(fx[2], 83);                    /* RG_LAYOUT_FOLLOW=0: as before */
         rg_layout_set_frame(1.0f, 60);
     }
+    /* (bhudwide) HUD pop-ups keep a pinned anchor (rg_layout_hud_begin + rg_layout_widget_root):
+     * the suggestion window's badge alone (x 33..103, the left third) is centred like the whole
+     * window; a log line (x 40..345, centre third by its own rectangle) stays left, and a
+     * left-third element it touches (the weapon bar, 8..169) is not dragged to the centre with it.
+     * Outside the HUD bracket, or with RG_LAYOUT_HUD_PIN=0: as before. */
+    {
+        static const int hud_task = 1;
+        CHECK_EQ(rg_layout_hud_pin(0x5F), RG_ANCHOR_CENTER);
+        CHECK_EQ(rg_layout_hud_pin(0x73), RG_ANCHOR_CENTER);
+        CHECK_EQ(rg_layout_hud_pin(0x79), RG_ANCHOR_LEFT);
+        CHECK_EQ(rg_layout_hud_pin(0x28), RG_ANCHOR_NONE);
+        int bx[2], lx[2], wx[2];
+        for (int mode = 0; mode < 2; mode++) {
+            rg_layout_set_frame(1.0f, 70 + 10 * mode);
+            for (int fr = 0; fr < 3; fr++) {
+                rg_layout_set_frame(0.75f, 71 + 10 * mode + fr);
+                rg_layout_task_begin(&hud_task);
+                if (mode == 0) rg_layout_hud_begin();
+                lpkt_build(8, 169, 0, 0, 511);            /* weapon bar: no pinned root */
+                rg_layout_widget_root(0x10);
+                lj_layout(g_lpkt, NULL);
+                wx[mode] = lpkt_x(0);
+                lpkt_build(40, 345, 0, 0, 511);           /* log line, same rows (overlaps the bar) */
+                rg_layout_widget_root(0x79);
+                lj_layout(g_lpkt, NULL);
+                lx[mode] = lpkt_x(0);
+                rg_layout_widget_end();
+                lpkt_build(33, 103, 0, 0, 511);           /* suggestion badge */
+                rg_layout_widget_root(0x5F);
+                lj_layout(g_lpkt, NULL);
+                bx[mode] = lpkt_x(0);
+                rg_layout_widget_end();
+                if (mode == 0) rg_layout_hud_end();
+                rg_layout_task_end();
+            }
+        }
+        CHECK_EQ(bx[0], 89);                    /* pinned centre: 256 + (33 - 256) * 0.75 = 88.75 */
+        CHECK_EQ(lx[0], 30);                    /* pinned left: 40 * 0.75 */
+        CHECK_EQ(wx[0], 6);                     /* the bar keeps its own left: 8 * 0.75 */
+        CHECK_EQ(bx[1], 89);                    /* not in the HUD: the badge joins the group 8..345: centre */
+        CHECK_EQ(lx[1], 94);                    /*   the line too: 256 + (40 - 256) * 0.75 = 94 */
+        CHECK_EQ(wx[1], 70);                    /*   and the bar is dragged to the centre: 256 + (8 - 256) * 0.75 */
+        rg_layout_set_frame(1.0f, 99);
+    }
 }
 
 /* Widescreen stage 3 (USER 2026-10-19: no aspect switch for menus): a full-screen
@@ -2140,7 +2185,9 @@ static void wide_sides(void)
     /* (menupolish 11-11) copies position by position: copy 3 of the first pass is qwords
      * 16..19 after the PRIM (copies 1 and 2 of both passes first) */
     CHECK_EQ(((int)(g_sbuf[2 * (q + 1 + 16 + 3)] & 0xFFFF) - L + 8) / 16, 534);
-    CHECK_EQ((int)(g_sbuf[2 * (q + 1 + 16 + 2)] & 0x3FFF), 170 * 16);  /* the tile's own U */
+    /* the tile's own U, inset by 1/2 + 1/16 texel at its right end (widedlg 2026-11-25: tile_inset,
+     * no joint lines on a squeezed screen; RG_LAYOUT_TILE_INSET=0: 170 * 16) */
+    CHECK_EQ((int)(g_sbuf[2 * (q + 1 + 16 + 2)] & 0x3FFF), tile_inset_off() ? 170 * 16 : 170 * 16 - 9);
     /* (menupolish 11-11, USER "a visual break in the top border") each tile drawn as a
      * black translucent shadow, then the art (UiDrawSpriteMaybe_2929d0), colours by A+D
      * RGBAQ: at every copy the shadow comes first and the art last, each with its colour

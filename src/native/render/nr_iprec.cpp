@@ -28,6 +28,7 @@
 #include <cmath>
 #include <deque>
 #include <map>
+#include <set>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -84,8 +85,9 @@ struct Stats {
     uint64_t replays, replay_draws, replay_interp, replay_stale, replay_notex, replay_bad;
     uint64_t saves, restores, put_fail, pre_skipped;
     uint64_t pc_plans, pc_plan_skip, pc_plan_cmds, pc_plan_cuts, pc_passes, pc_skipped, pc_taken, pc_put, pc_fail;
-    uint64_t im_draws, im_paired, im_tris, im_tris_lerped, trimmed, zs_strips, zs_groups, zs_groups_all, zs_pose, zs_widened;
+    uint64_t im_draws, im_paired, im_tris, im_tris_lerped, trimmed, zs_strips, zs_groups, zs_groups_all, zs_pose, zs_widened, zs_anchored, zs_char_exact, zs_anc_refused, imcam_tris, imcam_refused, imcam_draws, im_whole_refused;
     uint64_t oom;                /* logs ended by std::bad_alloc while recording (IpRec::oom) */
+    uint64_t cow_deferred, cow_taken, cow_live, cow_borrowed, cow_cloned;   /* (lane ipass, $RG_INTERP_COW) */
     /* (vkdirect) depth loads recorded: over the whole target / kept as whole clones / over a part;
      * replays that put a whole clone back; the parts' share of their target (sum) */
     uint64_t zl_cover, zl_whole, zl_rect, zl_put;
@@ -159,8 +161,14 @@ public:
     void free_slot(int i)
     {
         Slot &s = slot[i];
-        for (Pre &p : s.pre)
+        for (Pre &p : s.pre) {
+            if (p.img >= 0 && !borrowed.empty() && borrowed.count(p.img)) {   /* (lane ipass) a pass still shows it */
+                for (auto it = redir.begin(); it != redir.end();) it = it->second == p.img ? redir.erase(it) : std::next(it);
+                borrowed.erase(p.img);
+            }
             if (p.img >= 0) in->rt_destroy(p.img);
+            if (p.img == PRE_DEFERRED && (size_t)p.id < ndef.size() && ndef[(size_t)p.id]) ndef[(size_t)p.id]--;
+        }
         for (Cmd &c : s.cmds)
             if (c.img >= 0) in->rt_destroy(c.img);
         s.pre.clear();
@@ -172,8 +180,46 @@ public:
         s.bad = 0;
         s.gen = ++gen_clock;
     }
-    /* a write to target id is coming: its pre-image first (pre-existing targets, once per log) */
-    void writes(int id)
+    /* (lane ipass 2026-11-26, $RG_INTERP_COW bits, default 0; docs/NATIVE-RENDER.md "Interpolated passes at 5x
+     * (ipass)") pre-images of targets a frame only reads.  ~60 % of a frame's pre-images are targets it only reads
+     * (copy sources: the HUD / text strips, textures), most never written again while the log is kept.
+     *   1 borrow: a pass that only reads a pre-existing target (no replayed command writes it; a depth binding
+     *     counts as a write) reads its pre-image directly instead of a temporary cloned from it (one whole-target
+     *     copy less per such target per pass);
+     *   2 defer (copy on write): a log whose first touch of a pre-existing target is a read keeps no copy
+     *     (PRE_DEFERRED); the copy is taken just before the next write to that target through this wrapper
+     *     (draw colour / depth, copy / reinterpretation destination, load, clear, put, resize, destroy: cow_wr),
+     *     so it holds the same pixels a copy at the first touch would.  A pass reads a still deferred target
+     *     live when it does not write it (nothing wrote it since the log began), else clones it then.
+     * Only with the redirected replay (a pass writes no pre-existing target). */
+    enum { PRE_DEFERRED = -3 };
+    std::vector<uint32_t> ndef;   /* per target id: deferred pre-images of it in the slots */
+    static int cow_mode()
+    {
+        static int m = -1;
+        if (m < 0) { const char *e = getenv("RG_INTERP_COW"); m = e && *e ? atoi(e) : 0; if (!redirect_on()) m = 0; }
+        return m;
+    }
+    /* a write to target id through this wrapper is coming (recording or not; never from a replay): every
+     * deferred pre-image of it gets its copy first */
+    void cow_wr(int id)
+    {
+        if (replaying || id < 0 || (size_t)id >= ndef.size() || !ndef[(size_t)id]) return;
+        for (int i = 0; i < NR_IP_SLOTS; i++)
+            for (Pre &p : slot[i].pre)
+                if (p.id == id && p.img == PRE_DEFERRED) {
+                    gt(GPT_PRE);
+                    p.img = in->rt_clone(id);
+                    gt_end();
+                    ndef[(size_t)id]--;
+                    st.cow_taken++;
+                    if (p.img < 0) { st.pre_fail++; slot[i].bad = 1; }
+                    else st.pre_images++;
+                }
+    }
+    /* a write to target id is coming: its pre-image first (pre-existing targets, once per log);
+     * rd: the command only reads id (a copy-on-write candidate, $RG_INTERP_COW bit 2) */
+    void writes(int id, bool rd = false)
     {
         if (cur < 0 || replaying || id < 0) return;
         Slot &s = slot[cur];
@@ -183,7 +229,17 @@ public:
         Pre p;
         p.id = id;
         p.life = life_of(id);
+        if (rd && (cow_mode() & 2)) {
+            p.img = PRE_DEFERRED;
+            if ((size_t)id >= ndef.size()) ndef.resize((size_t)id + 1, 0);
+            ndef[(size_t)id]++;
+            st.cow_deferred++;
+            s.pre.push_back(p);
+            return;
+        }
+        gt(GPT_PRE);
         p.img = in->rt_clone(id);
+        gt_end();
         if (p.img < 0) { st.pre_fail++; s.bad = 1; }
         else st.pre_images++;
         s.pre.push_back(p);
@@ -231,6 +287,18 @@ public:
         return c;
     }
     bool recording() const { return cur >= 0 && !replaying; }
+    /* (lane ipass) $RG_IPASS_GTAG=1 with $RG_GPU_PROFILE=4 (measurement): the real frames' commands get their
+     * own GPU segments too (keys GPT_GTAG + category: game mesh / immediate draws, copies, loads, creates,
+     * reinterpretations, pre-images and load clones of the recorder), so a pass compares with the frame it
+     * replays.  gt() before the command, gt_end() after (back to GPT_GAME). */
+    static int gtag_on()
+    {
+        static int on = -1;
+        if (on < 0) { const char *e = getenv("RG_IPASS_GTAG"); on = e && e[0] == '1'; }
+        return on;
+    }
+    void gt(int cat) { if (!replaying && gtag_on()) in->prof_tag(GPT_GTAG + cat); }
+    void gt_end() { if (!replaying && gtag_on()) in->prof_tag(GPT_GAME); }
     /* $RG_INTERP_MEMLOG=1 (measurement, gfxperf10): host bytes each slot holds, one stderr line per
      * frame boundary (the slot just recorded + all slots), peaks at exit (gpu_ip_stats) */
     static int memlog_on()
@@ -272,7 +340,9 @@ public:
     bool zrov() const override { return in->zrov(); }
     int rt_create(int depth, int w, int h) override
     {
+        gt(GPT_CREATE);
         int id = in->rt_create(depth, w, h);
+        gt_end();
         if (id >= 0) {
             bump(id);
             tset(id, depth, w, h);   /* (vkdirect) */
@@ -293,6 +363,7 @@ public:
     }
     void rt_resize(int id, int w, int h) override
     {
+        cow_wr(id);
         if (recording()) {
             try {
                 writes(id);
@@ -307,6 +378,7 @@ public:
     }
     void rt_destroy(int id) override
     {
+        cow_wr(id);   /* (lane ipass: a deferred pre-image's content goes with it) */
         tset(id, 0, 0, 0);   /* (vkdirect) */
         if (recording() && id >= 0) {
             try {
@@ -321,6 +393,7 @@ public:
     }
     void rt_clear(int id) override
     {
+        cow_wr(id);
         if (recording()) {
             try {
                 writes(id);
@@ -334,6 +407,7 @@ public:
     }
     void rt_load(int id, uint32_t bp, uint32_t bw, int psm, const GpuRect &r) override
     {
+        cow_wr(id);
         if (recording()) {
             try {
                 writes(id);
@@ -347,7 +421,9 @@ public:
                 in->rt_load(id, bp, bw, psm, r);
                 return;
             }
+            gt(GPT_LOAD);
             in->rt_load(id, bp, bw, psm, r);
+            gt(GPT_SAVE);   /* (lane ipass: the load's clone for the replay, counted as "save") */
             /* the target after the load: the replay puts it back (local memory is not the same
              * then: the core makes it current from live targets before a load) */
             {
@@ -372,9 +448,12 @@ public:
                 }
                 if (cl.img < 0) cl.img = in->rt_clone(id);
             }
+            gt_end();
             return;
         }
+        gt(GPT_LOAD);
         in->rt_load(id, bp, bw, psm, r);
+        gt_end();
     }
     /* (gsm stage B) the store: not a target, forwarded (a replay never reads it) */
     bool store_grow(uint32_t cap) override { return in->store_grow(cap); }
@@ -386,6 +465,7 @@ public:
     /* (cut10) texels into a target: recorded as a load is (the replay puts the target's rectangle back as the call left it) */
     bool rt_load_px(int id, const GpuRect &r, const uint32_t *px) override
     {
+        cow_wr(id);
         if (!recording()) return in->rt_load_px(id, r, px);
         try {
             writes(id);
@@ -414,7 +494,7 @@ public:
         if (recording()) {
             try {
                 writes(dst);
-                writes(src);
+                writes(src, src != dst);
                 Cmd &c = add(C_COPY);
                 c.rt[0] = dst; c.life[0] = life_of(dst);
                 c.rt[1] = src; c.life[1] = life_of(src);
@@ -422,7 +502,11 @@ public:
                 st.copies++;
             } catch (const std::bad_alloc &) { oom(); }
         }
-        return in->rt_copy(dst, dx, dy, src, sr);
+        cow_wr(dst);
+        gt(GPT_COPY);
+        bool ok = in->rt_copy(dst, dx, dy, src, sr);
+        gt_end();
+        return ok;
     }
     bool rt_reinterpret(int dst, uint32_t dbp, uint32_t dbw, int dpsm, const GpuRect &dr, int src, uint32_t sbp, uint32_t sbw,
                         int spsm, const GpuRect &sr) override
@@ -430,7 +514,7 @@ public:
         if (recording()) {
             try {
                 writes(dst);
-                writes(src);
+                writes(src, src != dst);
                 Cmd &c = add(C_REINT);
                 c.rt[0] = dst; c.life[0] = life_of(dst);
                 c.rt[1] = src; c.life[1] = life_of(src);
@@ -438,7 +522,11 @@ public:
                 c.bp2 = sbp; c.bw2 = sbw; c.psm2 = spsm; c.r2 = sr;
             } catch (const std::bad_alloc &) { oom(); }
         }
-        return in->rt_reinterpret(dst, dbp, dbw, dpsm, dr, src, sbp, sbw, spsm, sr);
+        cow_wr(dst);
+        gt(GPT_REINT);
+        bool ok = in->rt_reinterpret(dst, dbp, dbw, dpsm, dr, src, sbp, sbw, spsm, sr);
+        gt_end();
+        return ok;
     }
     int rt_read(int id, const GpuRect &r, uint32_t *out) override { return in->rt_read(id, r, out); }
     void set_clut(const GpuClutCB &c) override { in->set_clut(c); }
@@ -474,13 +562,16 @@ public:
         }
         return d2;
     }
+    std::set<int> borrowed;   /* (lane ipass, $RG_INTERP_COW bit 1) pre-images a pass reads directly (owned by their slot) */
     void drop_redir()
     {
         for (auto &kv : redir) {
+            if (borrowed.count(kv.second)) continue;
             in->rt_destroy(kv.second);
             bump(kv.second);
         }
         redir.clear();
+        borrowed.clear();
     }
     void note_display(const GpuDisplay &d)
     {
@@ -523,7 +614,7 @@ public:
                 /* pre-images of what the draw writes and reads (a target read may be gone at replay) */
                 writes(g.color_rt);
                 writes(g.depth_rt);
-                writes(g.tex_rt);
+                writes(g.tex_rt, g.tex_rt != g.color_rt && g.tex_rt != g.depth_rt);
                 Cmd &c = add(C_DRAW);
                 c.g = g;
                 if (g.d) { c.d = *g.d; c.has_d = 1; }
@@ -544,7 +635,10 @@ public:
                 st.draws++;
             } catch (const std::bad_alloc &) { oom(); }
         }
+        if (!replaying) { cow_wr(g.color_rt); cow_wr(g.depth_rt); }
+        gt(g.im ? GPT_IM : GPT_MESH);
         bool ok = in->nr_draw(g);
+        gt_end();
         sync();
         return ok;
     }
@@ -552,7 +646,7 @@ public:
     void nr_mesh_prewarm(const gpu_nr_mesh &m) override { in->nr_mesh_prewarm(m); }
     void nr_mesh_release(uint32_t id) override { in->nr_mesh_release(id); sync(); }   /* (cut3d4) */
     int rt_clone(int src) override { return in->rt_clone(src); }
-    bool rt_put(int dst, int src) override { return in->rt_put(dst, src); }
+    bool rt_put(int dst, int src) override { cow_wr(dst); return in->rt_put(dst, src); }
     void prof_tag(int cat) override { in->prof_tag(cat); }
     int rt_clone_rect(int src, const GpuRect &r) override { return in->rt_clone_rect(src, r); }
 
@@ -643,17 +737,29 @@ public:
         /* (redirected) the pre-existing targets the replayed commands touch: only they need a
          * temporary (the others' pre-images would be copied for nothing) */
         std::vector<char> touched;
+        std::vector<char> wtouched;   /* (lane ipass, $RG_INTERP_COW) the targets a replayed command writes */
+        const int cow = rd ? cow_mode() : 0;
         if (rd) {
             auto tch = [&touched](int id) {
                 if (id < 0) return;
                 if ((size_t)id >= touched.size()) touched.resize((size_t)id + 1, 0);
                 touched[(size_t)id] = 1;
             };
+            auto wtch = [&wtouched](int id) {
+                if (id < 0) return;
+                if ((size_t)id >= wtouched.size()) wtouched.resize((size_t)id + 1, 0);
+                wtouched[(size_t)id] = 1;
+            };
             for (int i = 0; i < n; i++) {
                 const Slot &s = slot[sl[i]];
                 for (size_t ci = 0; ci < lims[(size_t)i] && ci < s.cmds.size(); ci++) {
                     if (need && !(*need)[(size_t)i][ci]) continue;
                     for (int k = 0; k < 3; k++) tch(s.cmds[ci].rt[k]);
+                    if (cow) {
+                        const Cmd &c = s.cmds[ci];
+                        wtch(c.rt[0]);   /* (draw colour, copy / reinterpretation destination, load, clear, resize, create, destroy) */
+                        if (c.k == C_DRAW) wtch(c.rt[1]);   /* (a depth binding counts as a write) */
+                    }
                 }
             }
             tch(disp_rt[0]);
@@ -665,13 +771,31 @@ public:
             std::map<int, uint32_t> born;
             for (int i = 0; i < n; i++) {
                 for (const Pre &p : slot[sl[i]].pre) {
-                    bool skip = p.img < 0 || born.count(p.id);
+                    bool skip = (p.img < 0 && p.img != PRE_DEFERRED) || born.count(p.id);
                     for (int d : done)
                         if (d == p.id) skip = true;
                     if (skip) continue;
                     done.push_back(p.id);
+                    const bool pw = (size_t)p.id < wtouched.size() && wtouched[(size_t)p.id];
                     if (rd && !((size_t)p.id < touched.size() && touched[(size_t)p.id])) {
                         st.pre_skipped++;
+                    } else if (rd && p.img == PRE_DEFERRED && !pw && life_of(p.id) == p.life) {
+                        st.cow_live++;   /* (lane ipass) read live: nothing wrote it since the log began */
+                    } else if (rd && p.img == PRE_DEFERRED) {
+                        int t = life_of(p.id) == p.life ? in->rt_clone(p.id) : -1;   /* (written by this pass: its temporary) */
+                        if (t >= 0) {
+                            bump(t);
+                            tmp[p.id] = t;
+                            redir[p.id] = t;
+                            st.cow_cloned++;
+                        } else
+                            st.put_fail++;
+                    } else if (rd && (cow & 1) && !pw) {
+                        /* (lane ipass) only read by this pass: its pre-image itself */
+                        tmp[p.id] = p.img;
+                        if (life_of(p.id) == p.life) redir[p.id] = p.img;
+                        borrowed.insert(p.img);
+                        st.cow_borrowed++;
                     } else if (rd) {
                         /* a temporary from its pre-image; the compose reads it when displayed */
                         int t = in->rt_clone(p.img);
@@ -726,6 +850,7 @@ public:
         for (auto &kv : tmp) {
             auto r = redir.find(kv.first);
             if (r != redir.end() && r->second == kv.second) continue;   /* (kept for the compose) */
+            if (borrowed.count(kv.second)) continue;   /* (lane ipass: its slot's pre-image) */
             in->rt_destroy(kv.second);
             bump(kv.second);
         }
@@ -795,8 +920,61 @@ public:
         mix(&nr, sizeof nr);
         return h;
     }
+    static int imnear_on()
+    {
+        static int m = -1;   /* $RG_INTERP_IMNEAR=1 (ijitc): draws of one key paired by nearest box, not by order */
+        if (m < 0) { const char *e = getenv("RG_INTERP_IMNEAR"); m = e && e[0] == '1'; }
+        return m;
+    }
+    static void im_box(const Cmd &c, float b[4])
+    {
+        b[0] = b[1] = 1e30f;
+        b[2] = b[3] = -1e30f;
+        for (const GpuImVtx &v : c.im) {
+            b[0] = v.x < b[0] ? v.x : b[0]; b[1] = v.y < b[1] ? v.y : b[1];
+            b[2] = v.x > b[2] ? v.x : b[2]; b[3] = v.y > b[3] ? v.y : b[3];
+        }
+    }
     std::vector<int> pair_im(const Slot &s, const Slot &p)
     {
+        if (imnear_on()) {
+            /* (ijitc) the draws of one key paired greedily by box distance (sum of the edges' moves):
+             * a key's draws in another order than the previous frame's (depth-sorted sprites, a
+             * particle born or gone) no longer lerp from a neighbour's position */
+            std::vector<int> m(s.cmds.size(), -1);
+            std::unordered_map<uint64_t, std::pair<std::vector<int>, std::vector<int>>> q;
+            for (size_t i = 0; i < p.cmds.size(); i++)
+                if (p.cmds[i].k == C_DRAW && !p.cmds[i].im.empty()) q[im_key(p.cmds[i])].second.push_back((int)i);
+            for (size_t i = 0; i < s.cmds.size(); i++)
+                if (s.cmds[i].k == C_DRAW && !s.cmds[i].im.empty()) q[im_key(s.cmds[i])].first.push_back((int)i);
+            std::vector<std::pair<float, std::pair<int, int>>> cand;
+            for (auto &kv : q) {
+                const std::vector<int> &a = kv.second.first, &b = kv.second.second;
+                if (a.empty() || b.empty()) continue;
+                if (a.size() == 1 && b.size() == 1) { m[(size_t)a[0]] = b[0]; continue; }
+                cand.clear();
+                std::vector<float> bb(b.size() * 4);
+                for (size_t j = 0; j < b.size(); j++) im_box(p.cmds[(size_t)b[j]], &bb[4 * j]);
+                for (size_t i = 0; i < a.size(); i++) {
+                    float ba[4];
+                    im_box(s.cmds[(size_t)a[i]], ba);
+                    for (size_t j = 0; j < b.size(); j++) {
+                        const float *x = &bb[4 * j];
+                        float d = fabsf(ba[0] - x[0]) + fabsf(ba[1] - x[1]) + fabsf(ba[2] - x[2]) + fabsf(ba[3] - x[3]);
+                        /* (ties: keep the order pairing) */
+                        cand.push_back(std::make_pair(d + 1e-3f * (float)(i > j ? i - j : j - i), std::make_pair((int)i, (int)j)));
+                    }
+                }
+                std::sort(cand.begin(), cand.end());
+                std::vector<char> ua(a.size(), 0), ub(b.size(), 0);
+                for (auto &c : cand)
+                    if (!ua[(size_t)c.second.first] && !ub[(size_t)c.second.second]) {
+                        ua[(size_t)c.second.first] = ub[(size_t)c.second.second] = 1;
+                        m[(size_t)a[(size_t)c.second.first]] = b[(size_t)c.second.second];
+                    }
+            }
+            return m;
+        }
         std::vector<int> m(s.cmds.size(), -1);
         std::unordered_map<uint64_t, std::deque<int>> q;
         for (size_t i = 0; i < p.cmds.size(); i++)
@@ -813,12 +991,117 @@ public:
     /* the triangles of a paired draw that moved (same texture coordinates, a bounded step on
      * screen) lerped from the previous frame's toward the recorded ones; the rest as recorded */
     std::vector<GpuImVtx> im_tmp;
+    std::vector<char> im_done;   /* (ijitc) per triangle: im_lerp moved it */
+    /* (ijitc, $RG_INTERP_IMCAM=1) an immediate draw of the frame that is depth-tested against the scene
+     * (an effect, a mark, a billboard: its vertices are screen projections of world points the EE
+     * made) and that the pairing could not move: each vertex (x, y, GS Z) is taken back to the world
+     * point through the shown frame's world -> screen matrix and projected again through the
+     * interpolated camera's -- the element stays put in the world while the camera glides, instead
+     * of hopping with the newest frame (camera only: its own motion still steps once per frame) */
+    static int imcam_on()
+    {
+        static int m = -1;
+        if (m < 0) { const char *e = getenv("RG_INTERP_IMCAM"); m = e && e[0] == '1'; }
+        return m;
+    }
+    static int imwhole_on()
+    {
+        static int m = -1;   /* $RG_INTERP_IMWHOLE=1 (ijitc) */
+        if (m < 0) { const char *e = getenv("RG_INTERP_IMWHOLE"); m = e && e[0] == '1'; }
+        return m;
+    }
+    static int zsrelax_on()
+    {
+        static int m = -1;   /* $RG_INTERP_ZSRELAX=1 (ijitc) */
+        if (m < 0) { const char *e = getenv("RG_INTERP_ZSRELAX"); m = e && e[0] == '1'; }
+        return m;
+    }
+    static int zsscissor_on()
+    {
+        static int m = -1;   /* $RG_INTERP_ZSSCISSOR=1 (ijitc): re-rendered composite parts drawn without the recorded scissor */
+        if (m < 0) { const char *e = getenv("RG_INTERP_ZSSCISSOR"); m = e && e[0] == '1'; }
+        return m;
+    }
+    std::vector<GpuImVtx> imc_tmp;
+    static bool solve3(float m[3][4], float out[3])
+    {
+        for (int i = 0; i < 3; i++) {
+            int piv = i;
+            for (int r = i + 1; r < 3; r++)
+                if (fabsf(m[r][i]) > fabsf(m[piv][i])) piv = r;
+            if (!(fabsf(m[piv][i]) > 1e-12f)) return false;
+            if (piv != i)
+                for (int k = 0; k < 4; k++) std::swap(m[i][k], m[piv][k]);
+            for (int r = 0; r < 3; r++) {
+                if (r == i) continue;
+                float f = m[r][i] / m[i][i];
+                for (int k = i; k < 4; k++) m[r][k] -= f * m[i][k];
+            }
+        }
+        for (int i = 0; i < 3; i++) out[i] = m[i][3] / m[i][i];
+        return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+    }
+    const GpuImVtx *im_cam(const Cmd &c, const GpuImVtx *base, bool use_done, const float *N, const float *A)
+    {
+        size_t n = c.im.size();
+        float lim = 0.15f * (float)(c.g.vp_w > c.g.vp_h ? c.g.vp_w : c.g.vp_h);
+        int changed = 0;
+        imc_tmp.assign(base, base + n);
+        for (size_t t = 0; t + 2 < n; t += 3) {
+            if (use_done && t / 3 < im_done.size() && im_done[t / 3]) continue;
+            GpuImVtx o[3];
+            bool ok = true;
+            for (int k = 0; k < 3 && ok; k++) {
+                const GpuImVtx &v = imc_tmp[t + (size_t)k];
+                float sv[3] = { v.x, v.y, (float)v.z }, m[3][4], p[3];
+                for (int j = 0; j < 3; j++) {
+                    for (int i = 0; i < 3; i++) m[j][i] = N[4 * i + j] - sv[j] * N[4 * i + 3];
+                    m[j][3] = -(N[12 + j] - sv[j] * N[15]);
+                }
+                if (!solve3(m, p)) { ok = false; break; }
+                float h[4];
+                for (int j = 0; j < 4; j++) h[j] = p[0] * A[j] + p[1] * A[4 + j] + p[2] * A[8 + j] + A[12 + j];
+                if (!(h[3] > 1e-6f)) { ok = false; break; }
+                o[k] = v;
+                o[k].x = h[0] / h[3];
+                o[k].y = h[1] / h[3];
+                float z = h[2] / h[3];
+                if (!std::isfinite(o[k].x) || !std::isfinite(o[k].y) || !(z >= 0.0f) || !(z < 4294967040.0f)) { ok = false; break; }
+                o[k].z = (uint32_t)(z + 0.5f);
+                float dx = o[k].x - v.x, dy = o[k].y - v.y;
+                if (!(dx * dx + dy * dy <= lim * lim)) ok = false;
+            }
+            if (!ok) { st.imcam_refused++; continue; }
+            for (int k = 0; k < 3; k++) imc_tmp[t + (size_t)k] = o[k];
+            st.imcam_tris++;
+            changed = 1;
+        }
+        return changed ? imc_tmp.data() : base;
+    }
     const GpuImVtx *im_lerp(const Cmd &c, const Cmd &pc, float alpha)
     {
         size_t n = c.im.size();
         float lim = 0.15f * (float)(c.g.vp_w > c.g.vp_h ? c.g.vp_w : c.g.vp_h);
         int changed = 0;
         im_tmp.assign(c.im.begin(), c.im.end());
+        im_done.assign(n / 3 + 1, 0);
+        if (imwhole_on()) {
+            /* (ijitc, $RG_INTERP_IMWHOLE=1) a draw is lerped whole or not at all: a sprite / shadow
+             * quad whose one triangle passes the checks and the other not (same texture coordinates,
+             * a step under 15 % of the viewport) was drawn sheared -- a long streak (a near-camera
+             * character's ground shadow in Salgin) on the in-between images only */
+            for (size_t t = 0; t + 2 < n; t += 3) {
+                if (t + 2 >= pc.im.size()) { st.im_whole_refused++; return c.im.data(); }
+                const GpuImVtx *a = &pc.im[t], *b = &c.im[t];
+                for (int k = 0; k < 3; k++) {
+                    float dx = b[k].x - a[k].x, dy = b[k].y - a[k].y;
+                    if (memcmp(&a[k].s, &b[k].s, 3 * sizeof(float)) || !(dx * dx + dy * dy <= lim * lim)) {
+                        st.im_whole_refused++;
+                        return c.im.data();
+                    }
+                }
+            }
+        }
         for (size_t t = 0; t + 2 < n; t += 3) {
             if (t + 2 >= pc.im.size()) break;
             const GpuImVtx *a = &pc.im[t], *b = &c.im[t];
@@ -844,6 +1127,7 @@ public:
                 o.rgba = rc;
             }
             st.im_tris_lerped++;
+            im_done[t / 3] = 1;
             changed = 1;
         }
         return changed ? im_tmp.data() : c.im.data();
@@ -875,11 +1159,30 @@ public:
         int key_w, key_f;
         float x0, y0, x1, y1;
         int vp;
+        int cw, ch;    /* (ijitc) the strip draw's target size, native (the GS window is centred at 2048) */
         int clear;     /* the work target's clear before the parts (an untextured, unblended immediate draw), -1 none */
         int own;       /* the parts drawn into W since the last group feed this one (else it re-reads W: clear inherited) */
         int zs;        /* every part fed to it is a Z-scale composite mesh (nr_ip_zs_item; only in a pass) */
         uint64_t sig;  /* its parts' meshes (device mesh id, index count; order-free), 0 none: the call's identity across frames */
     };
+    static int zsanchor_on()
+    {
+        static int m = -1;   /* $RG_INTERP_ZSANCHOR=1 (ijitc): composite groups move by their parts' anchors */
+        if (m < 0) { const char *e = getenv("RG_INTERP_ZSANCHOR"); m = e && e && *e ? atoi(e) : 0; if (m < 0 || m > 10) m = 0; }
+        return m;
+    }
+    static int zschar_on()
+    {
+        static int m = -1;   /* $RG_INTERP_ZSCHAR=1 (ijitc): a character's groups posed all or none (needs ZSANCHOR) */
+        if (m < 0) { const char *e = getenv("RG_INTERP_ZSCHAR"); m = e && e[0] == '1'; }
+        return m;
+    }
+    static float zslim()
+    {
+        static float l = -1.0f;   /* $RG_INTERP_ZSLIM=f (ijitc): the step bound of an anchored group, viewport fraction (0.15) */
+        if (l < 0.0f) { const char *e = getenv("RG_INTERP_ZSLIM"); l = e && *e ? (float)atof(e) : 0.15f; }
+        return l;
+    }
     static int place_on()
     {
         int m = nr_ip_zs_mode();
@@ -921,6 +1224,8 @@ public:
                         g.x0 = g.y0 = 1e30f;
                         g.x1 = g.y1 = -1e30f;
                         g.vp = c.g.vp_w > c.g.vp_h ? c.g.vp_w : c.g.vp_h;
+                        g.cw = c.g.rt_w;
+                        g.ch = c.g.rt_h;
                         g.clear = -1;
                         g.own = 0;
                         g.zs = 0;
@@ -1003,6 +1308,7 @@ public:
         std::vector<Grp> gs;
         std::vector<float> sh, ex, er;   /* er: (pose) the rectangle the group's copy covers, x0 y0 x1 y1 */
         std::vector<int> pose;
+        std::vector<char> ancok;   /* (ijitc) the group moves by its parts' anchors */
     };
     void place_plan(const Slot &s, const Slot &p, float alpha, Plan &pl)
     {
@@ -1055,7 +1361,36 @@ public:
          * Its copy is moved by the pair's centres (as placement) and widened, and its clear grown,
          * to the union of its box and the previous box moved onto it, + a margin (GS window
          * pixels: the work buffer and the frame share the window) */
+        /* (ijitc) per group: the mean screen motion of its parts' object origins (nr_ip_zs_anchor);
+         * $RG_INTERP_ZSANCHOR=1 moves a group by it instead of its box centres: the parts of one
+         * character share the placement and move together, where box centres move with each part's
+         * pose and with clipping at the screen edge (the parts of a character close to the camera
+         * drifted apart by up to 60 px at every game-frame switch, the hero's by 3-12 px) */
+        std::vector<float> anc(gs.size() * 2, 0.0f);
+        std::vector<int> hasanc(gs.size(), 0);
+        std::vector<float> apos(gs.size() * 2, 0.0f);   /* a part's object origin on screen now (character identity) */
+        if (pose_mode && zsanchor_on() && zsanchor_on() < 8) {
+            std::vector<int> nanc(gs.size(), 0);
+            for (size_t ci = 0; ci < pl.feed.size(); ci++) {
+                int gi = pl.feed[ci];
+                float dd[2];
+                float nw[2];
+                if (gi < 0 || !s.cmds[ci].mesh_id || !nr_ip_zs_anchor(s.cmds[ci].mesh_id, dd, nw)) continue;
+                if (!nanc[(size_t)gi]) { apos[2 * (size_t)gi] = nw[0]; apos[2 * (size_t)gi + 1] = nw[1]; }
+                anc[2 * (size_t)gi] += dd[0];
+                anc[2 * (size_t)gi + 1] += dd[1];
+                nanc[(size_t)gi]++;
+            }
+            for (size_t i = 0; i < gs.size(); i++)
+                if (nanc[i] && gs[i].zs) {   /* (composite parts only: not a render-to-texture of meshes) */
+                    anc[2 * i] /= (float)nanc[i];
+                    anc[2 * i + 1] /= (float)nanc[i];
+                    hasanc[i] = 1;
+                    st.zs_anchored++;
+                }
+        }
         std::vector<int> gok(gs.size(), 0), gpair(gs.size(), -1), gwhy(gs.size(), 0), gks(gs.size(), 0), gkp(gs.size(), 0);
+        pl.ancok.assign(gs.size(), 0);
         std::vector<float> gsh(gs.size() * 2, 0.0f);
         std::vector<std::vector<float>> eg(gs.size());
         if (pose_mode) {
@@ -1111,25 +1446,50 @@ public:
                     }
                     if (!zero) { gwhy[(size_t)vs[n]] = 2; continue; }   /* (the composite clears to RGBA 0) */
                     if (!(cx1 > g.x0 && cx0 < g.x1 && cy1 > g.y0 && cy0 < g.y1)) { gwhy[(size_t)vs[n]] = 3; continue; }
-                    if (cx1 - cx0 > 0.5f * (float)g.vp || cy1 - cy0 > 0.5f * (float)g.vp) { gwhy[(size_t)vs[n]] = 4; continue; }
+                    /* (ijitc, $RG_INTERP_ZSRELAX=1 with ZSANCHOR >= 8) the parts re-render themselves at the
+                     * interpolated placement and the copy only widens to both frames' boxes: the box
+                     * size / step checks guard a SHIFTED copy and are skipped (a large near-camera
+                     * character, its boxes clipped at the screen edge, failed them for some of its
+                     * calls and was torn: those drawn as recorded, the rest interpolated); the clear
+                     * may be up to 0.95 of the viewport */
+                    const bool relax = zsrelax_on() && zsanchor_on() >= 8;
+                    const float clim = relax ? 0.95f : 0.5f;
+                    if (cx1 - cx0 > clim * (float)g.vp || cy1 - cy0 > clim * (float)g.vp) { gwhy[(size_t)vs[n]] = 4; continue; }
                     float wa = q.x1 - q.x0, ha = q.y1 - q.y0, wb = g.x1 - g.x0, hb = g.y1 - g.y0;
                     float dx = 0.5f * (q.x0 + q.x1 - g.x0 - g.x1), dy = 0.5f * (q.y0 + q.y1 - g.y0 - g.y1);
-                    float lim = 0.15f * (float)g.vp;
+                    if (hasanc[(size_t)vs[n]] && zsanchor_on() == 6) {
+                        /* (mode 6) the anchor only where it agrees with the box centres within
+                         * $RG_INTERP_ZSTOL px: a character whose root motion is in its bones (the Salgin hero:
+                         * the object origin slides 16 px a frame under a following camera) keeps the box */
+                        float ax = anc[2 * (size_t)vs[n]], ay = anc[2 * (size_t)vs[n] + 1];
+                        static float tolpx = -1.0f;   /* $RG_INTERP_ZSTOL=px (default 6) */
+                        if (tolpx < 0.0f) { const char *e = getenv("RG_INTERP_ZSTOL"); tolpx = e && *e ? (float)atof(e) : 6.0f; }
+                        float tol = tolpx;
+                        if (fabsf(ax - dx) > tol || fabsf(ay - dy) > tol) { hasanc[(size_t)vs[n]] = 0; st.zs_anc_refused++; }
+                    }
+                    if (hasanc[(size_t)vs[n]]) { dx = anc[2 * (size_t)vs[n]]; dy = anc[2 * (size_t)vs[n] + 1]; }
+                    float lim = (hasanc[(size_t)vs[n]] ? zslim() : 0.15f) * (float)g.vp;
                     if (!(wb >= 0 && hb >= 0 && wa >= 0 && ha >= 0)) { gwhy[(size_t)vs[n]] = 5; continue; }
-                    if (wa > 3.0f * wb + 64.0f || wb > 3.0f * wa + 64.0f || ha > 3.0f * hb + 64.0f || hb > 3.0f * ha + 64.0f) { gwhy[(size_t)vs[n]] = 6; continue; }
-                    if (!(dx * dx + dy * dy <= lim * lim)) { gwhy[(size_t)vs[n]] = 7; continue; }
+                    if (!relax && (wa > 3.0f * wb + 64.0f || wb > 3.0f * wa + 64.0f || ha > 3.0f * hb + 64.0f || hb > 3.0f * ha + 64.0f)) { gwhy[(size_t)vs[n]] = 6; continue; }
+                    if (!relax && !(dx * dx + dy * dy <= lim * lim)) { gwhy[(size_t)vs[n]] = 7; continue; }
                     /* the parts stay where this frame drew them in the work buffer (their camera and
                      * object rows as recorded, the bones interpolated: nr_interp.c), the copy moves
                      * with the pair's centres as in placement; the pose then lies about within the
                      * union of this box and the previous one moved onto it */
-                    float qx0 = q.x0 - dx, qy0 = q.y0 - dy, qx1 = q.x1 - dx, qy1 = q.y1 - dy;
+                    /* (ijitc) parts that move themselves (ZSANCHOR 3, 4, 6 with the anchor) lie between the
+                     * previous box where it was and this box: the union is taken unmoved */
+                    const bool selfmove = zsanchor_on() >= 8 ||
+                                          (hasanc[(size_t)vs[n]] && (zsanchor_on() == 3 || zsanchor_on() == 4 || zsanchor_on() == 6 || zsanchor_on() == 7));
+                    const float wdx = selfmove ? 0.0f : dx, wdy = selfmove ? 0.0f : dy;
+                    float qx0 = q.x0 - wdx, qy0 = q.y0 - wdy, qx1 = q.x1 - wdx, qy1 = q.y1 - wdy;
                     std::vector<float> e(4);
                     e[0] = g.x0 - ((qx0 < g.x0 ? qx0 : g.x0) - m);
                     e[1] = g.y0 - ((qy0 < g.y0 ? qy0 : g.y0) - m);
                     e[2] = ((qx1 > g.x1 ? qx1 : g.x1) + m) - g.x1;
                     e[3] = ((qy1 > g.y1 ? qy1 : g.y1) + m) - g.y1;
-                    gsh[2 * (size_t)vs[n]] = dx * (1.0f - alpha);
-                    gsh[2 * (size_t)vs[n] + 1] = dy * (1.0f - alpha);
+                    bool still = zsanchor_on() == 5 || zsanchor_on() >= 8 || (zsanchor_on() >= 3 && zsanchor_on() != 5 && hasanc[(size_t)vs[n]]);
+                    gsh[2 * (size_t)vs[n]] = still ? 0.0f : dx * (1.0f - alpha);
+                    gsh[2 * (size_t)vs[n] + 1] = still ? 0.0f : dy * (1.0f - alpha);
                     eg[(size_t)vs[n]] = e;
                     pl.er[4 * (size_t)vs[n] + 0] = g.x0 - e[0];
                     pl.er[4 * (size_t)vs[n] + 1] = g.y0 - e[1];
@@ -1139,8 +1499,39 @@ public:
                 }
             }
         }
+        /* (ijitc, $RG_INTERP_ZSCHAR=1) one character, one treatment: the groups whose parts share an
+         * object origin on screen (within 2 px) are one character; when one of them cannot be posed
+         * (a check failed) or its box is cut by the screen edge (the copy strips were cut for the
+         * clipped box: moved, the part shows its cut edge), every group of the character is drawn
+         * as recorded and not moved -- it steps once per game frame as a whole, instead of parts
+         * at the previous frame's place beside parts at this frame's (a character torn apart at
+         * every game-frame switch) */
+        std::vector<char> gexact(gs.size(), 0);
+        if (pose_mode && zschar_on()) {
+            std::vector<int> cl(gs.size(), -1);
+            int ncl = 0;
+            for (size_t i = 0; i < gs.size(); i++) {
+                if (!hasanc[i]) continue;
+                for (size_t j = 0; j < i && cl[i] < 0; j++)
+                    if (cl[j] >= 0 && fabsf(apos[2 * i] - apos[2 * j]) <= 2.0f && fabsf(apos[2 * i + 1] - apos[2 * j + 1]) <= 2.0f) cl[i] = cl[j];
+                if (cl[i] < 0) cl[i] = ncl++;
+            }
+            std::vector<char> bad((size_t)ncl, 0);
+            for (size_t i = 0; i < gs.size(); i++) {
+                if (cl[i] < 0) continue;
+                const Grp &g = gs[i];
+                float hx = 0.5f * (float)g.cw, hy = 0.5f * (float)g.ch;
+                bool clip = g.cw > 0 && g.ch > 0 &&
+                            (g.x0 <= 2048.0f - hx + 0.5f || g.x1 >= 2048.0f + hx - 0.5f || g.y0 <= 2048.0f - hy + 0.5f || g.y1 >= 2048.0f + hy - 0.5f);
+                if (clip || (g.own && g.zs && !gok[i])) bad[(size_t)cl[i]] = 1;
+            }
+            for (size_t i = 0; i < gs.size(); i++)
+                if (cl[i] >= 0 && bad[(size_t)cl[i]]) { gexact[i] = 1; gok[i] = 0; st.zs_char_exact++; }
+        }
+        for (size_t i = 0; i < gs.size(); i++) pl.ancok[i] = hasanc[i] ? 1 : 0;
         for (size_t i = 0; i < gs.size(); i++) {
             K k(gs[i].key_w, gs[i].key_f);
+            if (gexact[i]) continue;   /* (ijitc) as recorded, not moved */
             if (gok[i]) {
                 const std::vector<float> &e = eg[i];
                 for (int j = 0; j < 4; j++) pl.ex[4 * i + (size_t)j] = e[(size_t)j];
@@ -1156,7 +1547,8 @@ public:
                  * union: its neighbours are posed, not placed */
                 const Grp &q = gp[(size_t)gpair[i]], &g = gs[i];
                 float dx = 0.5f * (q.x0 + q.x1 - g.x0 - g.x1), dy = 0.5f * (q.y0 + q.y1 - g.y0 - g.y1);
-                float lim = 0.15f * (float)g.vp;
+                if (hasanc[i]) { dx = anc[2 * i]; dy = anc[2 * i + 1]; }
+                float lim = (hasanc[i] ? zslim() : 0.15f) * (float)g.vp;
                 if (dx * dx + dy * dy <= lim * lim) {
                     sh[2 * i] = dx * (1.0f - alpha);
                     sh[2 * i + 1] = dy * (1.0f - alpha);
@@ -1185,9 +1577,9 @@ public:
         if (dbg_on()) {
             static int nd;
             for (size_t i = 0; i < gs.size() && nd < 4000000; i++, nd++)
-                fprintf(stderr, "interp group %zu: key %d/%d box %.0f,%.0f-%.0f,%.0f own %d clear %d zs %d pose %d why %d pair %d ex %.0f %.0f %.0f %.0f sh %.1f %.1f ks %d kp %d\n", i,
+                fprintf(stderr, "interp group %zu: key %d/%d box %.0f,%.0f-%.0f,%.0f own %d clear %d zs %d pose %d why %d pair %d ex %.0f %.0f %.0f %.0f sh %.1f %.1f ks %d kp %d anc %d %.1f %.1f rt %dx%d ex %d\n", i,
                         gs[i].key_w, gs[i].key_f, gs[i].x0, gs[i].y0, gs[i].x1, gs[i].y1, gs[i].own, gs[i].clear, gs[i].zs, pl.pose[i], gwhy[i], gpair[i],
-                        pl.ex[4 * i], pl.ex[4 * i + 1], pl.ex[4 * i + 2], pl.ex[4 * i + 3], sh[2 * i], sh[2 * i + 1], gks[i], gkp[i]);
+                        pl.ex[4 * i], pl.ex[4 * i + 1], pl.ex[4 * i + 2], pl.ex[4 * i + 3], sh[2 * i], sh[2 * i + 1], gks[i], gkp[i], hasanc[i], anc[2 * i], anc[2 * i + 1], gs[i].cw, gs[i].ch, (int)gexact[i]);
         }
     }
     /* the draw's vertices on its outer edges moved out by ex (left, top, right, bottom), texture
@@ -1322,6 +1714,8 @@ public:
         if (on < 0) { const char *e = getenv("RG_INTERP_IMPROF"); on = e && e[0] == '1'; }
         return on;
     }
+    enum { IPK0 = 1200 };
+    bool improf_done = false;
     std::map<std::string, int> ip_keys;
     std::vector<std::string> ip_names;
     int improf_key(const Cmd &c)
@@ -1343,7 +1737,7 @@ public:
         }
         auto it = ip_keys.find(b);
         if (it != ip_keys.end()) return it->second;
-        int k = GPT_N + (int)ip_names.size();
+        int k = IPK0 + (int)ip_names.size();   /* (lane ipass: keys from IPK0, apart from the task keys and GPT_GTAG) */
         if (k >= 4095) return GPT_IM;
         ip_keys[b] = k;
         ip_names.push_back(b);
@@ -1355,15 +1749,16 @@ public:
         double tot = 0;
         for (size_t i = 0; i < ip_names.size(); i++) {
             double ms = 0, n = 0;
-            if (!in->prof_get(GPT_N + (int)i, &ms, &n)) return;
+            if (!in->prof_get(IPK0 + (int)i, &ms, &n)) return;
             v.push_back(std::make_pair(ms, (int)i));
             tot += ms;
         }
         std::sort(v.rbegin(), v.rend());
+        improf_done = true;
         fprintf(f, "interp device: pass draws by kind (RG_INTERP_IMPROF, GPU ms, %.1f in all):\n", tot);
         for (size_t i = 0; i < v.size() && i < 60; i++) {
             double ms = 0, n = 0;
-            in->prof_get(GPT_N + v[i].second, &ms, &n);
+            in->prof_get(IPK0 + v[i].second, &ms, &n);
             fprintf(f, "  %9.1f ms %5.1f%% %8.0f segs  %s\n", ms, tot > 0 ? 100.0 * ms / tot : 0.0, n, ip_names[(size_t)v[i].second].c_str());
         }
     }
@@ -1739,6 +2134,8 @@ public:
             pm = pm_cache.m;
         }
         if (prev && place_on()) place_plan(s, *prev, alpha, pl);
+        float vpN[16], vpA[16];
+        const bool imcam = interp && prev && imcam_on() && nr_ip_cam_vp(vpN, vpA);
         const std::vector<int> &zof = pl.of;
         const std::vector<float> &zsh = pl.sh;
         /* $RG_INTERP_ISOLATE=1 (measurement, tools/native/interp_pose.py): the interpolated frame's
@@ -1774,8 +2171,7 @@ public:
                 auto old = tmp.find(c.rt[0]);
                 if (old != tmp.end()) {   /* (a temporary for the id's earlier life) */
                     unredir(c.rt[0], old->second);
-                    in->rt_destroy(old->second);
-                    bump(old->second);
+                    if (!borrowed.count(old->second)) { in->rt_destroy(old->second); bump(old->second); }
                     tmp.erase(old);
                 }
                 int id = in->rt_create(c.a, c.b, c.c);
@@ -1789,8 +2185,7 @@ public:
                 auto it = tmp.find(c.rt[0]);
                 if (it != tmp.end()) {
                     unredir(c.rt[0], it->second);
-                    in->rt_destroy(it->second);
-                    bump(it->second);
+                    if (!borrowed.count(it->second)) { in->rt_destroy(it->second); bump(it->second); }
                     tmp.erase(it);
                 }
                 break;
@@ -1882,9 +2277,15 @@ public:
                         g.im = zs_widen(c, g.im, e);
                     } else if (prev && g.im) {
                         st.im_draws++;
+                        bool lerped = false;
                         if (pm[ci] >= 0) {
                             st.im_paired++;
                             g.im = im_lerp(c, prev->cmds[(size_t)pm[ci]], alpha);
+                            lerped = true;
+                        }
+                        if (imcam && c.rt[1] >= 0 && (c.g.zfunc == GZ_GEQUAL || c.g.zfunc == GZ_GREATER)) {
+                            const GpuImVtx *r = im_cam(c, g.im, lerped, vpN, vpA);
+                            if (r != g.im) { g.im = r; st.imcam_draws++; }
                         }
                     }
                 }
@@ -1906,6 +2307,10 @@ public:
                     memcpy(dd.box, c.d.box, sizeof dd.box);
                     /* (mode 4) a composite part moves only when its copy was widened */
                     nr_ip_zs_allow(!pl.feed.empty() && pl.feed[ci] >= 0 && pl.pose[(size_t)pl.feed[ci]] == 1);
+                    if (zsscissor_on() && zsanchor_on() >= 8 && !pl.feed.empty() && pl.feed[ci] >= 0 && pl.pose[(size_t)pl.feed[ci]] == 1) {
+                        g.scissor.x0 = 0; g.scissor.y0 = 0; g.scissor.x1 = g.rt_w; g.scissor.y1 = g.rt_h;
+                    }
+                    nr_ip_zs_ancok(!pl.feed.empty() && pl.feed[ci] >= 0 && !pl.ancok.empty() && pl.ancok[(size_t)pl.feed[ci]]);
                     if (nr_ip_mesh_cb(c.mesh_id, &dd)) {
                         if (dbg_on() > 0) {
                             static int nprint;
@@ -1958,6 +2363,7 @@ public:
                     }
                 }
                 nr_ip_zs_allow(0);
+                nr_ip_zs_ancok(0);
                 if (!in->nr_draw(g)) st.replay_notex++;
                 st.replay_draws++;
                 break;
@@ -1980,6 +2386,18 @@ static IpRec *rec_of(gpu_renderer *r)
 
 IpRec::~IpRec()
 {
+    if (improf_on() && !improf_done) improf_print(stderr);   /* (lane ipass: the backend is still there) */
+    if (st.replays)   /* (lane ipass: gpu_ip_stats runs after the renderer is gone in this build) */
+        fprintf(stderr, "interp device (exit): replays %llu, replayed draws %llu, dead commands (live_cmds) %llu of %llu, commands trimmed %llu, "
+                        "pre-images not needed %llu, pre-images taken %llu\n",
+                (unsigned long long)st.replays, (unsigned long long)st.replay_draws, (unsigned long long)dce_skipped,
+                (unsigned long long)dce_cmds, (unsigned long long)st.trimmed, (unsigned long long)st.pre_skipped,
+                (unsigned long long)st.pre_images);
+    if (cow_mode())
+        fprintf(stderr, "interp device: pre-images of read-only targets ($RG_INTERP_COW=%d): deferred %llu (copied at a later write %llu), "
+                        "pre-images taken %llu; in passes read live %llu, pre-images read directly %llu, cloned for a write %llu\n",
+                cow_mode(), (unsigned long long)st.cow_deferred, (unsigned long long)st.cow_taken, (unsigned long long)st.pre_images,
+                (unsigned long long)st.cow_live, (unsigned long long)st.cow_borrowed, (unsigned long long)st.cow_cloned);
     for (int i = 0; i < NR_IP_SLOTS; i++) free_slot(i);
     drop_saved();
     delete in;
@@ -2070,7 +2488,7 @@ void gpu_ip_dump(gpu_renderer *r, int si, FILE *f)
     if (!p || si < 0 || si >= NR_IP_SLOTS || !f) return;
     const Slot &s = p->slot[si];
     static const char *kn[] = { "draw", "copy", "load", "clear", "create", "destroy", "resize", "reint" };
-    fprintf(f, "interp device log: %zu commands, %zu pre-images:", s.cmds.size(), s.pre.size());
+    fprintf(f, "interp device log: slot %d disp %d %d: %zu commands, %zu pre-images:", si, p->disp_rt[0], p->disp_rt[1], s.cmds.size(), s.pre.size());
     for (const Pre &q : s.pre) fprintf(f, " %d", q.id);
     fprintf(f, "\n");
     for (const Cmd &c : s.cmds) {
@@ -2086,6 +2504,15 @@ void gpu_ip_dump(gpu_renderer *r, int si, FILE *f)
                     s0 = v.s < s0 ? v.s : s0; s1 = v.s > s1 ? v.s : s1;
                 }
                 fprintf(f, " box %.1f,%.1f-%.1f,%.1f s %g-%g", x0, y0, x1, y1, s0, s1);
+            }
+            {   /* (lane ipass) the state a liveness / cover analysis needs (tools/native/ipass_dce.py) */
+                uint32_t fl, at;
+                memcpy(&fl, &c.g.cb[23][0], 4);
+                memcpy(&at, &c.g.cb[23][1], 4);
+                fprintf(f, " | cmask %x zf %d zw %d crov %d dir %d p2 %d p3 %d tw %d snap %d fl %x at %x sc %d,%d-%d,%d of %.2f,%.2f nv %zu",
+                        c.g.cmask, (int)c.g.zfunc, c.g.zwrite, c.g.crov, c.g.direct, c.g.d_pass2, c.g.d_pass3, c.g.d_twice, c.g.tex_snap,
+                        fl, at, c.g.scissor.x0, c.g.scissor.y0, c.g.scissor.x1, c.g.scissor.y1, c.g.cb[11][0] + 0.5f, c.g.cb[11][1] + 0.5f,
+                        c.im.size());
             }
         }
         else if (c.k == C_LOAD)
@@ -2118,6 +2545,9 @@ void gpu_ip_stats(gpu_renderer *r, FILE *f)
             (unsigned long long)s.im_tris, (unsigned long long)s.zs_groups, (unsigned long long)s.zs_groups_all,
             (unsigned long long)s.zs_strips, (unsigned long long)s.zs_pose, (unsigned long long)s.zs_widened,
             (unsigned long long)s.trimmed);
+    if (s.zs_anchored || s.imcam_draws)
+        fprintf(f, "interp device: composite groups moved by their parts' anchors %llu (RG_INTERP_ZSANCHOR), drawn as recorded with their character %llu (RG_INTERP_ZSCHAR), anchor refused (mode 6) %llu; immediates re-projected by the camera (IMCAM) draws %llu, triangles %llu, refused %llu\n", (unsigned long long)s.zs_anchored, (unsigned long long)s.zs_char_exact, (unsigned long long)s.zs_anc_refused, (unsigned long long)s.imcam_draws,
+                (unsigned long long)s.imcam_tris, (unsigned long long)s.imcam_refused);
     if (s.oom)
         fprintf(f, "interp device: logs ended by out of memory %llu (frames shown without passes)\n", (unsigned long long)s.oom);
     if (IpRec::memlog_on())

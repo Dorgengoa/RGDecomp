@@ -68,6 +68,9 @@ add_executable(rg-game EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/src/game/rg_game_main.c ${CMAKE_SOURCE_DIR}/src/game/rg_slots.c
   ${CMAKE_SOURCE_DIR}/src/game/rg_game_ss.c
   ${CMAKE_SOURCE_DIR}/src/game/rg_invsort_tab.c   # item sort ranks (tools/census/invsort_census.py)
+  ${CMAKE_SOURCE_DIR}/src/game/rg_invsort_cfg.c   # item sort menu settings (lane sortmenu)
+  ${CMAKE_SOURCE_DIR}/src/game/rg_cheats_game.c  # cheats: in-game list, item giver, per-field effects (lane cheats)
+  ${CMAKE_SOURCE_DIR}/src/game/rg_dorgins.c      # Dorgenark Insectron: crew challengers, bar table, ship background (lane dorginsect, docs/SETTINGS.md)
   ${CMAKE_SOURCE_DIR}/src/game/rg_froglog_tab.c   # Frog Log order ranks (tools/census/froglog_census.py)
   ${CMAKE_SOURCE_DIR}/src/game/rg_insnet.c       # online Insectron versus session (lanes insnet, insnet2)
   ${CMAKE_SOURCE_DIR}/src/game/rg_insnet_ui.c    # online versus: the way in through INSMENU (lane insnet)

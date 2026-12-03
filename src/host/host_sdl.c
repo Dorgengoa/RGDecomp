@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -180,22 +181,84 @@ struct rg_host {
     void *pt_arg;
     uint32_t pump_skips;
     uint64_t pt_posted, pt_done, pt_failed, pump_skipped, pump_unlocked;
+    /* (lane rtpresent) the present gate: pg_on while the present thread is in SDL_RenderPresent
+     * without ren_lock (render_present); ren_lock_draw waits it out.  pg_m is never held while
+     * taking ren_lock.  pg_mode 0 ($RG_PRESENT_GATE=0, measurement): no wait, overlaps counted */
+    SDL_Mutex *pg_m;
+    SDL_Condition *pg_c;
+    int pg_on, pg_mode;
+    uint64_t pg_overlaps, pg_waits, pg_wait_ns;
+    uint64_t pt_cur_tag;   /* (lane ijitt, $RG_PRESENT_STATS) the tag of the frame the present thread presents */
+    int pt_sync_req;       /* (lane ijitt) rg_host_present_set_sync: -1 = display.vsync */
 };
+#include "host_alog.inc"   /* (lane rsoak) rg_host_log_fopen: measurement logs that never block the logging thread */
+#include "host_stallwd.inc"   /* (lane rsoak) $RG_STALL_WD: rg_host_wd_site / rg_host_wd_beat */
+#include "host_pstats.inc"   /* (lane ijitt) rg_host_present_stats */
 
 static void apply_rumble(rg_host *h, int port);
 static uint32_t latency_frames(int ms);
 /* the renderer's lock (recursive, SDL mutexes): the present thread and the window's thread */
 static void ren_lock(rg_host *h) { if (h->ren_lock) SDL_LockMutex(h->ren_lock); }
 static void ren_unlock(rg_host *h) { if (h->ren_lock) SDL_UnlockMutex(h->ren_lock); }
+/* (lane rtpresent) the present thread enters / leaves its unlocked SDL_RenderPresent (on: with
+ * ren_lock held, so a holder of ren_lock that sees pg_on == 0 owns the renderer until it unlocks) */
+static void pg_set(rg_host *h, int on)
+{
+    if (!h->pg_m) return;
+    SDL_LockMutex(h->pg_m);
+    h->pg_on = on;
+    if (!on) SDL_BroadcastCondition(h->pg_c);
+    SDL_UnlockMutex(h->pg_m);
+}
+/* ren_lock for a renderer user off the present thread that draws, flushes, presents or changes the
+ * renderer: SDL's renderers are single-threaded, and the present thread's SDL_RenderPresent runs
+ * without ren_lock (SDL's Vulkan renderer ends, submits, presents and resets its command buffer
+ * there: drawing beside it crashed in VULKAN_IssueBatch / ResetCommandList).  Waits for that
+ * present (at most one display interval).  Safe nested (the pump's lock held): pg_on drops
+ * before the present thread takes ren_lock again. */
+static void ren_lock_draw(rg_host *h)
+{
+    ren_lock(h);
+    if (!h->pg_m || !h->pt || SDL_GetCurrentThreadID() == h->pt_id) return;
+    SDL_LockMutex(h->pg_m);
+    if (h->pg_on) {
+        h->pg_overlaps++;
+        if (h->pg_mode) {
+            uint64_t t0 = SDL_GetTicksNS();
+            h->pg_waits++;
+            do {
+                ren_unlock(h);
+                while (h->pg_on) SDL_WaitCondition(h->pg_c, h->pg_m);
+                SDL_UnlockMutex(h->pg_m);
+                ren_lock(h);
+                SDL_LockMutex(h->pg_m);
+            } while (h->pg_on);
+            h->pg_wait_ns += SDL_GetTicksNS() - t0;
+        }
+    }
+    SDL_UnlockMutex(h->pg_m);
+}
 /* SDL_RenderPresent; on the present thread without the renderer's lock: the wait for the display
  * never holds up the window's thread (and a present that needs the window's messages cannot
  * deadlock with it) */
 static void render_present(rg_host *h)
 {
     int pt = h->pt && SDL_GetCurrentThreadID() == h->pt_id;
+    uint64_t c0 = g_pst.on ? SDL_GetTicksNS() : 0;
+    /* (lane ijitt) rg_host_present_set_sync: the present thread's frames with their own sync interval */
+    int sync = pt && h->pt_sync_req >= 0 ? h->pt_sync_req : h->vsync;
+    if (sync != h->vsync) SDL_SetRenderVSync(h->ren, sync);
+    if (pt) pg_set(h, 1);   /* (lane rtpresent) with ren_lock still held */
     if (pt) ren_unlock(h);
+    rg_host_wd_site(pt ? 2 : 0, "RenderPresent");
     SDL_RenderPresent(h->ren);
+    if (pt) pg_set(h, 0);   /* (before ren_lock: a waiter that holds it nested can go on) */
+    rg_host_wd_site(pt ? 2 : 0, pt ? "relock" : NULL);
     if (pt) ren_lock(h);
+    if (sync != h->vsync) SDL_SetRenderVSync(h->ren, h->vsync);
+    if (pt) rg_host_wd_site(2, "pstats");
+    if (g_pst.on) pst_after_present(pt ? h->pt_cur_tag : 0, c0, SDL_GetTicksNS(), sync);
+    if (pt) rg_host_wd_site(2, "after present");
 }
 static void SDLCALL audio_get_cb(void *user, SDL_AudioStream *s, int additional, int total);
 static void tap_header(rg_host *h);
@@ -287,6 +350,7 @@ rg_host *rg_host_create(const rg_host_config *cfg)
     h->headless = h->cfg.headless;
     h->scale = h->cfg.scale;
     h->vsync = h->cfg.vsync ? 1 : 0;
+    h->pt_sync_req = -1;   /* (lane ijitt) rg_host_present_set_sync: none */
     h->volume = 1.0f;
     /* config: 0 = default, < 0 = off (rg_host_config) */
     h->win_focus = 1;
@@ -315,6 +379,15 @@ rg_host *rg_host_create(const rg_host_config *cfg)
     h->applied_monitor = -1;
     if (h->headless) return h;   /* no window, no audio, no live input */
     h->ren_lock = SDL_CreateMutex();
+    h->pg_m = SDL_CreateMutex();   /* (lane rtpresent) the present gate */
+    h->pg_c = SDL_CreateCondition();
+    if (!h->pg_m || !h->pg_c) {
+        if (h->pg_c) SDL_DestroyCondition(h->pg_c);
+        if (h->pg_m) SDL_DestroyMutex(h->pg_m);
+        h->pg_m = NULL;
+        h->pg_c = NULL;
+    }
+    { const char *e = getenv("RG_PRESENT_GATE"); h->pg_mode = !(e && e[0] == '0'); }
 
     SDL_SetMainReady();
     SDL_InitFlags fl = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | (h->cfg.audio ? SDL_INIT_AUDIO : 0);
@@ -456,6 +529,11 @@ void rg_host_destroy(rg_host *h)
     if (!h) return;
     rg_input_record_close();
     rg_host_present_thread(h, 0);
+    if (h->pg_m && (h->pt_posted || h->pg_overlaps))   /* (lane rtpresent) */
+        fprintf(stderr, "rg host: present gate: %s, overlaps %llu, waits %llu (%.1f ms)\n", h->pg_mode ? "on" : "OFF",
+                (unsigned long long)h->pg_overlaps, (unsigned long long)h->pg_waits, (double)h->pg_wait_ns / 1e6);
+    rg_host_present_stats_close();
+    rg_host_wd_stop();
     for (int i = 0; i < h->roster.n; i++) SDL_CloseGamepad(h->pads[i]);
     vpad_close();
     if (h->audio) SDL_DestroyAudioStream(h->audio);
@@ -478,6 +556,8 @@ void rg_host_destroy(rg_host *h)
     if (h->ren) SDL_DestroyRenderer(h->ren);
     if (h->win) SDL_DestroyWindow(h->win);
     if (h->ren_lock) SDL_DestroyMutex(h->ren_lock);
+    if (h->pg_c) SDL_DestroyCondition(h->pg_c);
+    if (h->pg_m) SDL_DestroyMutex(h->pg_m);
     if (h->sdl_inited) SDL_Quit();
     free(h->frame);
     free(h);
@@ -581,7 +661,7 @@ rg_scale_mode rg_host_scale(const rg_host *h) { return h->scale; }
 void rg_host_set_vsync(rg_host *h, int on)
 {
     h->vsync = on ? 1 : 0;
-    ren_lock(h);
+    ren_lock_draw(h);
     if (h->ren) SDL_SetRenderVSync(h->ren, h->vsync);
     ren_unlock(h);
 }
@@ -1335,14 +1415,18 @@ int rg_host_pump(rg_host *h)
      * renderer's lock; the present thread holds it only while it draws (not while its present
      * waits for the display: render_present), so this waits a fraction of a ms at most */
     int locked = 0;
+    rg_host_wd_beat(0);
     if (h->pt && h->ren_lock) {
         if (!SDL_TryLockMutex(h->ren_lock)) {
             h->pump_skipped++;   /* (counted: the pump waited for a draw) */
+            rg_host_wd_site(0, "pump ren_lock");
             SDL_LockMutex(h->ren_lock);
         }
         locked = 1;
     }
+    rg_host_wd_site(0, "pump_events");
     int run = pump_events(h);
+    rg_host_wd_site(0, NULL);
     if (locked) SDL_UnlockMutex(h->ren_lock);
     return run;
 }
@@ -1540,7 +1624,7 @@ int rg_host_present(rg_host *h, const uint32_t *rgba, uint32_t w, uint32_t hh)
     h->fw = w; h->fh = hh;
     if (h->headless || !h->ren) return 0;
 
-    ren_lock(h);
+    ren_lock_draw(h);
     int rc = -1;
     if (!ensure_tex(h->ren, &h->tex, &h->tex_w, &h->tex_h, (int)w, (int)hh, SDL_TEXTUREACCESS_STREAMING)) {
         SDL_UpdateTexture(h->tex, NULL, h->frame, (int)w * 4);
@@ -1637,8 +1721,11 @@ static int present_tex(rg_host *h, SDL_Texture *t, const SDL_FRect *src, uint32_
         SDL_RenderTexture(h->ren, t, src, &dst);
     }
     if (done) {
+        rg_host_wd_site(h->pt && SDL_GetCurrentThreadID() == h->pt_id ? 2 : 0, "FlushRenderer");
         SDL_FlushRenderer(h->ren);
+        rg_host_wd_site(h->pt && SDL_GetCurrentThreadID() == h->pt_id ? 2 : 0, "release shared");
         done(arg);
+        rg_host_wd_site(h->pt && SDL_GetCurrentThreadID() == h->pt_id ? 2 : 0, "overlay");
     }
     draw_overlay(h);
     /* $RG_WINDOW_SHOT_HOST=1 (measurement): the window shot after the FPS counter too (the
@@ -1732,7 +1819,9 @@ static int present_d3d11(rg_host *h, void *handle, uint32_t w, uint32_t hh)
         h->shr[k].h = hh;
     }
     h->shr[k].used = ++h->shr_clock;
+    rg_host_wd_site(h->pt && SDL_GetCurrentThreadID() == h->pt_id ? 2 : 0, "AcquireSync 1");
     if (IDXGIKeyedMutex_AcquireSync(h->shr[k].km, 1, 500) != S_OK) return -1;
+    rg_host_wd_site(h->pt && SDL_GetCurrentThreadID() == h->pt_id ? 2 : 0, "draw");
     h->fw = h->fh = 0;   /* no CPU copy of this frame */
     return present_tex(h, h->shr[k].st, NULL, w, hh, shr_release, h->shr[k].km);
 }
@@ -1794,7 +1883,7 @@ static int present_shared(rg_host *h, void *handle, uint32_t w, uint32_t hh)
 }
 int rg_host_present_shared(rg_host *h, void *handle, uint32_t w, uint32_t hh)
 {
-    ren_lock(h);
+    ren_lock_draw(h);
     int rc = present_shared(h, handle, w, hh);
     ren_unlock(h);
     return rc;
@@ -1813,12 +1902,17 @@ static int SDLCALL present_thread(void *arg)
         uint32_t w = h->pt_w, hh = h->pt_h;
         uint64_t tag = h->pt_tag;
         h->pt_has = 0;    /* taken: the next frame may be posted while this one is presented */
+        h->pt_cur_tag = tag;
         h->pt_busy = 1;
         SDL_BroadcastCondition(h->pt_c);
         SDL_UnlockMutex(h->pt_m);
+        rg_host_wd_site(2, "ren_lock");
         ren_lock(h);
+        rg_host_wd_site(2, "present_shared");
         int rc = present_shared(h, hd, w, hh);
         ren_unlock(h);
+        rg_host_wd_site(2, "callback");
+        rg_host_wd_beat(2);
         SDL_LockMutex(h->pt_m);
         if (rc) h->pt_failed++;
         h->pt_done++;
@@ -1826,6 +1920,7 @@ static int SDLCALL present_thread(void *arg)
         SDL_BroadcastCondition(h->pt_c);
         SDL_UnlockMutex(h->pt_m);
         if (h->pt_cb) h->pt_cb(h->pt_arg, tag, rc);
+        rg_host_wd_site(2, NULL);
         SDL_LockMutex(h->pt_m);
     }
     SDL_UnlockMutex(h->pt_m);
@@ -1837,6 +1932,7 @@ int rg_host_present_thread(rg_host *h, int on)
     if (!h) return -1;
     if (on && !h->pt) {
         if (h->headless || !h->ren || !h->ren_lock) return -1;
+        rg_host_wd_start(getenv("RG_STALL_WD"));   /* (lane rsoak, measurement) */
         h->pt_m = SDL_CreateMutex();
         h->pt_c = SDL_CreateCondition();
         h->pt_stop = 0;
@@ -1866,6 +1962,11 @@ int rg_host_present_thread(rg_host *h, int on)
 }
 
 int rg_host_present_thread_on(const rg_host *h) { return h && h->pt != NULL; }
+
+void rg_host_present_set_sync(rg_host *h, int interval)
+{
+    if (h) __atomic_store_n(&h->pt_sync_req, interval < 0 ? -1 : interval > 4 ? 4 : interval, __ATOMIC_RELAXED);
+}
 
 void rg_host_present_callback(rg_host *h, void (*cb)(void *arg, uint64_t tag, int rc), void *arg)
 {
@@ -1957,7 +2058,7 @@ int rg_host_use_vulkan(rg_host *h, const rg_host_vk_device *d)
         SDL_Vulkan_UnloadLibrary();
         return -1;
     }
-    ren_lock(h);
+    ren_lock_draw(h);
     int rc = use_vulkan(h, d);
     ren_unlock(h);
     return rc;
@@ -2002,7 +2103,7 @@ static int use_vulkan(rg_host *h, const rg_host_vk_device *d)
 void rg_host_drop_vulkan(rg_host *h)
 {
     if (!h || !h->vk) return;
-    ren_lock(h);
+    ren_lock_draw(h);
     drop_renderer(h);
     h->vk = 0;
     ren_unlock(h);

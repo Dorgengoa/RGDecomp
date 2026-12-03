@@ -3,7 +3,7 @@
 """Auto-battle: fight a random encounter of a library card to the end, closed loop
 (docs/TEST-FIXTURES.md "Auto-battle").
 
-    python tools/fixtures/autobattle.py prep  CARD [--exe EXE]            # battle state
+    python tools/fixtures/autobattle.py prep  CARD [--exe EXE] [--out D]  # battle state
     python tools/fixtures/autobattle.py fight CARD|STATE [--exe EXE] [--out D] [--seg 40]
                                         [--max-fields 8000] [--shots] [--attack CROSS] ..
     python tools/fixtures/autobattle.py probe STATE [--exe EXE]           # one reading
@@ -11,7 +11,9 @@
 prep: the bootcheck.py card-library script (pass 1 finds field control C, pass 2 the
 first battle of the box walk), then a third run of the same script with RG_SS=1 writes
 out/fixtures/<exe-id>/fight/CARD_battle.rgstate at the first fight-phase field (game mode
-7/201) + 4 and CARD_battle.json (fields, script).
+7/201) + 4 and CARD_battle.json (fields, script).  --out D: into D instead (lanes and tools that
+must not write out/fixtures, docs/TEST-FIXTURES.md "Auto-battle"; a later prep / fight reads it
+from there with the same --out or the state path).
 
 fight: from that state, one rg-game segment at a time (play.py rule: new input lines start
 after the state's field); each segment ends with a memory probe (parse_probe: party HP from
@@ -75,10 +77,15 @@ def fight_dir(exe: Path) -> Path:
     return d
 
 
-def prep(card: str, exe: Path, keep: Path | None = None, quiet=False) -> dict:
+def prep(card: str, exe: Path, keep: Path | None = None, quiet=False, out: Path | None = None) -> dict:
     """Make the battle state of a library card (see module doc).  Returns the json info
-    ({'state': None, 'why': ..} when the box walk meets no battle)."""
-    fd = fight_dir(exe)
+    ({'state': None, 'why': ..} when the box walk meets no battle).  out: the directory for the
+    state and its json (default out/fixtures/<exe-id>/fight)."""
+    if out is not None:
+        fd = Path(out)
+        fd.mkdir(parents=True, exist_ok=True)
+    else:
+        fd = fight_dir(exe)
     info_p = fd / f"{card}_battle.json"
     if info_p.exists():
         info = json.loads(info_p.read_text())
@@ -627,7 +634,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     exe = fxlib.exe_path(a.exe)
     if a.cmd == "prep":
-        info = prep(a.what, exe)
+        info = prep(a.what, exe, out=Path(a.out) if a.out else None)
         print(json.dumps(info, indent=1))
         return 0 if info.get("state") else 1
     if a.what.endswith(".rgstate"):

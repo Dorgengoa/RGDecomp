@@ -47,6 +47,8 @@
 #include "nr_texreg.h"   /* (gsm stage B2) tr_prof_* */
 #include "nr_emi.h"   /* (rt8) emissive surfaces (docs/RAYTRACING.md "RT8") */
 #include "nr_fpukeep.h"   /* (gfxperf8) NR_FPU_KEEP: x87 / MXCSR kept around driver calls */
+extern "C" int gpu_nr_rt_csmode_cur(void);   /* (rt14q) graphics.rt_char_shadows now (nr_dev.cpp) */
+extern "C" void gpu_nr_backend_notice_set(const char *s);   /* (rt14q) the settings overlay's status line (nr_dev.cpp) */
 
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
@@ -88,6 +90,38 @@ extern "C" __declspec(dllimport) int __stdcall MoveFileExA(const char *, const c
 #include "vk_PS_nr_zd.h"    /* (vkdirect) graphics.pipeline = direct: NR_ZDSV meshes, NR_DIRECT immediates */
 #include "vk_PS_nr_d.h"
 #include "vk_PS_nr_dzd.h"
+#include "vk_PS_nr_ze.h"   /* (lane imclear) */
+#include "vk_PS_nr_dze.h"
+#include "vk_PS_nri_n.h"
+#include "vk_PS_nri_nzd.h"
+#include "vk_PS_nri_nd.h"
+#include "vk_PS_nri_ndzd.h"
+#include "vk_PS_nri_nze.h"
+#include "vk_PS_nri_ndze.h"
+#include "vk_PS_nri_s.h"
+#include "vk_PS_nri_szd.h"
+#include "vk_PS_nri_sd.h"
+#include "vk_PS_nri_sdzd.h"
+#include "vk_PS_nri_sze.h"
+#include "vk_PS_nri_sdze.h"
+#include "vk_PS_nri_g.h"
+#include "vk_PS_nri_gzd.h"
+#include "vk_PS_nri_gd.h"
+#include "vk_PS_nri_gdzd.h"
+#include "vk_PS_nri_gze.h"
+#include "vk_PS_nri_gdze.h"
+#include "vk_PS_nri_t.h"
+#include "vk_PS_nri_tzd.h"
+#include "vk_PS_nri_td.h"
+#include "vk_PS_nri_tdzd.h"
+#include "vk_PS_nri_tze.h"
+#include "vk_PS_nri_tdze.h"
+#include "vk_PS_nri_b.h"
+#include "vk_PS_nri_bzd.h"
+#include "vk_PS_nri_bd.h"
+#include "vk_PS_nri_bdzd.h"
+#include "vk_PS_nri_bze.h"
+#include "vk_PS_nri_bdze.h"
 #ifndef RG_VK_CLR_DEFAULT
 #define RG_VK_CLR_DEFAULT 0   /* (gfxperf9) $RG_VK_CLR when unset */
 #endif
@@ -95,6 +129,8 @@ extern "C" __declspec(dllimport) int __stdcall MoveFileExA(const char *, const c
 #include "vk_GS_nr_rt.h"
 #include "vk_PS_nr_rt.h"
 #include "vk_PS_nr_zrt.h"
+#include "vk_PS_nr_rtez.h"   /* (rtperf) */
+#include "vk_PS_nr_rtzp.h"
 #include "vk_CS_rtgi.h"
 #include "vk_CS_rtgif.h"
 
@@ -343,6 +379,7 @@ struct Target {
     int depth = 0;
     int dsv = 0;              /* depth: a D32 depth attachment (not an ordered view) */
     int w = 0, h = 0;         /* native */
+    int sc = 0;               /* (lane alistex) the internal resolution it was made at */
     VkImage img = VK_NULL_HANDLE;
     VmaAllocation al = NULL;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
@@ -410,7 +447,7 @@ public:
     /* ---- submissions ---- */
     /* GPU profile ($RG_GPU_PROFILE=1): a timestamp pair per event, both in one submission */
     enum { PQ_MAX = 4096 };
-    struct PEv { int cat; uint32_t q0, q1; double px; };
+    struct PEv { int cat; uint32_t q0, q1; double px; uint32_t fr; };   /* (rtperf: fr the game frame being recorded) */
     struct Sub {
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -487,6 +524,11 @@ public:
      * mode stays exact, 2 ("legacy") = the 2026-11-13 try, a control (direct-mode draws through the exact
      * shaders: a wrong picture).  vkd_now: the last draw came in direct mode (new depth targets are D32) */
     Shader sh_ps_nr_zd, sh_ps_nr_d, sh_ps_nr_dzd;
+    /* (lane imclear) $RG_NR_ZCULL bit 1: immediates on the depth attachment without a depth output (PS_nr_ze / _dze);
+     * $RG_NR_IMLEAN: the lean immediate variants [mask n s g t b][0 plain, 1 zd, 2 d, 3 dzd, 4 ze, 5 dze] (as nr_d3d11.cpp) */
+    Shader sh_ps_nr_ze, sh_ps_nr_dze, sh_ps_nri[5][6];
+    int imlean_vk = -1, zcull_vk = -1;
+    uint64_t n_imlean_vk[5] = {}, n_zcull_vk = 0;
     int vkd = 0;
     bool vkd_now = false;
     Buf zconv;   /* zlay: a depth target's values between its two layouts */
@@ -501,7 +543,12 @@ public:
     int dkeep_on = -1;
     VkImageView rp_zatt = VK_NULL_HANDLE;
     Img zsamp;   /* [6]: the copy sampled */
-    Shader sh_vs_nr_rt, sh_gs_nr_rt, sh_ps_nr_rt, sh_ps_nr_zrt;   /* ray tracing (docs/RAYTRACING.md) */
+    Shader sh_vs_nr_rt, sh_gs_nr_rt, sh_ps_nr_rt, sh_ps_nr_zrt, sh_ps_nr_rtez, sh_ps_nr_rtzp;   /* (rtperf: rtez, rtzp) */
+    int rt_zpre = 0;   /* (rtperf) $RG_RT_ZPRE=1: a receiver on the depth attachment (graphics.pipeline direct) draws twice: depth only (its discards, no
+                        * colour), then shaded with depth EQUAL, no write and early tests -- the rays, history and GI work only for the fragment
+                        * the depth test keeps (not for hidden ones).  Approximate (docs/RAYTRACING.md "RT14p"); 2 = only with GI on (where it pays);
+                        * 0 = one pass (default) */
+    uint64_t rt_zpre_n = 0;
     Shader sh_cs_rtgi;
     Shader sh_cs_rtgif;   /* (rt13c) the GI history's a-trous pass after a camera cut (nr_draw.hlsl CS_rtgif) */   /* (rtnext) the half-resolution GI pass (nr_draw.hlsl CS_rtgi) */
     bool gs_ok = false;   /* geometryShader: meshes with the VU clipper through GS_nr */
@@ -655,7 +702,11 @@ public:
     /* ---- GPU profile ---- */
     bool prof = false;
     float ts_period_ns = 1.0f;
-    enum { PC_DECODE = 32, PC_WB, PC_LOAD, PC_DISPLAY, PC_SNAP, PC_NR, PC_RT, PC_RTR, PC_STPUT, PC_STRD, PC_N };   /* (perf lane: store put / read) */
+    enum { PC_DECODE = 32, PC_WB, PC_LOAD, PC_DISPLAY, PC_SNAP, PC_NR, PC_RT, PC_RTR, PC_STPUT, PC_STRD, PC_RTGI, PC_RTF, PC_N,   /* (perf lane: store put / read) */
+           PC_RTB = PC_N, PC_RTD, PC_RTT, PC_NSUB };   /* (rtperf) the GI pass, the a-trous filter; parts of PC_RT (not in the total): map BLAS, characters, TLAS */
+    struct PfAcc { double tot = 0.0, rt = 0.0; };
+    std::map<uint32_t, PfAcc> pf_acc;   /* (rtperf) GPU ms per game frame (the record frame current when the work was recorded): all, ray tracing */
+    uint32_t pf_frame = 0;
     double p_ms[64] = {}, p_px[64] = {};
     uint64_t p_n[64] = {};
     uint64_t disp_q0 = ~0ull;      /* display(): compose + copy, ended in the read-back / share */
@@ -1019,6 +1070,13 @@ public:
                                   : "a ray-tracing feature is missing";
                 fprintf(stderr, "rg gpu: ray tracing unavailable on %s (%d-bit driver: %s); off\n", props.deviceName,
                         (int)(sizeof(void *) * 8), why);
+                /* (rt14q) and in the settings overlay: the 32-bit exe on a GPU whose 64-bit driver has it, or a GPU without it */
+                char nt[160];
+                if (sizeof(void *) == 4)
+                    snprintf(nt, sizeof nt, "Ray tracing is off: it needs the 64-bit exe (play-x64; the 32-bit driver has none)");
+                else
+                    snprintf(nt, sizeof nt, "Ray tracing is off: %.60s has no Vulkan ray queries", props.deviceName);
+                gpu_nr_backend_notice_set(nt);
             }
         }
         float prio[2] = { 1.0f, 1.0f };
@@ -1256,15 +1314,63 @@ public:
                 vkd = 0;
             }
         }
+        {   /* (lane imclear) RG_NR_ZCULL / RG_NR_IMLEAN variants: made only when switched on; a failure leaves them off */
+            const char *e = getenv("RG_NR_IMLEAN");
+            imlean_vk = e ? atoi(e) : 1;   /* (perfint) default 1 */
+            e = getenv("RG_NR_ZCULL");
+            zcull_vk = e ? atoi(e) & 1 : 1;   /* (perfint) default 1 */
+            if (zcull_vk && !(shader_make(sh_ps_nr_ze, g_spv_PS_nr_ze, sizeof g_spv_PS_nr_ze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr") &&
+                              shader_make(sh_ps_nr_dze, g_spv_PS_nr_dze, sizeof g_spv_PS_nr_dze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr"))) {
+                fprintf(stderr, "rg vulkan: RG_NR_ZCULL shaders failed; off\n");
+                zcull_vk = 0;
+            }
+            if (imlean_vk) {
+                bool ok = true;
+                ok = ok && shader_make(sh_ps_nri[0][0], g_spv_PS_nri_n, sizeof g_spv_PS_nri_n, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[0][1], g_spv_PS_nri_nzd, sizeof g_spv_PS_nri_nzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[0][2], g_spv_PS_nri_nd, sizeof g_spv_PS_nri_nd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[0][3], g_spv_PS_nri_ndzd, sizeof g_spv_PS_nri_ndzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[0][4], g_spv_PS_nri_nze, sizeof g_spv_PS_nri_nze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[0][5], g_spv_PS_nri_ndze, sizeof g_spv_PS_nri_ndze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[1][0], g_spv_PS_nri_s, sizeof g_spv_PS_nri_s, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[1][1], g_spv_PS_nri_szd, sizeof g_spv_PS_nri_szd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[1][2], g_spv_PS_nri_sd, sizeof g_spv_PS_nri_sd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[1][3], g_spv_PS_nri_sdzd, sizeof g_spv_PS_nri_sdzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[1][4], g_spv_PS_nri_sze, sizeof g_spv_PS_nri_sze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[1][5], g_spv_PS_nri_sdze, sizeof g_spv_PS_nri_sdze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[2][0], g_spv_PS_nri_g, sizeof g_spv_PS_nri_g, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[2][1], g_spv_PS_nri_gzd, sizeof g_spv_PS_nri_gzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[2][2], g_spv_PS_nri_gd, sizeof g_spv_PS_nri_gd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[2][3], g_spv_PS_nri_gdzd, sizeof g_spv_PS_nri_gdzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[2][4], g_spv_PS_nri_gze, sizeof g_spv_PS_nri_gze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[2][5], g_spv_PS_nri_gdze, sizeof g_spv_PS_nri_gdze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[3][0], g_spv_PS_nri_t, sizeof g_spv_PS_nri_t, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[3][1], g_spv_PS_nri_tzd, sizeof g_spv_PS_nri_tzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[3][2], g_spv_PS_nri_td, sizeof g_spv_PS_nri_td, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[3][3], g_spv_PS_nri_tdzd, sizeof g_spv_PS_nri_tdzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[3][4], g_spv_PS_nri_tze, sizeof g_spv_PS_nri_tze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[3][5], g_spv_PS_nri_tdze, sizeof g_spv_PS_nri_tdze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[4][0], g_spv_PS_nri_b, sizeof g_spv_PS_nri_b, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[4][1], g_spv_PS_nri_bzd, sizeof g_spv_PS_nri_bzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[4][2], g_spv_PS_nri_bd, sizeof g_spv_PS_nri_bd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[4][3], g_spv_PS_nri_bdzd, sizeof g_spv_PS_nri_bdzd, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[4][4], g_spv_PS_nri_bze, sizeof g_spv_PS_nri_bze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                ok = ok && shader_make(sh_ps_nri[4][5], g_spv_PS_nri_bdze, sizeof g_spv_PS_nri_bdze, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+                if (!ok) { fprintf(stderr, "rg vulkan: RG_NR_IMLEAN shaders failed; off\n"); imlean_vk = 0; }
+            }
+        }
         if (rt_on) {
             /* the ray-query mesh pipeline (docs/RAYTRACING.md); a failure leaves ray tracing off */
             bool ok = shader_make(sh_vs_nr_rt, g_spv_VS_nr_rt, sizeof g_spv_VS_nr_rt, VK_SHADER_STAGE_VERTEX_BIT, "VS_nr") &&
                       shader_make(sh_ps_nr_rt, g_spv_PS_nr_rt, sizeof g_spv_PS_nr_rt, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
             if (ok && gs_ok) ok = shader_make(sh_gs_nr_rt, g_spv_GS_nr_rt, sizeof g_spv_GS_nr_rt, VK_SHADER_STAGE_GEOMETRY_BIT, "GS_nr");
             if (ok && zrov_ok) ok = shader_make(sh_ps_nr_zrt, g_spv_PS_nr_zrt, sizeof g_spv_PS_nr_zrt, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr");
+            if (ok) { const char *e = getenv("RG_RT_ZPRE"); rt_zpre = e && *e ? atoi(e) : 0; }   /* (rtperf) */
+            if (ok && rt_zpre && !shader_make(sh_ps_nr_rtez, g_spv_PS_nr_rtez, sizeof g_spv_PS_nr_rtez, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr")) rt_zpre = 0;
+            if (ok && rt_zpre && !shader_make(sh_ps_nr_rtzp, g_spv_PS_nr_rtzp, sizeof g_spv_PS_nr_rtzp, VK_SHADER_STAGE_FRAGMENT_BIT, "PS_nr")) rt_zpre = 0;
             if (ok) ok = shader_make(sh_cs_rtgi, g_spv_CS_rtgi, sizeof g_spv_CS_rtgi, VK_SHADER_STAGE_COMPUTE_BIT, "CS_rtgi");
             if (ok) ok = shader_make(sh_cs_rtgif, g_spv_CS_rtgif, sizeof g_spv_CS_rtgif, VK_SHADER_STAGE_COMPUTE_BIT, "CS_rtgif");
-            if (!ok) { fprintf(stderr, "rg gpu: ray-tracing shaders failed; ray tracing off\n"); rt_on = false; }
+            if (!ok) { fprintf(stderr, "rg gpu: ray-tracing shaders failed; ray tracing off\n"); rt_on = false; gpu_nr_backend_notice_set("Ray tracing is off: its shaders failed to load (see the log)"); }
             rt_params();
         }
 #undef CHK
@@ -1426,11 +1532,17 @@ public:
                     vkDestroyDescriptorSetLayout(dev, e.second->dsl, NULL);
                     delete e.second;
                 }
+            if (zcull_vk > 0 || imlean_vk > 0)   /* (lane imclear) */
+                fprintf(stderr, "rg vulkan: immediates without a depth output (RG_NR_ZCULL) %llu; lean variants (RG_NR_IMLEAN) notex %llu, "
+                                    "sample %llu, gslin %llu, nattap/subph %llu, box %llu\n", (unsigned long long)n_zcull_vk,
+                            (unsigned long long)n_imlean_vk[0], (unsigned long long)n_imlean_vk[1], (unsigned long long)n_imlean_vk[2],
+                            (unsigned long long)n_imlean_vk[3], (unsigned long long)n_imlean_vk[4]);
             Shader *all[] = { &sh_vs_quad, &sh_ps_copy_depth, &sh_ps_resample, &sh_ps_fxaa, &sh_ps_sharpen, &sh_ps_final, &sh_vs_nr,
                               &sh_vs_im, &sh_ps_nr, &sh_ps_nr_z, &sh_ps_nr_c, &sh_ps_nr_cz, &sh_gs_nr,
-                              &sh_vs_nr_rt, &sh_gs_nr_rt, &sh_ps_nr_rt, &sh_ps_nr_zrt, &sh_cs_rtgi, &sh_cs_rtgif, &sh_ps_nr_cl, &sh_ps_nr_czl,
-                              &sh_ps_nr_zd, &sh_ps_nr_d, &sh_ps_nr_dzd, &sh_ps_copy_color, &sh_ps_st_load_color, &sh_ps_st_load_depth, &sh_ps_st_load_depth_rt, &sh_ps_st_display, &sh_cs_st_decode, &sh_cs_st_pal, &sh_cs_st_wb_color, &sh_cs_st_wb_depth, &sh_cs_st_copy, &sh_cs_st_compose, &sh_cs_st_read, &sh_cs_st_scatter };
+                              &sh_vs_nr_rt, &sh_gs_nr_rt, &sh_ps_nr_rt, &sh_ps_nr_zrt, &sh_ps_nr_rtez, &sh_ps_nr_rtzp, &sh_cs_rtgi, &sh_cs_rtgif, &sh_ps_nr_cl, &sh_ps_nr_czl,
+                              &sh_ps_nr_zd, &sh_ps_nr_d, &sh_ps_nr_dzd, &sh_ps_nr_ze, &sh_ps_nr_dze, &sh_ps_copy_color, &sh_ps_st_load_color, &sh_ps_st_load_depth, &sh_ps_st_load_depth_rt, &sh_ps_st_display, &sh_cs_st_decode, &sh_cs_st_pal, &sh_cs_st_wb_color, &sh_cs_st_wb_depth, &sh_cs_st_copy, &sh_cs_st_compose, &sh_cs_st_read, &sh_cs_st_scatter };
             for (Shader *s : all) if (s->m) vkDestroyShaderModule(dev, s->m, NULL);
+            for (int i = 0; i < 5 * 6; i++) if (sh_ps_nri[i / 6][i % 6].m) vkDestroyShaderModule(dev, sh_ps_nri[i / 6][i % 6].m, NULL);   /* (lane imclear) */
             if (smp_lin) vkDestroySampler(dev, smp_lin, NULL);
             for (int i = 0; i < 8; i++) if (smp_nr[i >> 2][(i >> 1) & 1][i & 1]) vkDestroySampler(dev, smp_nr[i >> 2][(i >> 1) & 1][i & 1], NULL);
             for (int i = 0; i < 16; i++) if (smp_nr_an[i >> 2][(i >> 1) & 1][i & 1]) vkDestroySampler(dev, smp_nr_an[i >> 2][(i >> 1) & 1][i & 1], NULL);
@@ -1450,7 +1562,25 @@ public:
     bool exact() const override { return false; }
     bool rov() const override { return rov_ok; }
     bool zrov() const override { return zrov_ok; }
-    bool nr_direct_ok() const override { return vkd != 0; }   /* (vkdirect) */
+    /* (vkdirect) (rtcheck 2026-11-27) with ray tracing on, graphics.pipeline = direct runs exact: direct keeps depth in a
+     * D32 attachment, so the ray-traced receivers (PS_nr_rt, no ordered depth) also run for fragments the depth test drops
+     * afterwards, and those write the pixel's shadow / AO / GI history (INSECT 2x: the board -34 levels, a halftone of the
+     * occluded floor's shadows; battle, interiors).  Exact = the ordered depth view: PS_nr_zrt tests before it writes.
+     * $RG_RT_DIRECT=1 keeps direct (measurement only) */
+    bool nr_direct_ok() const override
+    {
+        if (vkd == 0) return false;
+        if (rt_on && zrov_ok) {
+            const char *e = getenv("RG_RT_DIRECT");
+            if (!(e && e[0] == '1')) {
+                static bool said = false;
+                if (!said) fprintf(stderr, "rg gpu: ray tracing on: graphics.pipeline = direct runs as exact (the ray-traced receivers need the ordered depth)\n");
+                said = true;
+                return false;
+            }
+        }
+        return true;
+    }
 
     /* ======================================================== memory helpers */
     /* host: 0 device-local, 1 host-visible write (ring, staging), 2 host read-back */
@@ -1779,7 +1909,7 @@ public:
     {
         uint64_t q1 = pts();
         if (q0 == ~0ull || q1 == ~0ull || (q0 >> 32) != (q1 >> 32)) return;
-        subs[ci].ev.push_back(PEv{ cat, (uint32_t)q0, (uint32_t)q1, px });
+        subs[ci].ev.push_back(PEv{ cat, (uint32_t)q0, (uint32_t)q1, px, pf_frame });
     }
     void prof_collect(Sub &s)
     {
@@ -1789,6 +1919,12 @@ public:
             for (const PEv &e : s.ev)
                 if (t[e.q1] >= t[e.q0]) {
                     p_ms[e.cat] += (double)(t[e.q1] - t[e.q0]) * (double)ts_period_ns * 1e-6;
+                    if (e.fr && e.cat < PC_N) {   /* (rtperf) per game frame */
+                        const double ms = (double)(t[e.q1] - t[e.q0]) * (double)ts_period_ns * 1e-6;
+                        PfAcc &a = pf_acc[e.fr];
+                        a.tot += ms;
+                        if (e.cat == PC_RT || e.cat == PC_RTR || e.cat == PC_RTGI || e.cat == PC_RTF) a.rt += ms;
+                    }
                     p_n[e.cat]++;
                     p_px[e.cat] += e.px;
                 }
@@ -1800,7 +1936,7 @@ public:
         double tot = 0;
         for (int c = 0; c < PC_N; c++) tot += p_ms[c];
         fprintf(stderr, "gpu profile (GPU ms; draws by rov/direct/decoded/exact/textured):\n");
-        for (int c = 0; c < PC_N; c++) {
+        for (int c = 0; c < PC_NSUB; c++) {
             if (!p_n[c]) continue;
             char nm[64];
             if (c < 32)
@@ -1810,11 +1946,29 @@ public:
                 snprintf(nm, sizeof nm, "%s", c == PC_DECODE ? "decode" : c == PC_WB ? "write-back" : c == PC_LOAD ? "load"
                                               : c == PC_DISPLAY ? "display+copy" : c == PC_NR ? "native model draws" : c == PC_RT ? "ray tracing: BLAS + TLAS builds"
                                               : c == PC_RTR ? "ray tracing: receiver draws" : c == PC_STPUT ? "store put (scatter)"
-                                              : c == PC_STRD ? "store read (early copies)" : "snapshot / target copy");
+                                              : c == PC_STRD ? "store read (early copies)"
+                                              : c == PC_RTGI ? "ray tracing: GI half-res pass" : c == PC_RTF ? "ray tracing: GI a-trous filter"   /* (rtperf) */
+                                              : c == PC_RTB ? "  (of builds: map BLAS)" : c == PC_RTD ? "  (of builds: characters)"
+                                              : c == PC_RTT ? "  (of builds: TLAS)" : "snapshot / target copy");
             fprintf(stderr, "  %-36s %8llu calls %10.1f ms %5.1f%% %8.3f ms/call %10.1f Mpx\n", nm, (unsigned long long)p_n[c], p_ms[c],
                     tot > 0 ? 100.0 * p_ms[c] / tot : 0.0, p_ms[c] / (double)p_n[c], p_px[c] / 1e6);
         }
         fprintf(stderr, "  total %.1f ms\n", tot);
+        if (pf_acc.size() > 2) {   /* (rtperf) per game frame: median / p90 (the first and last frame left out) */
+            std::vector<double> a, b;
+            for (auto it = std::next(pf_acc.begin()); it != std::prev(pf_acc.end()); ++it) { a.push_back(it->second.tot); b.push_back(it->second.rt); }
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            const size_t n = a.size();
+            fprintf(stderr, "  per frame (%zu): GPU median %.3f p90 %.3f ms; ray tracing median %.3f p90 %.3f ms\n", n, a[n / 2],
+                    a[n * 9 / 10], b[n / 2], b[n * 9 / 10]);
+            const char *fe = getenv("RG_PROF_FRAMES");   /* (rtperf) the series: record frame, GPU ms, ray-tracing ms (tools/rt/rt_prof.py) */
+            FILE *ff = fe && *fe ? fopen(fe, "w") : NULL;
+            if (ff) {
+                for (auto &kv : pf_acc) fprintf(ff, "%u\t%.4f\t%.4f\n", kv.first, kv.second.tot, kv.second.rt);
+                fclose(ff);
+            }
+        }
     }
     void disp_end(double px)
     {
@@ -2787,7 +2941,7 @@ public:
             return true;
         }
         t = Target();
-        t.used = 1; t.depth = depth; t.w = w; t.h = h;
+        t.used = 1; t.depth = depth; t.w = w; t.h = h; t.sc = scale;
         int W = w * scale, H = h * scale;
         const VkImageUsageFlags XF = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         if (depth && !zwant()) {
@@ -2878,6 +3032,15 @@ public:
 #endif
 #line 1858
             if (rt_pool_cap < 0) { const char *e = getenv("RG_GPU_RT_POOL_MB"); rt_pool_cap = (e ? atoll(e) : 512) << 20; }
+            /* (lane alistex) a target made before a change of the internal resolution is not kept (nr_d3d11.cpp
+             * rt_destroy); $RG_GPU_RT_POOL_ANYSCALE=1: kept anyway (1128a) */
+            static int anyscale = -1;
+            if (anyscale < 0) { const char *e = getenv("RG_GPU_RT_POOL_ANYSCALE"); anyscale = e && e[0] == '1'; }
+            if (!anyscale && targets[id].sc != scale) {
+                defer_target(targets[id]);
+                targets[id] = Target();
+                return;
+            }
             int64_t add = rt_bytes(targets[id]);
             while (!rt_pool.empty() && (rt_pool_bytes + add > rt_pool_cap || rt_pool.size() >= 256)) {
                 rt_pool_bytes -= rt_bytes(rt_pool.front());
@@ -3107,8 +3270,16 @@ public:
         const uint32_t *src = px;
         if (s > 1) {
             px_tmp.resize((size_t)w * s * (size_t)h * s);
-            for (int y = 0; y < h * s; y++)
-                for (int x = 0; x < w * s; x++) px_tmp[(size_t)y * (size_t)(w * s) + (size_t)x] = px[(size_t)(y / s) * (size_t)w + (size_t)(x / s)];
+            /* (bprewarm) each source row widened once, then copied s - 1 times: the same pixels as the per-pixel
+             * x / s, y / s loop it replaces (~8 ms of GS-worker time for a whole-frame load at scale 2) */
+            const size_t ws = (size_t)w * (size_t)s;
+            for (int y = 0; y < h; y++) {
+                uint32_t *row = px_tmp.data() + (size_t)y * (size_t)s * ws;
+                const uint32_t *sp = px + (size_t)y * (size_t)w;
+                for (int x = 0; x < w; x++)
+                    for (int k = 0; k < s; k++) row[(size_t)x * (size_t)s + (size_t)k] = sp[x];
+                for (int k = 1; k < s; k++) memcpy(row + (size_t)k * ws, row, ws * 4u);
+            }
             src = px_tmp.data();
         }
         uint64_t q0 = prof ? pts() : ~0ull;
@@ -4034,11 +4205,34 @@ public:
     std::vector<float> rt_prepos;
     uint32_t rt_pre_frame = 0;
     int rt_precfg = -1;
+    /* (rt14q, docs/RAYTRACING.md "RT14q") $RG_RT_NEXTDEF=1: the defaults proposed for the USER's open RT decisions, behind
+     * one switch until decided -- half-resolution GI ($RG_RT_GI_HR=1), characters at their frame's pose ($RG_RT_PREPOSE=1),
+     * GI's young-history denoise ($RG_RT_GI_YOUNG=1025: the a-trous pass after a camera cut).  An explicit env knob wins */
+    /* (rt14q) the GI history / half-resolution request keep the nearest fragment of a present (a fix: hidden surfaces drawn after
+     * the visible one reset its history every present); $RG_RT_GI_ZW=0 = before */
+    static int rt_gizw()
+    {
+        static int v = -1;
+        if (v < 0) { const char *e = getenv("RG_RT_GI_ZW"); v = !(e && e[0] == '0'); }
+        return v;
+    }
+    static int rt_gihdbg()   /* (rt14q) $RG_RT_GI_HDBG=1: the GI history's debug colours (nr_draw.hlsl nr_rt_gi_hdbg) */
+    {
+        static int v = -1;
+        if (v < 0) { const char *e = getenv("RG_RT_GI_HDBG"); v = e && e[0] == '1'; }
+        return v;
+    }
+    static int rt_nextdef()
+    {
+        static int v = -1;
+        if (v < 0) { const char *e = getenv("RG_RT_NEXTDEF"); v = e && e[0] == '1'; }
+        return v;
+    }
     uint64_t rst_pre[5] = {};   /* frames with poses, records posed, parts given them, parts not; vertices in the error census */
     double rt_pre_err = 0.0, rt_pre_ms = 0.0;
     int rt_prepose_on() override
     {
-        if (rt_precfg < 0) { const char *e = getenv("RG_RT_PREPOSE"); rt_precfg = e && e[0] == '1'; }   /* (rtnext, paused: off by default until gated) */
+        if (rt_precfg < 0) { const char *e = getenv("RG_RT_PREPOSE"); rt_precfg = e && *e ? e[0] == '1' : rt_nextdef(); }   /* (rtnext, paused: off by default until gated; rt14q: on with $RG_RT_NEXTDEF=1) */
         return rt_on && rt_chars && rt_precfg ? 1 : 0;
     }
     void rt_prepose(const gpu_nr_draw *d) override
@@ -4200,8 +4394,10 @@ public:
         if ((e = getenv("RG_RT_GI_SKY")) && *e) { rt_gisky = (float)atof(e); const char *c = strchr(e, ','); rt_giskyc[0] = -1.0f; if (c) { rt_giskyc[0] = (float)atof(c + 1); c = strchr(c + 1, ','); rt_giskyc[1] = c ? (float)atof(c + 1) : rt_giskyc[0]; c = c ? strchr(c + 1, ',') : NULL; rt_giskyc[2] = c ? (float)atof(c + 1) : rt_giskyc[1]; } }   /* strength[,r,g,b] (default the fog colour) */
         if ((e = getenv("RG_RT_GI_IN")) && *e) rt_giin = (float)atof(e);   /* the strength's factor in enclosed places / without a sun */
         if ((e = getenv("RG_RT_GI_HR")) && *e) rt_gihr = atoi(e);
+        else if (rt_nextdef()) rt_gihr = 1;   /* (rt14q) */
         if ((e = getenv("RG_RT_GI_HRCUT")) && *e) rt_hrcut = atoi(e);
         if ((e = getenv("RG_RT_GI_YOUNG")) && *e) rt_giyoung = (int)strtol(e, NULL, 0);   /* (rt13b) the young-history denoise bits (0x.. ok) */
+        else if (rt_nextdef()) rt_giyoung = 1025;   /* (rt14q) */
         if ((e = getenv("RG_RT_GI_HRCUT_PX")) && *e) rt_hrcut_px = (float)atof(e);   /* (rt13) half resolution: 1 the present after a camera cut traces its own bounce (default), 0 off (rtnext), 2 + print each present's camera step */   /* (rtnext) 1: half-resolution GI (a deferred pass traces per 2 x 2 cell), 0 inline (rtgi2), 2 a pixel without sample or history traces itself */
         if (rt_gi && !rt_filt) rt_gi = 0;   /* (the bounce needs the filter's history) */
         rt_rays = rt_rays < 1 ? 1 : rt_rays > 16 ? 16 : rt_rays;
@@ -4209,6 +4405,8 @@ public:
     void rt_print_stats()
     {
         if (!rt_on) return;
+        if (rt_zpre > 0) fprintf(stderr, "rg rt zpre: %llu receiver draws with a depth-only pass first ($RG_RT_ZPRE)\n", (unsigned long long)rt_zpre_n);   /* (rtperf) */
+        if (rt_tlas1 > 0) fprintf(stderr, "rg rt tlas1: %llu frames' two TLAS built in one call ($RG_RT_TLAS1)\n", (unsigned long long)rt_tlas1_n);   /* (rtperf) */
         /* (rtalpha) the lookup guard (nr_draw.hlsl nr_rt_tri): 0 0 0 = every hit named a row, triangle and vertices in range */
         fprintf(stderr, "rg rt bounds: bad lookups row %u triangle %u vertex %u, lookups %u ($RG_RT_GUARD=3) (%llu read-backs%s)\n", rt_bad[0], rt_bad[1], rt_bad[2],
                 rt_bad[7], (unsigned long long)rt_bad_reads, rt_bad_reads ? "" : "; not counted: no counters, $RG_RT_ENCLOSED=0");
@@ -4252,6 +4450,8 @@ public:
         fprintf(stderr, "rg rt gi hr: half resolution %d ($RG_RT_GI_HR), %llu passes, %llu presents' requests without a pass; camera cuts traced %llu of %llu presents ($RG_RT_GI_HRCUT %d, %.0f px); young-history denoise 0x%x ($RG_RT_GI_YOUNG, %llu cuts inline, %llu a-trous passes)\n",
                 rt_gihr, (unsigned long long)rt_gihr_n, (unsigned long long)rt_gihr_skip, (unsigned long long)rt_hrcut_n,
                 (unsigned long long)rt_hrcut_pres, rt_hrcut, rt_hrcut_px, (unsigned)rt_giyoung, (unsigned long long)rt_ycut_n, (unsigned long long)rt_atrous_n);
+        fprintf(stderr, "rg rt polish: next defaults %d ($RG_RT_NEXTDEF), drop-mode character shadows kept indoors in %llu receiver draws ($RG_RT_CHRIN)\n",
+                rt_nextdef(), (unsigned long long)rt_chrin_n);
         fprintf(stderr, "rg rt sun census: key light luminance min %.2f max %.2f; draws taking it < 2 (dark) %llu, 2-8 %llu, 8-32 %llu, 32-64 %llu, 64-128 %llu, >= 128 %llu\n",
                 rt_sunlum_min < 1e29f ? rt_sunlum_min : 0.0f, rt_sunlum_max, (unsigned long long)rt_sunlum[0], (unsigned long long)rt_sunlum[1],
                 (unsigned long long)rt_sunlum[2], (unsigned long long)rt_sunlum[3], (unsigned long long)rt_sunlum[4], (unsigned long long)rt_sunlum[5]);
@@ -4722,6 +4922,39 @@ public:
     RtAS rt_ctlas, rt_pctlas;
     Buf rt_cibuf, rt_pcibuf, rt_cdummy;
     uint32_t rt_ccap = 0, rt_pccap = 0;
+    /* (rtperf, $RG_RT_TLAS1=1) the frame's two TLAS (characters-only, then all) in one build call: their instance / row copies,
+     * one barrier, one vkCmdBuildAccelerationStructuresKHR with both, one barrier (rt_top_build records into rt_job; rt_top_flush
+     * builds); the same inputs and order as two rt_top_build calls, two full barriers fewer per frame.  0 = two builds (default) */
+    struct RtTopJob { VkAccelerationStructureGeometryKHR g; VkAccelerationStructureBuildGeometryInfoKHR bi; VkDeviceSize scratch; uint32_t n; bool ok, used; };
+    RtTopJob *rt_job = NULL;
+    int rt_tlas1 = -1;
+    uint64_t rt_tlas1_n = 0;
+    bool rt_top_flush(RtTopJob *j, int nj)
+    {
+        VkDeviceSize al = rt_scratch_align ? rt_scratch_align : 256, tot = 0;
+        for (int k = 0; k < nj; k++) if (j[k].used && j[k].ok) tot += (j[k].scratch + al - 1) / al * al;
+        VkDeviceAddress sa = 0;
+        bool sok = tot && rt_scratch_get(tot, sa);
+        rt_barrier();   /* the copies before the builds read them */
+        VkAccelerationStructureBuildGeometryInfoKHR bi[2];
+        VkAccelerationStructureBuildRangeInfoKHR r[2] = {};
+        const VkAccelerationStructureBuildRangeInfoKHR *pr[2] = { &r[0], &r[1] };
+        int nb = 0;
+        for (int k = 0; k < nj; k++) {
+            if (!j[k].used || !j[k].ok) continue;
+            if (!sok) { j[k].ok = false; continue; }
+            bi[nb] = j[k].bi;
+            bi[nb].pGeometries = &j[k].g;
+            bi[nb].scratchData.deviceAddress = sa;
+            sa += (j[k].scratch + al - 1) / al * al;
+            r[nb].primitiveCount = j[k].n;
+            nb++;
+        }
+        if (nb) vkCmdBuildAccelerationStructuresKHR(cb(), (uint32_t)nb, bi, pr);
+        rt_barrier();
+        rt_tlas1_n++;
+        return sok;
+    }
     void rt_ctop(RtAS &tl, Buf &ib, uint32_t &cap, const std::vector<VkAccelerationStructureInstanceKHR> &ins)
     {
         std::vector<VkAccelerationStructureInstanceKHR> c;
@@ -4764,7 +4997,9 @@ public:
         if (ok) { NR_FPU_KEEP("vkGetAccelerationStructureBuildSizesKHR"); vkGetAccelerationStructureBuildSizesKHR(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &cap_, &sz); }   /* (gfxperf8) */
         if (ok && !tl.as) ok = rt_as_make(tl, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, sz.accelerationStructureSize);
         VkDeviceAddress sa = 0;
-        if (ok) ok = rt_scratch_get(sz.buildScratchSize, sa);
+        RtTopJob *job = rt_job;   /* (rtperf: $RG_RT_TLAS1, the build left to rt_top_flush) */
+        if (job) rt_job = NULL;
+        if (ok && !job) ok = rt_scratch_get(sz.buildScratchSize, sa);
         if (ok && n) {
             RA ra = ring_put(ins.data(), (VkDeviceSize)n * sizeof ins[0], 16);
             /* the rows (64 bytes each), then their bounds (16 bytes each, nr_draw.hlsl nr_rt_tri) */
@@ -4784,10 +5019,18 @@ public:
                 vkCmdCopyBuffer(cb(), ra.b, ib.b, 1, &c);
                 VkBufferCopy c2 = { rm.off, 0, (VkDeviceSize)n * RT_ROW_U * 4 };
                 if (!mats.empty()) vkCmdCopyBuffer(cb(), rm.b, mbf.b, 1, &c2);   /* (none: the rows are another TLAS's) */
-                rt_barrier();
+                if (!job) rt_barrier();
             }
         }
-        if (ok) {
+        if (job) {
+            bi.dstAccelerationStructure = tl.as;
+            job->g = g;
+            job->bi = bi;
+            job->scratch = sz.buildScratchSize;
+            job->n = n;
+            job->ok = ok;
+            job->used = true;
+        } else if (ok) {
             bi.dstAccelerationStructure = tl.as;
             bi.scratchData.deviceAddress = sa;
             VkAccelerationStructureBuildRangeInfoKHR r = {};
@@ -4912,7 +5155,7 @@ public:
             auto it = nr_mesh.find(r.mesh);
             if (it == nr_mesh.end()) continue;
             NrMeshBuf &mb = it->second;
-            if (mb.blas_state == 0) { rt_blas(mb); built = true; }
+            if (mb.blas_state == 0) { const uint64_t bq = prof ? pts() : ~0ull; rt_blas(mb); built = true; if (prof) pev_add(PC_RTB, bq, 1.0); }
             if (mb.blas_state != 1) continue;
             uint32_t m[RT_ROW_U] = {};
             bool cut = false;
@@ -4931,7 +5174,7 @@ public:
         }
         /* RT2c: the posed characters (rt_dynp): positions uploaded, BLAS built or refitted */
         rt_nsph = 0;
-        if (!rt_dynp.empty()) built |= rt_dyn_frame(fr, ins, mats);
+        if (!rt_dynp.empty()) { const uint64_t dq = prof ? pts() : ~0ull; built |= rt_dyn_frame(fr, ins, mats); if (prof) pev_add(PC_RTD, dq, 1.0); }
         rt_last_chr = rt_nsph;
         memset(rt_csph, 0, sizeof rt_csph);
         memcpy(rt_csph, rt_sph, sizeof rt_sph[0] * (size_t)rt_nsph);
@@ -4956,8 +5199,16 @@ public:
         }
         if (built) { rt_barrier(); rt_scr_off = 0; }
         uint32_t n = (uint32_t)ins.size();
+        const uint64_t tq = prof ? pts() : ~0ull;   /* (rtperf) */
+        if (rt_tlas1 < 0) { const char *e = getenv("RG_RT_TLAS1"); rt_tlas1 = e && *e ? atoi(e) != 0 : 0; }   /* (rtperf) */
+        RtTopJob tj[2] = {};
+        if (rt_tlas1) rt_job = &tj[0];
         rt_ctop(rt_ctlas, rt_cibuf, rt_ccap, ins);
-        if (rt_top_build(rt_tlas, rt_ibuf, rt_mbuf, rt_mbuf_addr, rt_tlas_cap, ins, mats, &rt_mbuf_rows)) {
+        if (rt_tlas1) rt_job = &tj[1];
+        bool tok = rt_top_build(rt_tlas, rt_ibuf, rt_mbuf, rt_mbuf_addr, rt_tlas_cap, ins, mats, &rt_mbuf_rows);
+        rt_job = NULL;
+        if (rt_tlas1) { if (!rt_top_flush(tj, 2) || !tj[1].ok) tok = false; if (!tj[0].ok) rt_as_free(rt_ctlas); }
+        if (tok) {
             rt_tlas_stale = false;
             rst.tlas++;
             rst.inst += n;
@@ -4965,6 +5216,7 @@ public:
         } else {
             rt_tlas_stale = true;   /* receivers draw without ray tracing until a build succeeds */
         }
+        if (prof) pev_add(PC_RTT, tq, (double)n);
         if (prof) pev_add(PC_RT, pq0, (double)n);
         post_op();
         rst.ms_cpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -4986,6 +5238,7 @@ public:
      * characters cast (the last game frame's TLAS had some), a sun bright enough to shadow, a
      * TLAS, and not an interior / covered place (the enclosure fade at half strength or more) */
     int rt_last_chr = 0;
+    uint64_t rt_chrin_n = 0;   /* (rt14q) receiver draws whose characters-only shadow kept its own multiplier (drop mode indoors) */
     int rt_chars_shadow() override
     {
         /* (rtnext) bit 1: ray tracing on with a TLAS (graphics.rt_char_shadows = drop, nr_dev.cpp) */
@@ -5022,7 +5275,7 @@ public:
                 auto it = nr_mesh.find(r.mesh);
                 if (it == nr_mesh.end()) return;
                 NrMeshBuf &mb = it->second;
-                if (mb.blas_state == 0) { rt_blas(mb); built = true; }
+                if (mb.blas_state == 0) { const uint64_t bq = prof ? pts() : ~0ull; rt_blas(mb); built = true; if (prof) pev_add(PC_RTB, bq, 1.0); }
                 if (mb.blas_state != 1) return;
                 uint32_t m[RT_ROW_U] = {};
                 bool cut = false;
@@ -5043,16 +5296,24 @@ public:
             for (auto &kv : rt_stick)
                 if (kv.second.nseen >= 2 && !rt_seen.count(kv.first)) add(kv.second.in);
             rt_nsph = 0;
-            if (!rt_dynp.empty()) built |= rt_dyn_frame(fr, ins, mats, 1ull << 62);
+            if (!rt_dynp.empty()) { const uint64_t dq = prof ? pts() : ~0ull; built |= rt_dyn_frame(fr, ins, mats, 1ull << 62); if (prof) pev_add(PC_RTD, dq, 1.0); }
             memset(rt_pcsph, 0, sizeof rt_pcsph);
             memcpy(rt_pcsph, rt_sph, sizeof rt_sph[0] * (size_t)rt_nsph);
             if (built) { rt_barrier(); rt_scr_off = 0; }
+            const uint64_t tq = prof ? pts() : ~0ull;   /* (rtperf) */
+            if (rt_tlas1 < 0) { const char *e = getenv("RG_RT_TLAS1"); rt_tlas1 = e && *e ? atoi(e) != 0 : 0; }   /* (rtperf) */
+            RtTopJob tj[2] = {};
+            if (rt_tlas1) rt_job = &tj[0];
             rt_ctop(rt_pctlas, rt_pcibuf, rt_pccap, ins);
+            if (rt_tlas1) rt_job = &tj[1];
             rt_pass_on = rt_top_build(rt_ptlas, rt_pibuf, rt_pmbuf, rt_pmbuf_addr, rt_ptlas_cap, ins, mats, &rt_pmbuf_rows);
+            rt_job = NULL;
+            if (rt_tlas1) { if (!rt_top_flush(tj, 2) || !tj[1].ok) rt_pass_on = false; if (!tj[0].ok) rt_as_free(rt_pctlas); }
             if (rt_pass_on) rt_npass++;
             else rt_npass_fail++;
             std::swap(rt_inst, rt_pinst); std::swap(rt_keys, rt_pkeys); std::swap(rt_seen, rt_pseen);
             std::swap(rt_dynp, rt_pdynp); std::swap(rt_dynpos, rt_pdynpos);
+            if (prof) pev_add(PC_RTT, tq, (double)ins.size());
             if (prof) pev_add(PC_RT, pq0, (double)ins.size());
             post_op();
             rst.ms_cpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -5168,7 +5429,9 @@ public:
         pre_op();
         rt_barrier();   /* the receivers' requests (and the history writes) before the pass reads them */
         post_op();
+        const uint64_t gq = prof ? pts() : ~0ull;   /* (rtperf) */
         dispatch(sh_cs_rtgi, (uint32_t)(rt_gireq.w / 4 + 7) / 8, (uint32_t)(rt_gireq.h + 7) / 8, 1);
+        if (prof) pev_add(PC_RTGI, gq, (double)(rt_gireq.w / 4) * rt_gireq.h);
         pre_op();
         rt_barrier();   /* the samples before the next present's receivers read them */
         post_op();
@@ -5183,13 +5446,15 @@ public:
     int rt_ywin() const { return rt_gihlen < 1.0f ? 1 : rt_gihlen > 62.0f ? 62 : (int)rt_gihlen; }
     void rt_gi_atrous()
     {
-        if (!rt_gi || !(rt_giyoung & 1024) || rt_since_cut >= rt_ywin() || !rt_hist_ok || !sh_cs_rtgif.m || rt_hwords() < 4) return;
+        /* (rt14q) bit 8192: every present (steady play's disocclusions; the pass only changes pixels with a young history) */
+        if (!rt_gi || (!((rt_giyoung & 1024) && rt_since_cut < rt_ywin()) && !(rt_giyoung & 8192)) || !rt_hist_ok || !sh_cs_rtgif.m || rt_hwords() < 4) return;
         float o[RT_CB_ROWS][4];
         memset(o, 0, sizeof o);
         o[25][2] = (float)rt_hwords();
         o[11][2] = (float)(rt_npres % 1024);
         o[42][2] = (float)rt_ywin();
         const uint32_t gx = (uint32_t)(rt_hw / rt_hwords() + 7) / 8, gy = (uint32_t)(rt_hh + 7) / 8;
+        const uint64_t fq = prof ? pts() : ~0ull;   /* (rtperf) */
         for (int k = 0; k < 4; k++) {
             const int src = (k & 1) ? (rt_hcur ^ 1) : rt_hcur;
             o[42][3] = (float)(1 << k);
@@ -5202,6 +5467,7 @@ public:
             post_op();
             dispatch(sh_cs_rtgif, gx, gy, 1);
         }
+        if (prof) pev_add(PC_RTF, fq, (double)(rt_hw / rt_hwords()) * rt_hh);
         pre_op();
         rt_barrier();
         post_op();
@@ -5422,10 +5688,14 @@ public:
         }
         if (rt_class && g.depth_rt >= 0 && g.rt_w >= rt_minw)
             rt_hist[(uint32_t)(g.abe ? 1 : 0) | (g.zwrite ? 2u : 0u) | ((fl & 4u) ? 4u : 0u) | (g.tme ? 8u : 0u) |
-                    ((g.alpha_abcd & 0xFFu) << 8) | ((var & 0x1FFFu) << 16)]++;   /* (rt6: 0x1FFF, the reflection-map kind 0x1000 was cut off) */
-        enum { V_SKIN = 1, V_SCROLL = 2, V_VCOL = 4, V_ZSCALE = 8, V_ENVMAP = 64, V_LIGHT = 128, V_REFRACT = 1024, V_IM = 2048, V_REFLECT = 4096,
+                    ((g.alpha_abcd & 0xFFu) << 8) | ((var & 0x7FFFu) << 16)]++;   /* (rt6: 0x1FFF, the reflection-map kind 0x1000 was cut off; rtshadow: 0x7FFF, cut3d3's 0x2000 / 0x4000) */
+        enum { V_SKIN = 1, V_SCROLL = 2, V_VCOL = 4, V_ZSCALE = 8, V_ENVMAP = 64, V_LIGHT = 128, V_REFRACT = 1024, V_IM = 2048, V_REFLECT = 4096, V_UVWIDE = 0x2000, V_PROJ = 0x4000,
                F_ATE = 4, F_TCC = 16, F_CT24 = 0x200, F_CT16 = 0x2000 };
         if (var & (V_REFRACT | V_IM)) { rst.sk_var++; return false; }
+        /* (rtshadow) a projected-texture (shadow map) pass has no vertex UV to look up at a hit: never a caster or a receiver */
+        if (var & V_PROJ) { rst.sk_var++; return false; }
+        /* (rtshadow) a projected-texture (shadow map) pass has no vertex UV to look up at a hit: never a caster or a receiver */
+        if (var & V_PROJ) { rst.sk_var++; return false; }
         /* RT2c: characters (the composite's Z-scale parts, drawn into the work buffer at their frame
          * coordinates, and directly drawn skinned meshes) cast (posed on the CPU, rt_dynp) and
          * receive; $RG_RT_CHARS=0: neither (RT2: the Z-scale parts were skipped) */
@@ -5476,7 +5746,7 @@ public:
                 rl--;
                 uint32_t fcol;
                 memcpy(&fcol, &g.cb[23][2], 4);
-                fprintf(stderr, "rg rt refl draw: var %04x abe %d zw %d alpha %02x fge %u fog %.2f %.4f (clamp %.0f..%.0f) fogcol %06x\n", var & 0x1FFFu, (int)g.abe,
+                fprintf(stderr, "rg rt refl draw: var %04x abe %d zw %d alpha %02x fge %u fog %.2f %.4f (clamp %.0f..%.0f) fogcol %06x\n", var & 0x7FFFu, (int)g.abe,
                         (int)g.zwrite, g.alpha_abcd & 0xFFu, (fl >> 1) & 1u, g.cb[9][0], g.cb[9][3], g.cb[9][2], g.cb[9][1], fcol & 0xFFFFFFu);
             }
         }
@@ -5548,8 +5818,8 @@ public:
                          (g.clamp_v ? 1u << 21 : 0u) | (rc ? 1u << 26 : 0u);
                 in.uvs[0] = g.cb[6][0];
                 in.uvs[1] = g.cb[6][1];
-                in.uvs[2] = (var & V_SCROLL) ? g.cb[6][2] : 0.0f;
-                in.uvs[3] = (var & V_SCROLL) ? g.cb[6][3] : 0.0f;
+                in.uvs[2] = ((var & V_SCROLL) ? g.cb[6][2] : 0.0f) + ((var & V_UVWIDE) ? g.cb[6][0] : 0.0f);   /* (rtshadow: (t + 32768) / 32768 x s = t / 32768 x s + s) */
+                in.uvs[3] = ((var & V_SCROLL) ? g.cb[6][3] : 0.0f) + ((var & V_UVWIDE) ? g.cb[6][1] : 0.0f);
                 float mc4[4];
                 for (int k = 0; k < 4; k++)   /* (lit meshes: ambient + light 0, a stand-in for N.L) */
                     mc4[k] = (var & V_LIGHT) ? g.cb[21][k] + (k < 3 ? 0.7f * g.cb[17][k] : 0.0f) : g.cb[7][k];
@@ -5569,8 +5839,8 @@ public:
                              (g.clamp_u ? 1u << 20 : 0u) | (g.clamp_v ? 1u << 21 : 0u) | (g.lin ? 1u << 23 : 0u);
                     in.uvs[0] = g.cb[6][0];
                     in.uvs[1] = g.cb[6][1];
-                    in.uvs[2] = (var & V_SCROLL) ? g.cb[6][2] : 0.0f;
-                    in.uvs[3] = (var & V_SCROLL) ? g.cb[6][3] : 0.0f;
+                    in.uvs[2] = ((var & V_SCROLL) ? g.cb[6][2] : 0.0f) + ((var & V_UVWIDE) ? g.cb[6][0] : 0.0f);   /* (rtshadow: (t + 32768) / 32768 x s = t / 32768 x s + s) */
+                    in.uvs[3] = ((var & V_SCROLL) ? g.cb[6][3] : 0.0f) + ((var & V_UVWIDE) ? g.cb[6][1] : 0.0f);
                     in.ma = (var & V_LIGHT) ? g.cb[21][3] : g.cb[7][3];
                     in.mc = g.cb[8][3];
                     if ((var & V_VCOL) && mb->amin < 0) {
@@ -5665,6 +5935,7 @@ public:
         /* (rt5) no sun: a zero direction (no face is sun-facing: nr_rt_shade's AO-only path) */
         for (int k = 0; k < 3; k++) o[4][k] = rt_rnosun || !(l > 0.0f) ? 0.0f : (rt_lastL[k] = L[k] / l);
         o[4][3] = rt_rshadow ? 1.0f : 0.0f;   /* (rt5: 0 = no shadow / AO term: a reflective draw only) */
+        float mavg = 0.0f;   /* (rt14q) */
         for (int k = 0; k < 3; k++) {
             /* a shadowed pixel keeps the ambient's share of ambient + the key light (true to the
              * light set), clamped; RG_RT_SHADE = a fixed multiplier */
@@ -5673,8 +5944,35 @@ public:
             if (m > rt_smax) m = rt_smax;
             m = rt_sfix >= 0.0f ? rt_sfix : m;
             o[5][k] = 1.0f - (1.0f - m) * rt_kstr;   /* (faded in enclosed scenes) */
+            mavg += m / 3.0f;
         }
         o[5][3] = 1.0f;
+        /* (rt14q, docs/RAYTRACING.md "RT14q") graphics.rt_char_shadows = drop leaves the game's character shadows out
+         * everywhere ray tracing runs, but the enclosure fade (rt_kstr) also fades the characters' ray-traced shadow indoors:
+         * no character shadow at all there.  In drop mode the characters-only ray keeps its own multiplier, faded no
+         * further than $RG_RT_CHRIN (default 0.5 = half the open-air strength: full strength gave long, hard, dark shadows across interior floors; 1 = full, 0 = rtnext's behaviour); RTC.w = 2 + the multiplier */
+        if (gpu_nr_rt_csmode_cur() == 2 && rt_kstr < 0.999f) {
+            static float chrin = -1.0f;
+            if (chrin < 0.0f) { const char *e = getenv("RG_RT_CHRIN"); chrin = e && *e ? (float)atof(e) : 0.5f; if (!(chrin >= 0.0f)) chrin = 0.0f; if (chrin > 1.0f) chrin = 1.0f; }
+            const float kc = rt_kstr > chrin ? rt_kstr : chrin;
+            if (kc > rt_kstr) { o[5][3] = 2.0f + (1.0f - (1.0f - mavg) * kc); rt_chrin_n++; }
+        }
+        {
+            /* (rtshadow, docs/RAYTRACING.md "RT14s") the characters-only ray's soft edge, nr_draw.hlsl RTO.zw:
+             * $RG_RT_CHRSOFT=N[,R[,Q]] = N rays over a disc of radius R (tangent) around the sun direction, Q 1: then the
+             * 2 x 2 quad's mean; 0 or 1 = rt4's single hard ray along L.  Default 4,0.01,1 (lane rtshadow boards: 0.02-0.03 smeared a distant caster's silhouette into grain) */
+            static int cn = -1, cq = 1;
+            static float cr = 0.01f;
+            if (cn < 0) {
+                cn = 4;
+                const char *e = getenv("RG_RT_CHRSOFT");
+                if (e && *e) sscanf(e, "%d,%f,%d", &cn, &cr, &cq);
+                cn = cn < 1 ? 1 : cn > 16 ? 16 : cn;
+                if (!(cr > 0.0f)) cn = 1;
+            }
+            o[36][2] = cn > 1 ? (float)cn + (cq ? 0.5f : 0.0f) : 0.0f;
+            o[36][3] = cn > 1 ? cr : 0.0f;
+        }
         o[6][0] = rt_len;
         o[6][1] = rt_off;
         o[6][2] = rt_offd;
@@ -5821,7 +6119,7 @@ public:
             const bool q = rt_giq > 0 && scale >= rt_giq && !rt_dbg && !rt_rchr;
             o[38][3] = (float)((q ? 1 : 0) | ((rt_gihit & 1) ? 2 : 0) | ((rt_gihit & 2) ? 4 : 0) | ((rt_gihit & 4) ? 8 : 0) | (rt_gihalf ? 16 : 0) | ((rt_gihit & 8) ? 32 : 0) |
                                (rt_gihr_on() ? 64 : 0) | (rt_gihr_on() && (rt_gihr == 2 || rt_hrcut_now) ? 128 : 0) |   /* (128: $RG_RT_GI_HR=2, a pixel without sample or history traces itself) */
-                               (rt_gihr_on() && getenv("RG_RT_GI_HRDBG") ? 256 : 0));   /* (256: the debug colours of the half-resolution samples) */   /* (rtnext) 64: half resolution (the deferred pass's samples) */
+                               (rt_gihr_on() && getenv("RG_RT_GI_HRDBG") ? 256 : 0) | (rt_gihdbg() ? 512 : 0) | (rt_gizw() ? 1024 : 0));   /* (rt14q, 512: why a pixel has no GI history; 1024: nearest fragment wins) */   /* (256: the debug colours of the half-resolution samples) */   /* (rtnext) 64: half resolution (the deferred pass's samples) */
             o[39][0] = rt_gik;
             o[39][1] = rt_girad < 0.0f ? 1.5f * (float)scale : rt_girad;
             o[39][2] = rt_gihlen < 1.0f ? 1.0f : rt_gihlen > 63.0f ? 63.0f : rt_gihlen;
@@ -6024,6 +6322,7 @@ public:
                          !(g.tme && g.tex_rt == g.color_rt && !g.tex_snap);
         if (g.crov && (!g.im || !ct.uv || (zr ? !sh_ps_nr_cz.m : (!sh_ps_nr_c.m || zt)))) return false;
         const gpu_nr_draw *d = g.d;
+        if (prof && !g.im && d && d->rt_frame && (!pf_frame || (int32_t)(d->rt_frame - pf_frame) > 0)) pf_frame = d->rt_frame;   /* (rtperf) */
         NrMeshBuf *mb = NULL;
         if (!g.im) {
             mb = nr_mesh_get(d->mesh);
@@ -6129,6 +6428,20 @@ public:
         const Shader *ps = g.crov ? (zr ? &sh_ps_nr_cz : &sh_ps_nr_c) : zr ? &sh_ps_nr_z : &sh_ps_nr;
         if (dm) { ps = zd ? &sh_ps_nr_dzd : &sh_ps_nr_d; n_vkd[0]++; }   /* (vkdirect) */
         else if (zd) { ps = &sh_ps_nr_zd; n_vkd[5]++; }
+        if (g.im && !g.crov && !zr && !clr && (zcull_vk > 0 || imlean_vk > 0)) {
+            /* (lane imclear) RG_NR_ZCULL bit 1: no depth output (for an immediate the attachment's own depth is what
+             * PS_nr_zd outputs); RG_NR_IMLEAN: the first lean variant whose compiled-out PS_FLAGS bits the draw has none of */
+            static const uint32_t nri_off[5] = { 0x1C00D901u, 0x1C00D900u, 0x1C009900u, 0x1C00C100u, 0x1800D900u };
+            const bool ze = zcull_vk > 0 && zd;
+            if (ze) { ps = dm ? &sh_ps_nr_dze : &sh_ps_nr_ze; n_zcull_vk++; }
+            if (imlean_vk > 0) {
+                uint32_t fl;
+                memcpy(&fl, &g.cb[23][0], 4);
+                const int kd = ze ? (dm ? 5 : 4) : (dm ? 2 : 0) + (zd ? 1 : 0);
+                for (int v = imlean_vk == 2 ? 2 : 0; v < 5; v++)
+                    if (!(fl & nri_off[v]) && sh_ps_nri[v][kd].m) { ps = &sh_ps_nri[v][kd]; n_imlean_vk[v]++; break; }
+            }
+        }
         if (clr) ps = zr ? &sh_ps_nr_czl : &sh_ps_nr_cl;   /* (gfxperf9) */
         if (rtr) ps = zr ? &sh_ps_nr_zrt : &sh_ps_nr_rt;
         /* a mesh with the VU clipper (rows 24-25, nr_scene.c nr_clip_cb): GS_nr cuts its triangles */
@@ -6172,6 +6485,21 @@ public:
             k.zf = zf[g.zfunc & 3];
             k.zw = g.zwrite ? 1 : 0;
         }
+        /* (rtperf, $RG_RT_ZPRE) a receiver on the depth attachment testing GEQUAL / GREATER with Z write: a depth-only pass first */
+        VkPipeline ppz = VK_NULL_HANDLE;
+        GKey kz = k;
+        if (rt_zpre && (rt_zpre != 2 || rt_gi) && rtr && zt && !zr && !g.crov && !dm && k.zt && k.zw && (k.zf == VK_COMPARE_OP_GREATER_OR_EQUAL || k.zf == VK_COMPARE_OP_GREATER)) {
+            kz.p = clipgs ? prog_gs_rt(&sh_ps_nr_rtzp) : prog(&sh_vs_nr_rt, &sh_ps_nr_rtzp);
+            kz.blend = 0;
+            kz.cmask = 0;
+            ppz = gpipe(kz);
+            if (ppz) {
+                k.p = clipgs ? prog_gs_rt(&sh_ps_nr_rtez) : prog(&sh_vs_nr_rt, &sh_ps_nr_rtez);
+                k.zf = VK_COMPARE_OP_EQUAL;
+                k.zw = 0;
+                rt_zpre_n++;
+            }
+        }
         VkPipeline pp = gpipe(k);
         if (!pp) return false;
         VkPipeline pp_sw = VK_NULL_HANDLE;
@@ -6198,6 +6526,21 @@ public:
             memcpy(&cbw[1][0], &g.d_fl2, 4);
             cb2 = ring_put(cbw, sizeof cbw, lim.minUniformBufferOffsetAlignment);
             if (!cb2.p) pp2 = VK_NULL_HANDLE;
+        }
+        /* the third draw (factor above 1, GpuNrDraw.d_pass3): + max(Cs * F - 1, 0), the part of the second
+         * draw's source term the [0, 1] source clamp cut; no depth write */
+        VkPipeline pp3 = VK_NULL_HANDLE;
+        RA cb3 = { VK_NULL_HANDLE, 0, NULL };
+        if (pp2 && g.d_pass3 && g.d_cmask3) {
+            GKey k3 = k;
+            nr_blend_direct(k3, g.abe, 1, 0, 0, g.d_cmask3);
+            if (k3.zt) k3.zw = 0;
+            pp3 = gpipe(k3);
+            float cbw[26][4];
+            memcpy(cbw, cbv, sizeof cbw);
+            memcpy(&cbw[1][0], &g.d_fl3, 4);
+            cb3 = ring_put(cbw, sizeof cbw, lim.minUniformBufferOffsetAlignment);
+            if (!cb3.p) pp3 = VK_NULL_HANDLE;
         }
         int W = ct.w * scale, H = ct.h * scale;
         int sx0 = g.scissor.x0 * scale, sy0 = g.scissor.y0 * scale, sx1 = g.scissor.x1 * scale, sy1 = g.scissor.y1 * scale;
@@ -6227,6 +6570,14 @@ public:
             VkDeviceSize o = 0;
             vkCmdBindVertexBuffers(c, 0, 1, &mb->vb.b, &o);
             vkCmdBindIndexBuffer(c, mb->ib.b, 0, VK_INDEX_TYPE_UINT32);
+            if (ppz) {   /* (rtperf, $RG_RT_ZPRE) the depth-only pass, then the shading pass's pipeline */
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, ppz);
+                push(kz.p, VK_PIPELINE_BIND_POINT_GRAPHICS);
+                vkCmdDrawIndexed(c, mb->nidx, 1, 0, 0, 0);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp);
+                bound_pipe = pp;
+                push(k.p, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            }
             vkCmdDrawIndexed(c, mb->nidx, 1, 0, 0, 0);
         } else {
             vkCmdBindVertexBuffers(c, 0, 1, &vra.b, &vra.off);
@@ -6256,6 +6607,14 @@ public:
                     push(k.p, VK_PIPELINE_BIND_POINT_GRAPHICS);
                     vkCmdDraw(c, g.nim, 1, 0, 0);
                     n_vkd[1]++;
+                    if (pp3) {
+                        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp3);
+                        bound_pipe = pp3;
+                        set_buf(B_CB + 0, cb3.b, cb3.off, sizeof cbv);
+                        push(k.p, VK_PIPELINE_BIND_POINT_GRAPHICS);
+                        vkCmdDraw(c, g.nim, 1, 0, 0);
+                        n_vkd[1]++;
+                    }
                 }
             }
         }

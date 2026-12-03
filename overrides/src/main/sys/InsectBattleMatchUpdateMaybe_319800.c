@@ -1,4 +1,5 @@
 /* rg-override: replaces game/src/main/sys/InsectBattleMatchUpdateMaybe_319800.c sha256 8e41cb942fe8bce0a4a5b95b8987d036f3debde5de3c8e4b0a437b7b5be76bbb
+ * why (lane dorginsect): a Dorgenark crew match ends without the tournament's var writes, reward and stadium warp (src/game/rg_dorgins.c)
  * why: the stage dropped the key argument of InsectronRewardLookupMaybe_3e84f0 and zeroed its value (void definition; retail returns the slot-0x70 record), so a story Insectron rank reward was never granted */
 /* rgp:protos */
 #define RGP_SELF_InsectBattleMatchUpdateMaybe_319800 1
@@ -50,6 +51,14 @@ static inline s32 lt(s32 a, s32 b) { return a < b; }
 #endif
 typedef struct { u8 pad[0x10]; void *sys; void *pad14; u8 *cfg; } Game;
 
+int rg_dorgins_match_active(void);
+int rg_dorgins_ai_level(void);
+void rg_dorgins_match_end(int won);
+void rg_dorgins_diag(u8 *e);
+void rg_dorgins_stand_at_board(u8 *e);
+void rg_dorgins_fix_objs(void);
+void rg_dorgins_bg(u8 *e);
+
 /*rgp*/
 /*rgp*/
 /*rgp*/
@@ -90,11 +99,30 @@ s32 InsectBattleMatchUpdateMaybe_319800(void)
     e = ((u8 *)InsectBattleGet_31a8d0());
 #if KE
     if (e == 0) return 0;
+    if (rg_dorgins_match_active()) rg_dorgins_diag(e), rg_dorgins_stand_at_board(e), rg_dorgins_fix_objs(), rg_dorgins_bg(e);
+    if (rg_dorgins_match_active() && rg_dorgins_ai_level() > 0) *(s32 *)(e + 0x5A94) = rg_dorgins_ai_level();
+    /* the stadium's area script resumes the load (EvCmdInsectBattleResumePhaseSeq_25ee70 = battle flag 7)
+       once its intro is staged; the ship has no such script, so a crew match resumes at once */
+    if (rg_dorgins_match_active() && func_50DA40(e, 6) != 0 && func_50DA40(e, 7) == 0) func_50DAD0(e, 7);
     if (func_4F4770(e) != 0) {
 #else
     if (e != 0 && func_4F4770(e) != 0) {
 #endif
     GetCurrentScene_1f5be0();
+    if (rg_dorgins_match_active() && func_50DA40(e, 2) == 0) {
+        /* crew match: no tournament bookkeeping, no reward, no warp to the stadium desk */
+        switch (func_50D6A0(e, 0)) {
+        case 1:
+            rg_dorgins_match_end(func_50DA40(e, 0x3E) != 0);
+            SoundBankFree_1b9c00(5);
+            func_50D7A0(e, 11, 0, -1);
+            break;
+        case 11:
+            if (func_50DA40(e, 0x3E) != 0) func_50DA90(e, 0x3E);
+            return 1;
+        }
+        return 0;
+    }
     if (func_50DA40(e, 2) != 0) {
         if (func_50DA40(e, 3) != 0) return 1;
         switch (func_50D6A0(e, 0)) {

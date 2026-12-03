@@ -522,7 +522,14 @@ static void flush_r(gpu_renderer *gr, uint64_t *why)
     if (why) (*why)++;
     flush_(gr);
 }
+void gpu_nr_ovd_batch_end(void);   /* nr_dev.cpp (lane imovd: the RG_NR_OVD census's batch tag ends) */
+static void flush_body_(gpu_renderer *gr);
 static void flush_body(gpu_renderer *gr)
+{
+    flush_body_(gr);
+    gpu_nr_ovd_batch_end();
+}
+static void flush_body_(gpu_renderer *gr)
 {
     int r;
     struct nr_gs *gs = nr_gs_state();

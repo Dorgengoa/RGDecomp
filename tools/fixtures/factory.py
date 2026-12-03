@@ -442,6 +442,7 @@ def run_game(cmd, env, hang_s=300):
     can hold both for minutes), i.e. from the first output line that is not the
     "waiting for a free slot" notice.  A hang kills only this process (our own PID)."""
     import threading
+    hang_s = int(os.environ.get("RG_FIXTURE_HANG_S", hang_s))   # a loaded machine: raise it (lane dorginsect)
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          errors="replace")
     lines, started = [], [None]

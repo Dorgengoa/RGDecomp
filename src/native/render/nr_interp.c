@@ -100,6 +100,7 @@ static struct {
     uint64_t passes, pass_skip_nolog, pass_skip_noprev, pass_skip_cut, pass_skip_alpha1, pass_stale, pass_prev_pair, pass_held;
     uint64_t restores, exacts, gs_mismatch, notfound;
     uint64_t drawn_full, drawn_cam, drawn_exact;
+    uint64_t zs_skin, zs_rigid, zs_moved, zs_turned, zs_notfull, zs_full_derived, zs_full_lerped, zs_viewspace;   /* (ijitc) composite part draws in passes: skinned / rigid, moved by their anchor */
     double pass_ms, restore_ms, exact_ms;
     uint64_t cmds, cmds_max, pre, born, bad_logs, items_max, underivable;
 } g_st;
@@ -138,6 +139,7 @@ static void log_void(ip_log *L)
 }
 
 static nr_qw *item_c(const ip_log *L, const ip_item *t) { return L->qw + t->qoff; }
+static const nr_qw *item_bones_c(const ip_log *L, const ip_item *t) { return L->qw + t->qoff + NRQ_CONST_N; }
 static nr_qw *item_bones(const ip_log *L, const ip_item *t) { return L->qw + t->qoff + NRQ_CONST_N; }
 
 /* ---- bone matrix starts of a mesh (the rows its vertices reference) --------------- */
@@ -347,6 +349,59 @@ static int g_2d = 1;               /* $RG_INTERP_2D=0: immediate draws (2D, effe
  *      parts drawn as recorded and is placed as in 2.  (The parts' camera / object rows are not
  *      interpolated: mode 1 loses parts, e.g. the hero's cape on the Salgin walk, at low weights.) */
 static int g_zs_mode = 4;
+/* (ijitc) $RG_INTERP_ZSANCHOR (nr_iprec.cpp reads it too): composite groups moved by their parts'
+ * anchors (nr_ip_zs_anchor) instead of box centres: 1 object origin, 2 the first bone's origin,
+ * 3 = 1 and each posed part moved by its own anchor inside the work buffer (the group's copy only
+ * widened), 4 = 3 and the part's facing (object rotation) interpolated, 5 = posed groups not moved
+ * at all (the pose interpolated at this frame's placement), 6 = 4 where a group's anchor agrees with
+ * its box centres (within $RG_INTERP_ZSTOL px, default 6), else the box centres as before, 7 = 4 with
+ * each part's anchor at the centre of its posed vertices instead of its object origin, 8 = each posed
+ * part re-rendered with all its rows interpolated (camera, object, projection, bones) into the work
+ * buffer, the copy not moved, widened to the union of both frames' boxes; 9 = 8 with the depth (z
+ * column of the screen / clip rows) as recorded, 10 = 8 with the part's placement interpolated relative
+ * to the camera (object then view as one affine) */
+static int g_zs_anchor;
+static int g_shvol;   /* $RG_INTERP_SHVOL (ijitc) */
+/* (ijitc, mode 7) the centre of a part's vertices (up to 64 of them) in object space, posed by the
+ * item's own bones (skinned) -- the point the part's pixels are around; the object origin can lie far
+ * from them (a character's feet, a pivot), and a camera turn moves the origin on screen unlike the part */
+static void part_centre(const ip_log *L, const ip_item *t, float x[3])
+{
+    const nr_mesh *m = t->mesh;
+    const nr_qw *c = item_c(L, t), *bo = t->bones_hi ? item_bones_c(L, t) : NULL;
+    uint32_t step = m->nvtx > 64 ? m->nvtx / 64 : 1, i, n = 0;
+    float sx = c[NRQ_POSSCALE].f[0], sy = c[NRQ_POSSCALE].f[1], sz = c[NRQ_POSSCALE].f[2];
+    double acc[3] = { 0, 0, 0 };
+    if (!(sx != 0.0f)) sx = 1.0f;
+    if (!(sy != 0.0f)) sy = 1.0f;
+    if (!(sz != 0.0f)) sz = 1.0f;
+    for (i = 0; i < m->nvtx; i += step) {
+        const nr_vtx *v = &m->vtx[i];
+        float p[3] = { v->px * sx, v->py * sy, v->pz * sz }, q[3] = { 0, 0, 0 }, wsum = 0;
+        int k, j;
+        if (bo) {
+            for (k = 0; k < 4; k++) {
+                uint32_t r = v->bone[k];
+                float w = v->wgt[k] / 255.0f;
+                if (!w || r + 3 >= t->bones_hi) continue;
+                for (j = 0; j < 3; j++)
+                    q[j] += w * (p[0] * bo[r].f[j] + p[1] * bo[r + 1].f[j] + p[2] * bo[r + 2].f[j] + bo[r + 3].f[j]);
+                wsum += w;
+            }
+            if (!(wsum > 0)) continue;
+            for (j = 0; j < 3; j++) q[j] /= wsum;
+        } else
+            for (j = 0; j < 3; j++) q[j] = p[j];
+        for (j = 0; j < 3; j++) acc[j] += q[j];
+        n++;
+    }
+    if (!n) return;
+    x[0] = (float)(acc[0] / n); x[1] = (float)(acc[1] / n); x[2] = (float)(acc[2] / n);
+}
+static int g_zs_ancok;   /* (mode 6, set by the replay per mesh draw) its group moves by its anchors */
+void nr_ip_zs_ancok(int ok) { g_zs_ancok = ok; }
+/* the posed part itself moves by its anchor (modes 3, 4; 6 where its group took the anchor) */
+static int zs_moves(void) { return g_zs_anchor == 3 || g_zs_anchor == 4 || g_zs_anchor == 7 || (g_zs_anchor == 6 && g_zs_ancok); }
 static int g_zs_allow;             /* (mode 4, set by the replay per mesh draw) its strip group was widened */
 /* $RG_INTERP_LEAD=x (0..1, default 0): show the frame x game frames earlier by extrapolating past it
  * (docs "Interpolated presentation", the display delay) */
@@ -431,6 +486,10 @@ static void match_logs(ip_log *L, ip_log *P)
             if ((b->variant & NRV_ZSCALE) && g_zs_mode != 1 && g_zs_mode != 3 && g_zs_mode != 4) { b->how = IM_EXACT; continue; }
             if (b->match < 0) { b->how = IM_CAM; continue; }
             b->how = IM_FULL;
+            /* (ijitc, $RG_INTERP_SHVOL) shadow volumes: 1 drawn as recorded, 2 camera only (their
+             * extrusion along the light is not an affine of the object: interpolated, a character's
+             * volume can stretch into a long dark band on the ground for the in-between images) */
+            if ((b->variant & NRV_SHADOW) && g_shvol) { b->how = g_shvol == 1 ? IM_EXACT : IM_CAM; continue; }
             /* (composite parts take no part in the context's camera / cut tests: their
              * constants place them in the work buffer) */
             if (!(b->variant & NRV_ZSCALE)) {
@@ -458,7 +517,13 @@ static void match_logs(ip_log *L, ip_log *P)
                     const nr_qw *bo = item_bones(L, b);
                     w += bo[3].f[0] * cl[NRQ_SCREEN].f[3] + bo[3].f[1] * cl[NRQ_SCREEN + 1].f[3] + bo[3].f[2] * cl[NRQ_SCREEN + 2].f[3];
                 }
-                if (!isfinite(d2) || (w > 1e-3f && d2 > g_jump_ang * g_jump_ang * w * w)) b->how = IM_CAM;
+                /* (ijitc) a composite part with the per-part anchors (ZSANCHOR 4): its own step is
+                 * bounded by its strip group's checks (nr_iprec.cpp place_plan); its constants place
+                 * it in the work buffer, so this view-depth test misreads it (a running hero near the
+                 * camera: drawn with this frame's pose and facing while its copy moved back) */
+                if ((b->variant & NRV_ZSCALE) && (g_zs_anchor == 4 || g_zs_anchor >= 6)) {
+                    if (!isfinite(d2)) b->how = IM_CAM;
+                } else if (!isfinite(d2) || (w > 1e-3f && d2 > g_jump_ang * g_jump_ang * w * w)) b->how = IM_CAM;
             }
         }
         for (k = 0; k < ncx; k++) {
@@ -666,6 +731,38 @@ static void aff_interp(const nr_qw *A, const nr_qw *B, float t, nr_qw *O)
     g_aff_slerp++;
 }
 
+/* (ijitc) affine matrices as 4 rows (row vectors: p' = p.x R0 + p.y R1 + p.z R2 + R3; w of the
+ * rows ignored): O = A then B, and the inverse; 0 when singular */
+static void aff_mul(const nr_qw *A, const nr_qw *B, nr_qw *O)
+{
+    nr_qw t[4];
+    int i, k;
+    for (i = 0; i < 4; i++) {
+        for (k = 0; k < 3; k++)
+            t[i].f[k] = A[i].f[0] * B[0].f[k] + A[i].f[1] * B[1].f[k] + A[i].f[2] * B[2].f[k] + (i == 3 ? B[3].f[k] : 0.0f);
+        t[i].f[3] = i == 3 ? 1.0f : 0.0f;
+    }
+    memcpy(O, t, sizeof t);
+}
+static int aff_inv(const nr_qw *A, nr_qw *O)
+{
+    float a = A[0].f[0], b = A[0].f[1], c = A[0].f[2], d = A[1].f[0], e = A[1].f[1], f = A[1].f[2];
+    float g = A[2].f[0], h = A[2].f[1], k = A[2].f[2], det, m[3][3];
+    int i, j;
+    det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
+    if (!(fabsf(det) > 1e-20f) || !isfinite(det)) return 0;
+    m[0][0] = (e * k - f * h) / det; m[0][1] = (c * h - b * k) / det; m[0][2] = (b * f - c * e) / det;
+    m[1][0] = (f * g - d * k) / det; m[1][1] = (a * k - c * g) / det; m[1][2] = (c * d - a * f) / det;
+    m[2][0] = (d * h - e * g) / det; m[2][1] = (b * g - a * h) / det; m[2][2] = (a * e - b * d) / det;
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) O[i].f[j] = m[i][j];
+        O[i].f[3] = 0.0f;
+    }
+    for (j = 0; j < 3; j++) O[3].f[j] = -(A[3].f[0] * m[0][j] + A[3].f[1] * m[1][j] + A[3].f[2] * m[2][j]);
+    O[3].f[3] = 1.0f;
+    return 1;
+}
+
 static nr_cblock g_tmpb;
 /* camera (view 24..27, position 28, projection 4..11) of a toward b into o */
 static void cam_interp(const nr_qw *ca, const nr_qw *cb, float t, nr_qw *o)
@@ -781,8 +878,91 @@ const nr_ip_draw *nr_ip_draw_for(uint32_t id)
         /* the pose only (mode 3) */
         const ip_log *P = g_pp;
         const ip_item *a = b->match >= 0 ? &P->it[b->match] : NULL;
-        if (b->how != IM_FULL || !a || !b->bones_hi || !a->bones_hi) { g_st.drawn_exact++; return &g_draw; }
-        bones_interp(P, a, L, b);
+        int skin = a && b->bones_hi && a->bones_hi;
+        if (a) { if (skin) g_st.zs_skin++; else g_st.zs_rigid++; }
+        if (a && b->how != IM_FULL) g_st.zs_notfull++;
+        if (b->how != IM_FULL || !a || (!skin && !zs_moves() && g_zs_anchor < 8)) { g_st.drawn_exact++; return &g_draw; }
+        if (g_zs_anchor >= 8) {
+            /* (ijitc round 2) the part re-rendered at the interpolated pose AND placement: camera,
+             * object and projection rows interpolated as for any mesh (the work buffer shares the GS
+             * window with the frame, so the part lands in it where the in-between frame shows it), the
+             * bones likewise; the group's copy is not moved, only widened to the union of the two
+             * frames' boxes (nr_iprec.cpp place_plan) */
+            const nr_qw *ca = item_c(P, a), *cb = item_c(L, b);
+            cam_interp(ca, cb, g_alpha, g_ic);
+            if (b->derivable && a->derivable) {
+                nr_qw mva[4], mvb[4], mvt[4], vinv[4];
+                aff_interp(&ca[NRQ_OBJMTX], &cb[NRQ_OBJMTX], g_alpha, &g_ic[NRQ_OBJMTX]);
+                if (g_zs_anchor == 10) {
+                    /* (mode 10) the part's placement relative to the camera interpolated (object then
+                     * view, one affine), the object rows set so that object then the interpolated view
+                     * gives it: a camera-followed character keeps its place on screen through a pan
+                     * instead of overshooting by the camera's separate rotation / position lerp */
+                    float w0 = g_ic[NRQ_OBJMTX].f[3], w1 = g_ic[NRQ_OBJMTX + 1].f[3], w2 = g_ic[NRQ_OBJMTX + 2].f[3], w3 = g_ic[NRQ_OBJMTX + 3].f[3];
+                    aff_mul(&ca[NRQ_OBJMTX], &ca[NRQ_VIEW], mva);
+                    aff_mul(&cb[NRQ_OBJMTX], &cb[NRQ_VIEW], mvb);
+                    aff_interp(mva, mvb, g_alpha, mvt);
+                    if (aff_inv(&g_ic[NRQ_VIEW], vinv)) {
+                        aff_mul(mvt, vinv, &g_ic[NRQ_OBJMTX]);
+                        g_ic[NRQ_OBJMTX].f[3] = w0; g_ic[NRQ_OBJMTX + 1].f[3] = w1;
+                        g_ic[NRQ_OBJMTX + 2].f[3] = w2; g_ic[NRQ_OBJMTX + 3].f[3] = w3;
+                        g_st.zs_viewspace++;
+                    }
+                }
+                derive(g_ic);
+                g_st.zs_full_derived++;
+            } else {
+                int r, k;
+                for (r = 60; r <= 75; r++)
+                    for (k = 0; k < 4; k++) g_ic[r].f[k] = lerpf(ca[r].f[k], cb[r].f[k], g_alpha);
+                for (r = 100; r <= 102; r++)
+                    for (k = 0; k < 4; k++) g_ic[r].f[k] = lerpf(ca[r].f[k], cb[r].f[k], g_alpha);
+                g_st.zs_full_lerped++;
+            }
+            if (skin) bones_interp(P, a, L, b);
+            if (g_zs_anchor == 9) {
+                /* (mode 9) the depth as recorded: the z column of the screen and clip rows from this
+                 * frame's constants (a Z-scale composite maps the call's own depth range: a part
+                 * moved in depth leaves it and is clipped -- the vanishing cape of checkpoint 13) */
+                int r;
+                for (r = 0; r < 4; r++) {
+                    g_ic[NRQ_SCREEN + r].f[2] = cb[NRQ_SCREEN + r].f[2];
+                    g_ic[NRQ_CLIP + r].f[2] = cb[NRQ_CLIP + r].f[2];
+                }
+            }
+            g_draw.has_box = 0;
+            g_draw.interp = 1;
+            g_st.drawn_full++;
+            return &g_draw;
+        }
+        if (skin) bones_interp(P, a, L, b);
+        if ((g_zs_anchor == 4 || g_zs_anchor == 7 || (g_zs_anchor == 6 && g_zs_ancok)) && b->derivable && a->derivable) {
+            /* (ijitc) the part's facing: its object matrix rotation / scale interpolated, the
+             * translation as recorded (the anchor moves it), the derived rows re-derived; the camera
+             * rows as recorded (the part stays where this frame put it in the work buffer) */
+            nr_qw t = g_ic[NRQ_OBJMTX + 3];
+            aff_interp(&item_c(P, a)[NRQ_OBJMTX], &item_c(L, b)[NRQ_OBJMTX], g_alpha, &g_ic[NRQ_OBJMTX]);
+            g_ic[NRQ_OBJMTX + 3] = t;
+            derive(g_ic);
+            g_st.zs_turned++;
+        }
+        if (zs_moves()) {
+            /* (ijitc) the part itself moves on screen, inside the work buffer, by (1 - alpha) of its
+             * own anchor's motion (nr_ip_zs_anchor; the copy strips are widened, not moved): a
+             * rigid part (a limb, a weapon: no bones, its motion is its object matrix) is otherwise
+             * drawn with this frame's pose wherever the group's copy puts it */
+            float d[2], nw[2];
+            if (nr_ip_zs_anchor(b->id, d, nw)) {
+                int r;
+                float k = 1.0f - g_alpha;
+                for (r = 0; r < 4; r++) {
+                    g_ic[NRQ_SCREEN + r].f[0] += k * d[0] * g_ic[NRQ_SCREEN + r].f[3];
+                    g_ic[NRQ_SCREEN + r].f[1] += k * d[1] * g_ic[NRQ_SCREEN + r].f[3];
+                }
+                g_draw.has_box = 0;
+                g_st.zs_moved++;
+            }
+        }
         g_draw.interp = 1;
         g_st.drawn_full++;
         return &g_draw;
@@ -836,6 +1016,84 @@ int nr_ip_zs_item(uint32_t id)
         h = (h + 1) & g_htmask;
     }
     return 0;
+}
+
+
+/* (ijitc, docs/NATIVE-RENDER.md "Interpolation back-and-forth") during a pass: the screen motion of
+ * mesh record id's object origin from the previous frame's matched item to this frame's (GS window
+ * pixels, previous minus this, the sign of nr_iprec.cpp's box-centre shift); 0 when not a matched
+ * item or behind the camera.  The parts of one composite character share the object placement, so
+ * their anchors move together (box centres do not: a part's box changes with the pose and is
+ * clipped at the screen edge). */
+static int origin_screen(const nr_qw *c, const float p[3], float s[2])
+{
+    float h[4];
+    int k;
+    for (k = 0; k < 4; k++)
+        h[k] = p[0] * c[NRQ_SCREEN].f[k] + p[1] * c[NRQ_SCREEN + 1].f[k] + p[2] * c[NRQ_SCREEN + 2].f[k] + c[NRQ_SCREEN + 3].f[k];
+    if (!(h[3] > 1e-6f) || !isfinite(h[0]) || !isfinite(h[1])) return 0;
+    s[0] = h[0] / h[3];
+    s[1] = h[1] / h[3];
+    return isfinite(s[0]) && isfinite(s[1]);
+}
+int nr_ip_zs_anchor(uint32_t id, float d[2], float now[2])
+{
+    const ip_log *L = g_pl, *P = g_pp;
+    const ip_item *b = NULL;
+    float sa[2], sb[2];
+    uint32_t h;
+    if (!g_pass || !L || !P || !g_htmask) return 0;
+    h = (id * 2654435761u) & g_htmask;
+    while (g_ht[h] != UINT32_MAX) {
+        if (L->it[g_ht[h]].id == id) { b = &L->it[g_ht[h]]; break; }
+        h = (h + 1) & g_htmask;
+    }
+    if (!b || b->match < 0 || (uint32_t)b->match >= P->nit) return 0;
+    {
+        /* the point: the object origin ($RG_INTERP_ZSANCHOR=1), or (2) the first bone's origin in the
+         * previous frame's pose -- the part draws with this frame's camera / object rows and the
+         * interpolated bones, so at weight 0 its posed point x lands at SCREEN_this(x) and belongs at
+         * SCREEN_prev(x) */
+        const ip_item *a = &P->it[b->match];
+        float x[3] = { 0, 0, 0 };
+        if (g_zs_anchor == 2 && a->bones_hi >= 4) {
+            const nr_qw *ba = item_bones(P, a);
+            x[0] = ba[3].f[0]; x[1] = ba[3].f[1]; x[2] = ba[3].f[2];
+        } else if (g_zs_anchor == 7 && a->mesh && a->mesh->nvtx)
+            part_centre(P, a, x);
+        if (!origin_screen(item_c(L, b), x, sb) || !origin_screen(item_c(P, a), x, sa)) return 0;
+    }
+    d[0] = sa[0] - sb[0];
+    d[1] = sa[1] - sb[1];
+    now[0] = sb[0];
+    now[1] = sb[1];
+    return 1;
+}
+
+/* (ijitc, nr_iprec.cpp IMCAM) during an interpolated pass: the world -> GS screen matrix of the shown
+ * frame's main camera (the first interpolated context's) and of the camera interpolated at the pass's
+ * weight, 4x4 row-major (row i = constant row NRQ_SCREEN + i: h = x R0 + y R1 + z R2 + R3); 0 when
+ * none */
+static void world_screen(const nr_qw *cam, float out[16])
+{
+    static nr_qw c[NRQ_CONST_N];
+    int r, k;
+    memcpy(c, cam, sizeof c);
+    for (r = 0; r < 4; r++)
+        for (k = 0; k < 4; k++) c[NRQ_OBJMTX + r].f[k] = r == k ? 1.0f : 0.0f;
+    derive(c);
+    for (r = 0; r < 4; r++)
+        for (k = 0; k < 4; k++) out[4 * r + k] = c[NRQ_SCREEN + r].f[k];
+}
+int nr_ip_cam_vp(float now[16], float at[16])
+{
+    static nr_qw ci[NRQ_CONST_N];
+    if (g_pass != 1 || !g_ncam || !g_cam[0].ok) return 0;
+    world_screen(g_cam[0].b, now);
+    memcpy(ci, g_cam[0].b, sizeof ci);
+    cam_interp(g_cam[0].a, g_cam[0].b, g_alpha, ci);
+    world_screen(ci, at);
+    return 1;
 }
 
 /* the log's device commands run again (mode 1 interpolated, 2 exact) */
@@ -1100,6 +1358,21 @@ static void w_pass(void *user, const void *data)
             }
         }
     }
+    {
+        /* (lane ijitt, $RG_INTERP_SEAM=1) newest-frame presents (the pass budget's fallback) show content
+         * time vis at tau: keep the adaptive delay at that distance, so when interpolation resumes the
+         * content goes on from what was shown (the delay then grows at its bounded rate) instead of
+         * stepping back to the delay of the last interpolated stretch -- which the never-back rule below
+         * turned into a hold of ~1 game frame at every retry */
+        static int seam = -1;
+        if (seam < 0) { const char *e = getenv("RG_INTERP_SEAM"); seam = e && e[0] == '1'; }
+        if (seam && g_nopass_rt && g_adapt && q->mode == 1) {
+            double d = q->tau - vis;
+            g_ad_d = d < 0.0 ? 0.0 : d > AD_MAX ? AD_MAX : d;
+            g_ad_peak = g_ad_d - AD_MARGIN;
+            g_ad_tau = q->tau;
+        }
+    }
     if (!(a > 0.0)) a = 0.0;
     if (g_lead > 0.0f) {
         /* lead: x game frames ahead (extrapolated past L up to 1 + x); a frame that comes late
@@ -1116,7 +1389,9 @@ static void w_pass(void *user, const void *data)
     {
         static double force = -2.0;   /* $RG_INTERP_ALPHA=x: every pass at weight x (controls) */
         if (force < -1.5) { const char *e = getenv("RG_INTERP_ALPHA"); force = e && *e ? atof(e) : -1.0; }
-        if (force >= 0.0) a = force > 0.998 && g_lead <= 0.0f ? 0.998 : force;
+        /* (ijitc) exactly 1: weight 1 itself (no pass: the recorded frame; the byte-identity check of
+         * docs "Interpolation back-and-forth" round 3) */
+        if (force >= 0.0) a = force >= 1.0 ? 1.0 : force > 0.998 && g_lead <= 0.0f ? 0.998 : force;
     }
     match_logs(L, P);
     if (L->cut) { g_st.pass_skip_cut++; wl_set(3, L, P, 1.0, vis, iv); dbg_skip("cut", q->tau); trace_row(3, q->tau, L, P, a, vis, iv); restore_if_dirty(); return; }
@@ -1228,6 +1503,10 @@ void nr_ip_configure(int on)
         g_2d = !(f && f[0] == '0');
         f = getenv("RG_INTERP_ZSCALE");
         if (f && *f) g_zs_mode = atoi(f);
+        f = getenv("RG_INTERP_SHVOL");
+        if (f && *f) g_shvol = atoi(f);
+        f = getenv("RG_INTERP_ZSANCHOR");
+        if (f && *f) g_zs_anchor = atoi(f);
         f = getenv("RG_INTERP_LEAD");
         if (f && *f) {
             g_lead = (float)atof(f);
@@ -1328,6 +1607,10 @@ void nr_ip_stats(FILE *f)
             (unsigned long long)g_st.pass_stale, (unsigned long long)g_st.drawn_full, (unsigned long long)g_st.drawn_cam,
             (unsigned long long)g_st.drawn_exact, (unsigned long long)g_st.notfound,
             (unsigned long long)g_aff_slerp, (unsigned long long)g_aff_lerp);
+    fprintf(f, "interp: composite part draws (posed groups): skinned %llu, rigid %llu, moved by their own anchor %llu, turned %llu; matched but not interpolated (far / cut) %llu; re-rendered interpolated (mode 8) derived %llu, rows lerped %llu, view-space placement (mode 10) %llu\n",
+            (unsigned long long)g_st.zs_skin, (unsigned long long)g_st.zs_rigid, (unsigned long long)g_st.zs_moved, (unsigned long long)g_st.zs_turned, (unsigned long long)g_st.zs_notfull,
+            (unsigned long long)g_st.zs_full_derived, (unsigned long long)g_st.zs_full_lerped,
+            (unsigned long long)g_st.zs_viewspace);
     if (g_adapt > 0)
         fprintf(f, "interp: adaptive delay %.2f phases at exit (peak %.2f), passes on the previous pair %llu, held not to go back %llu\n", g_ad_d, g_ad_peak,
                 (unsigned long long)g_st.pass_prev_pair, (unsigned long long)g_st.pass_held);
@@ -1366,5 +1649,8 @@ const nr_ip_draw *nr_ip_draw_for(uint32_t id) { (void)id; return NULL; }
 int nr_ip_zs_mode(void) { return 0; }
 void nr_ip_zs_allow(int ok) { (void)ok; }
 int nr_ip_zs_item(uint32_t id) { (void)id; return 0; }
+int nr_ip_zs_anchor(uint32_t id, float d[2], float now[2]) { (void)id; (void)d; (void)now; return 0; }
+void nr_ip_zs_ancok(int ok) { (void)ok; }
+int nr_ip_cam_vp(float now[16], float at[16]) { (void)now; (void)at; return 0; }
 
 #endif

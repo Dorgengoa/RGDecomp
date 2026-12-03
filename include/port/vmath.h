@@ -130,19 +130,30 @@ static inline rgm_u32 rgm_sqrt(rgm_u32 a)
 static inline rgm_u32 rgm_max(rgm_u32 a, rgm_u32 b) { return rgm_in(a) >= rgm_in(b) ? a : b; }
 static inline rgm_u32 rgm_min(rgm_u32 a, rgm_u32 b) { return rgm_in(a) < rgm_in(b) ? a : b; }
 
+/* Inlining (lane bmath): clang outlined rgv_op (op and mask then run-time values: a switch per lane) and some
+   wrappers; with the four-lane path every lane op is forced inline, so op / mask / lane fold to constants, and
+   the reference stays one out-of-line copy per object (the rare VU-rule fallback).  No float operation changes. */
+#if !defined(RG_VMATH_SCALAR) && (defined(__clang__) || defined(__GNUC__)) &&     (defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64))
+#define RGV_INL static inline __attribute__((always_inline))
+#define RGV_COLD static inline __attribute__((noinline, cold))
+#else
+#define RGV_INL static inline
+#define RGV_COLD static inline
+#endif
+
 /* ----------------------------------------------------------- value plumbing */
-static inline rgv4 rgv_in(rg_u128 v) { rgv4 r; __builtin_memcpy(&r, &v, 16); return r; }
-static inline rg_u128 rgv_out(rgv4 v) { rg_u128 r; __builtin_memcpy(&r, &v, 16); return r; }
+RGV_INL rgv4 rgv_in(rg_u128 v) { rgv4 r; __builtin_memcpy(&r, &v, 16); return r; }
+RGV_INL rg_u128 rgv_out(rgv4 v) { rg_u128 r; __builtin_memcpy(&r, &v, 16); return r; }
 static inline int rgv_on(int mask, int k) { return (mask >> (3 - k)) & 1; }
 static inline int rgv_k(int f) { return f == 8 ? 0 : f == 4 ? 1 : f == 2 ? 2 : 3; }
-static inline rgv4 rgv_bcv(rg_u128 b, int f)
+RGV_INL rgv4 rgv_bcv(rg_u128 b, int f)
 {
     rgv4 t = rgv_in(b);
     rgm_u32 c = t.u[rgv_k(f)];
     t.u[0] = t.u[1] = t.u[2] = t.u[3] = c;
     return t;
 }
-static inline rgv4 rgv_scv(float q)
+RGV_INL rgv4 rgv_scv(float q)
 {
     rgv4 t;
     t.u[0] = t.u[1] = t.u[2] = t.u[3] = rgm_f2u(q);
@@ -154,7 +165,9 @@ static inline void rgv_st(void *p, rg_u128 v) { __builtin_memcpy(p, &v, 16); }
 static inline float rgv_f(rg_u128 v, int k) { return rgv_in(v).f[k]; }
 
 enum { RGV_OADD, RGV_OSUB, RGV_OMUL, RGV_OMAX, RGV_OMIN, RGV_OMADD, RGV_OMSUB };
-static inline rg_u128 rgv_op(int op, rg_u128 d_, int mask, rg_u128 acc_, rg_u128 a_, rgv4 t)
+/* The reference: one lane at a time with the rules above.  rgv_op below runs all four lanes at once
+   (RGV_SIMD) and falls back to this whole function when any selected lane needs a VU rule. */
+RGV_COLD rg_u128 rgv_op_s(int op, rg_u128 d_, int mask, rg_u128 acc_, rg_u128 a_, rgv4 t)
 {
     rgv4 d = rgv_in(d_), s = rgv_in(a_), c = rgv_in(acc_);
     int k;
@@ -174,31 +187,101 @@ static inline rg_u128 rgv_op(int op, rg_u128 d_, int mask, rg_u128 acc_, rg_u128
     return rgv_out(d);
 }
 
+/* Four lanes at once (lane bmath, 2026-11-25).  The SSE packed instructions do, per lane, exactly the
+   IEEE single operation the scalar code does (same MXCSR rounding / FTZ / DAZ; a product and a sum stay
+   two rounded instructions, never fused: there is no FMA in the target and the operations are separate
+   statements).  A lane whose scalar rule would take the VU path (non-finite result, a +-1.5*2^23
+   operand, a max / min operand with exponent 0 or 255) sends the WHOLE operation to rgv_op_s, so the
+   result is bit-identical to the reference in every case (tools/vu0/vmath_difftest.c).  Lanes outside
+   the mask are computed and dropped (only MXCSR status flags see them; nothing reads those).
+   -DRG_VMATH_SCALAR = the reference only. */
+#if !defined(RG_VMATH_SCALAR) && (defined(__clang__) || defined(__GNUC__)) && \
+    (defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64))
+#define RGV_SIMD 1
+typedef float rgvx_f __attribute__((vector_size(16), aligned(16)));
+typedef rgm_u32 rgvx_u __attribute__((vector_size(16), aligned(16)));
+RGV_INL rgvx_u rgvx_in(rg_u128 v) { rgvx_u r; __builtin_memcpy(&r, &v, 16); return r; }
+RGV_INL rgvx_u rgvx_in4(rgv4 v) { rgvx_u r; __builtin_memcpy(&r, &v, 16); return r; }
+RGV_INL rg_u128 rgvx_out(rgvx_u v) { rg_u128 r; __builtin_memcpy(&r, &v, 16); return r; }
+RGV_INL rgvx_u rgvx_lanes(int m)
+{
+    rgvx_u r = { 0u - (rgm_u32)((m >> 3) & 1), 0u - (rgm_u32)((m >> 2) & 1),
+                 0u - (rgm_u32)((m >> 1) & 1), 0u - (rgm_u32)(m & 1) };
+    return r;
+}
+RGV_INL int rgvx_any(rgvx_u b) { return (b[0] | b[1] | b[2] | b[3]) != 0u; }
+RGV_INL rgvx_u rgvx_nonfinite(rgvx_u r) { return (rgvx_u)((r & 0x7F800000u) == 0x7F800000u); }
+RGV_INL rgvx_u rgvx_magic(rgvx_u a) { return (rgvx_u)((a & 0x7FFFFFFFu) == 0x4B400000u); }
+/* exponent 0 or 255: the max / min compare reads those through rgm_in (signed zero / 2^128 range) */
+RGV_INL rgvx_u rgvx_odd(rgvx_u a)
+{
+    rgvx_u e = a & 0x7F800000u;
+    return (rgvx_u)(e == 0u) | (rgvx_u)(e == 0x7F800000u);
+}
+RGV_INL rgvx_u rgvx_fadd(rgvx_u a, rgvx_u b) { return (rgvx_u)((rgvx_f)a + (rgvx_f)b); }
+RGV_INL rgvx_u rgvx_fsub(rgvx_u a, rgvx_u b) { return (rgvx_u)((rgvx_f)a - (rgvx_f)b); }
+RGV_INL rgvx_u rgvx_fmul(rgvx_u a, rgvx_u b) { return (rgvx_u)((rgvx_f)a * (rgvx_f)b); }
+RGV_INL rgvx_u rgvx_sel(rgvx_u m, rgvx_u a, rgvx_u b) { return (a & m) | (b & ~m); }
+#endif
+
+RGV_INL rg_u128 rgv_op(int op, rg_u128 d_, int mask, rg_u128 acc_, rg_u128 a_, rgv4 t_)
+{
+#ifdef RGV_SIMD
+    rgvx_u m = rgvx_lanes(mask), s = rgvx_in(a_), t = rgvx_in4(t_), r, p, bad;
+    switch (op) {
+    case RGV_OADD: r = rgvx_fadd(s, t); bad = rgvx_nonfinite(r) | rgvx_magic(s) | rgvx_magic(t); break;
+    case RGV_OSUB: r = rgvx_fsub(s, t); bad = rgvx_nonfinite(r) | rgvx_magic(s) | rgvx_magic(t); break;
+    case RGV_OMUL: r = rgvx_fmul(s, t); bad = rgvx_nonfinite(r); break;
+    case RGV_OMAX:
+        r = rgvx_sel((rgvx_u)((rgvx_f)s >= (rgvx_f)t), s, t); bad = rgvx_odd(s) | rgvx_odd(t); break;
+    case RGV_OMIN:
+        r = rgvx_sel((rgvx_u)((rgvx_f)s < (rgvx_f)t), s, t); bad = rgvx_odd(s) | rgvx_odd(t); break;
+    case RGV_OMADD:
+        p = rgvx_fmul(s, t);
+        bad = rgvx_nonfinite(p);
+        r = rgvx_fadd(rgvx_in(acc_), p);
+        bad |= rgvx_nonfinite(r) | rgvx_magic(rgvx_in(acc_)) | rgvx_magic(p);
+        break;
+    case RGV_OMSUB:
+        p = rgvx_fmul(s, t);
+        bad = rgvx_nonfinite(p);
+        r = rgvx_fsub(rgvx_in(acc_), p);
+        bad |= rgvx_nonfinite(r) | rgvx_magic(rgvx_in(acc_)) | rgvx_magic(p);
+        break;
+    default:
+        return rgv_op_s(op, d_, mask, acc_, a_, t_);
+    }
+    if (__builtin_expect(!rgvx_any(bad & m), 1))
+        return rgvx_out(rgvx_sel(m, r, rgvx_in(d_)));
+#endif
+    return rgv_op_s(op, d_, mask, acc_, a_, t_);
+}
+
 /* lane-wise: lanes of `m` = a op b, the others = d */
-static inline rg_u128 rgv_add(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OADD, d, m, 0, a, rgv_in(b)); }
-static inline rg_u128 rgv_sub(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OSUB, d, m, 0, a, rgv_in(b)); }
-static inline rg_u128 rgv_mul(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMUL, d, m, 0, a, rgv_in(b)); }
-static inline rg_u128 rgv_max(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMAX, d, m, 0, a, rgv_in(b)); }
-static inline rg_u128 rgv_min(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMIN, d, m, 0, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_add(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OADD, d, m, 0, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_sub(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OSUB, d, m, 0, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_mul(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMUL, d, m, 0, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_max(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMAX, d, m, 0, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_min(rg_u128 d, int m, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMIN, d, m, 0, a, rgv_in(b)); }
 /* b's lane f broadcast */
-static inline rg_u128 rgv_addbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OADD, d, m, 0, a, rgv_bcv(b, f)); }
-static inline rg_u128 rgv_subbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OSUB, d, m, 0, a, rgv_bcv(b, f)); }
-static inline rg_u128 rgv_mulbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMUL, d, m, 0, a, rgv_bcv(b, f)); }
-static inline rg_u128 rgv_maxbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMAX, d, m, 0, a, rgv_bcv(b, f)); }
-static inline rg_u128 rgv_minbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMIN, d, m, 0, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_addbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OADD, d, m, 0, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_subbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OSUB, d, m, 0, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_mulbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMUL, d, m, 0, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_maxbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMAX, d, m, 0, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_minbc(rg_u128 d, int m, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMIN, d, m, 0, a, rgv_bcv(b, f)); }
 /* a scalar (the old Q / I) in every lane */
-static inline rg_u128 rgv_adds(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OADD, d, m, 0, a, rgv_scv(s)); }
-static inline rg_u128 rgv_subs(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OSUB, d, m, 0, a, rgv_scv(s)); }
-static inline rg_u128 rgv_muls(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OMUL, d, m, 0, a, rgv_scv(s)); }
-static inline rg_u128 rgv_maxs(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OMAX, d, m, 0, a, rgv_scv(s)); }
-static inline rg_u128 rgv_mins(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OMIN, d, m, 0, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_adds(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OADD, d, m, 0, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_subs(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OSUB, d, m, 0, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_muls(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OMUL, d, m, 0, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_maxs(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OMAX, d, m, 0, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_mins(rg_u128 d, int m, rg_u128 a, float s) { return rgv_op(RGV_OMIN, d, m, 0, a, rgv_scv(s)); }
 /* c + a*b, c - a*b (product rounded, then the sum) */
-static inline rg_u128 rgv_madd(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMADD, d, m, c, a, rgv_in(b)); }
-static inline rg_u128 rgv_msub(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMSUB, d, m, c, a, rgv_in(b)); }
-static inline rg_u128 rgv_maddbc(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMADD, d, m, c, a, rgv_bcv(b, f)); }
-static inline rg_u128 rgv_msubbc(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMSUB, d, m, c, a, rgv_bcv(b, f)); }
-static inline rg_u128 rgv_madds(rg_u128 d, int m, rg_u128 c, rg_u128 a, float s) { return rgv_op(RGV_OMADD, d, m, c, a, rgv_scv(s)); }
-static inline rg_u128 rgv_msubs(rg_u128 d, int m, rg_u128 c, rg_u128 a, float s) { return rgv_op(RGV_OMSUB, d, m, c, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_madd(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMADD, d, m, c, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_msub(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b) { return rgv_op(RGV_OMSUB, d, m, c, a, rgv_in(b)); }
+RGV_INL rg_u128 rgv_maddbc(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMADD, d, m, c, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_msubbc(rg_u128 d, int m, rg_u128 c, rg_u128 a, rg_u128 b, int f) { return rgv_op(RGV_OMSUB, d, m, c, a, rgv_bcv(b, f)); }
+RGV_INL rg_u128 rgv_madds(rg_u128 d, int m, rg_u128 c, rg_u128 a, float s) { return rgv_op(RGV_OMADD, d, m, c, a, rgv_scv(s)); }
+RGV_INL rg_u128 rgv_msubs(rg_u128 d, int m, rg_u128 c, rg_u128 a, float s) { return rgv_op(RGV_OMSUB, d, m, c, a, rgv_scv(s)); }
 
 /* cross-product halves: xyz of c - a.yzx * b.zxy (w = d.w); a.yzx * b.zxy (w = d.w) */
 static inline rg_u128 rgv_opmsub(rg_u128 d_, rg_u128 c_, rg_u128 a_, rg_u128 b_)

@@ -59,6 +59,7 @@
 #include "rg_insnet.h"   /* online Insectron versus (lane insnet) */
 void rg_textentry_field(uint64_t k);   /* src/game/rg_textentry.c */
 #include "rg_settings.h"
+#include "../settings/rg_cheats.h"     /* cheats (lane cheats, docs/SETTINGS.md "Cheats") */
 #include "rg_aspect.h"
 #include "rg_prompts.h"
 #include "rg_texpatch.h"
@@ -1251,6 +1252,7 @@ extern int32_t D_0048276C;
 extern char D_00460158[];   /* "Chara Step" */
 extern int32_t EvtCurIsRunning_26abf0(void);
 extern int32_t TaskIsEnabled_27c2c0(int32_t name);
+void rg_cheats_game_field(uint64_t k);   /* src/game/rg_cheats_game.c */
 static void battle_speed_apply(const rg_settings *s, uint64_t k)
 {
     static const double mult[] = { 1.0, 1.5, 2.0, 3.0 };
@@ -1277,6 +1279,19 @@ static void battle_speed_apply(const rg_settings *s, uint64_t k)
     int fight = inb && mode == 7 && phase == 201 && !pause && !evt && step && !rg_freecam_active();
     run = fight ? run + 1 : 0;
     double sp = v && run > on_after ? mult[v] : 1.0;
+    /* (cheats) cheats.field_speed: the same speed-up while the party walks in the field (game
+     * mode 6 at its field phase 100, no pause step, no event script, "Chara Step" enabled) */
+    static int frun;
+    float fm = rg_cheat_mult(RG_CHEAT_FIELD_SPEED);
+    if (fm > 1.0f) {
+        int fmode = (int)D_004B51A0[0], fphase = (int)D_004B51E0[0];
+        int walk = !D_004821B8 && fmode == 6 && fphase == 100 && !D_0048276C && !rg_freecam_active() &&
+                   !EvtCurIsRunning_26abf0() && TaskIsEnabled_27c2c0((int32_t)(intptr_t)D_00460158) != 0;
+        frun = walk ? frun + 1 : 0;
+        if (frun > on_after) sp = fm;
+    } else {
+        frun = 0;
+    }
     if (getenv("RG_BSPEED_LOG")) {
         int on = run > on_after;  /* (would run sped up with the option on) */
         int key = inb | mode << 1 | (phase & 0xFFFF) << 6 | (pause & 7) << 22 | evt << 25 | step << 26 | on << 27 | (sp > 1.0) << 28;
@@ -1285,7 +1300,7 @@ static void battle_speed_apply(const rg_settings *s, uint64_t k)
                     (unsigned long long)k, inb, mode, phase, pause, evt, step, on, sp);
         last = key;
     }
-    rg_runtime_set_speed(sp, v != 0);
+    rg_runtime_set_speed(sp, v != 0 || fm > 1.0f);
 }
 
 /* RG_FORCE_ENCOUNTER=fixed:ID[@N] (tests: tools/fixtures/scenario.py, out/scenario/FORCE-API.md,
@@ -1533,6 +1548,7 @@ static void fw_before(void *user, uint64_t k)
 #endif
     prompts_apply(settings);
     look_apply();
+    rg_cheats_game_field(k);   /* (cheats) src/game/rg_cheats_game.c; nothing while cheats.enabled is off */
     battle_speed_apply(settings, k);
     scenario_encounter(k);
     scenario_travel(k);  /* lane travel: RG_FORCE_TRAVEL */
@@ -1653,6 +1669,7 @@ int main(int argc, char **argv)
         int errors = 0;
         rg_settings_register_core(settings);
         rg_actions_register_settings(settings);
+        rg_cheats_register(settings);   /* (cheats) the cheats.* page, all off */
         /* no --settings on a windowed run: keep settings in settings.ini beside the
          * exe (resume item 5), loaded first so --set/--preset still override it;
          * headless/test runs stay file-free */
@@ -1676,6 +1693,7 @@ int main(int argc, char **argv)
         }
         rg_runtime_config_from_settings(&cfg, settings);
         cfg.settings_path = settings_path;
+        rg_cheats_attach(settings, settings_path);   /* (cheats) the in-game list saves here */
         /* (gfxquick) the Vulkan backend keeps its pipeline cache in a file beside the settings
          * file (nr_vulkan.cpp pc_load / pc_save; $RG_VK_PIPECACHE=0 = off); headless and test runs
          * stay file-free unless $RG_VK_PIPECACHE_FILE names one */

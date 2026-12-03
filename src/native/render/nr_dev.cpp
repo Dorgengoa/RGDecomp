@@ -707,6 +707,24 @@ static struct TxPalState {
     struct { uint32_t k, why; uint64_t n; } d_fail[24];
 } g_txp;
 static const TxPal *tx_pal(gpu_renderer *r, uint32_t cbp, int cpsm, int csm, uint32_t csa, uint32_t n);
+extern "C" int nr_xxh3_avx2_ok(void);   /* (updedup) nr_xxh.c */
+extern "C" uint64_t nr_xxh3_64_avx2(const void *p, size_t n);
+/* (lane updedup) $RG_NR_UPDEDUP=1: the upload / video-memory bookkeeping fast paths (exact: the same results) */
+static int upd_fast()
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RG_NR_UPDEDUP"); on = !e || !*e ? 1 : *e != '0' ? (e[0] == '2' ? 2 : 1) : 0; }   /* (perfint) default 1 */
+    return on;
+}
+/* (updedup) the producer's hash of the next transfer's bytes (nr_texstore.c up_post_hash): used when mem_xfer_ex is
+ * called with exactly that buffer; RG_NR_UPDEDUP=2 also hashes the bytes on the worker and counts disagreements */
+static struct { const uint8_t *p; uint32_t n; uint64_t h; uint64_t used, checked, bad; } g_upre;
+extern "C" int gpu_upd_fast(void) { return upd_fast(); }
+extern "C" uint64_t gpu_upd_xxh3(const void *p, size_t n)
+{
+    return n > 240u && nr_xxh3_avx2_ok() ? nr_xxh3_64_avx2(p, n) : (uint64_t)XXH3_64bits(p, n);
+}
+extern "C" void gpu_upd_prehash(const uint8_t *data, uint32_t bytes, uint64_t h) { g_upre.p = data; g_upre.n = bytes; g_upre.h = h; }
 static const TxPal *tx_pal_tex0(gpu_renderer *r, const nr_texref &tex);
 static const uint16_t *tx_pal_draw(gpu_renderer *r, const nr_texref &tex, uint64_t clut_gen, const TxPal **pp);
 static void tx_pal_upload(gpu_renderer *r, const TxPal *p, uint64_t clut_gen);
@@ -878,7 +896,13 @@ static inline uint64_t tgc_key(const Rt &t) { return ((uint64_t)(t.depth & 1) <<
 static inline TgtCount &tgc_t(const Rt &t) { TgtCount &c = g_tgc.tgt[tgc_key(t)]; if (t.w > c.w) c.w = t.w; if (t.h > c.h) c.h = t.h; return c; }
 static inline TaskCount &tgc_task() { return g_tgc.tasks[g_tgc.task ? g_tgc.task : "(none)"]; }
 /* the game task whose draws follow (nr_sfx.c per immediate batch; "(mesh)" for native mesh draws) */
-extern "C" void gpu_nr_tgt_task(const char *task) { g_tgc.task = task ? task : "(none)"; }
+/* (lane imovd) the immediate batch the following draws belong to, for the RG_NR_OVD census (GpuNrDraw.ovd_task /
+ * ovd_cls): its game task and screen-effect class (nr_sfx.c); nr_imm.c ends the batch (task "(no batch)") */
+static const char *g_ovd_task = "(no batch)";
+static int g_ovd_cls = -1;
+extern "C" void gpu_nr_tgt_task(const char *task) { g_tgc.task = task ? task : "(none)"; g_ovd_task = task ? task : "(untagged)"; g_ovd_cls = -1; }
+extern "C" void gpu_nr_ovd_cls(int cls) { g_ovd_cls = cls; }
+extern "C" void gpu_nr_ovd_batch_end(void) { g_ovd_task = "(no batch)"; g_ovd_cls = -1; }
 static void tgc_prof(gpu_renderer *r)
 {
     if (g_tgc.prof < 0) { const char *e = getenv("RG_GPU_PROFILE"); g_tgc.prof = e && e[0] == '4'; }
@@ -2219,25 +2243,52 @@ static BlkScratch g_bs;
 
 /* the (data, mask) words of the first npx pixels of a transfer into rc (BPP bits per pixel): the
  * block's arrangement is the same everywhere, so one address per block, then each pixel's word
- * and bits inside the block from a table (nr_tc_word of block 0) */
+ * and bits inside the block from a table (nr_tc_word of block 0).
+ * (bhitch) need: NULL = every block; else only the pixels of the blocks b with need[b] are written (own_raster reads
+ * only the blocks of its rectangle: a small load of a large upload swizzled the whole upload, ~6 ms per load at the
+ * battle results); a row of blocks without a needed one is skipped whole.  The words written into the needed
+ * blocks are the same, in the same order, as without need. */
 template <int BPP>
 static void xfer_fill(const gs_mem_rect &rc, int psm, const uint8_t *data, uint32_t npx, BlkScratch &dm, uint8_t *btouch,
-                      std::vector<uint16_t> &blist)
+                      std::vector<uint16_t> &blist, const uint8_t *need = NULL)
 {
     const BlkTab *bt = blk_tab(psm);
     const uint32_t bwk = bt->bwk, bhk = bt->bhk, msk = bt->mask;
     const bool full = BPP == 32 && msk == 0xFFFFFFFFu;
+    uint32_t row_by = ~0u;
+    bool row_any = true;
     for (uint32_t i = 0, py = 0; i < npx; py++) {
         uint32_t y = (rc.y + py) & 2047u, cy = y & (bhk - 1), base = 0, bx_last = ~0u;
         const uint8_t *wrow = &bt->word[cy * bwk], *srow = &bt->shift[cy * bwk];
         uint32_t n = rc.w < npx - i ? rc.w : npx - i;
+        if (need) {
+            if (y / bhk != row_by) {   /* (once per row of blocks) does it hold a needed block? */
+                row_by = y / bhk;
+                row_any = false;
+                for (uint32_t px = 0; px < rc.w && !row_any;) {
+                    const uint32_t x = (rc.x + px) & 2047u;
+                    row_any = need[(nr_tc_addr(psm, rc.bp, rc.bw, x & ~(bwk - 1), y & ~(bhk - 1), NULL) >> 8) & 16383u] != 0;
+                    px += bwk - (x & (bwk - 1));
+                }
+            }
+            if (!row_any) { i += n; continue; }
+        }
+        bool skip = false;
         for (uint32_t px = 0; px < n; px++, i++) {
             uint32_t x = (rc.x + px) & 2047u, bxk = x / bwk;
             if (bxk != bx_last) {
                 base = (nr_tc_addr(psm, rc.bp, rc.bw, x & ~(bwk - 1), y & ~(bhk - 1), NULL) >> 2) & 0xFFFC0u;
                 bx_last = bxk;
                 uint32_t b = base >> 6;
-                if (!btouch[b]) { btouch[b] = 1; blist.push_back((uint16_t)b); }
+                skip = need && !need[b];
+                if (!skip && !btouch[b]) { btouch[b] = 1; blist.push_back((uint16_t)b); }
+            }
+            if (skip) {   /* the rest of this block's columns in the row */
+                uint32_t run = bwk - (x & (bwk - 1));
+                if (run > n - px) run = n - px;
+                px += run - 1;
+                i += run - 1;
+                continue;
             }
             uint32_t e = x & (bwk - 1), w = base + wrow[e], v;
             if (BPP == 32) memcpy(&v, data + 4u * i, 4);
@@ -2255,6 +2306,32 @@ static void xfer_fill(const gs_mem_rect &rc, int psm, const uint8_t *data, uint3
             }
         }
     }
+}
+
+/* (bhitch) xfer_fill's need map for a read of rectangle (x, y, w, h) of buffer (bp, bw, psm): the blocks it reads, as
+ * the readers address them (block (bx * bwk, by * bhk)); NULL with $RG_NR_OWNFILL=0 (every block: the old cost).
+ * xfer_need_end clears the map again.  One reader at a time (the GS worker). */
+static std::vector<uint8_t> g_need;
+static std::vector<uint16_t> g_needl;
+static const uint8_t *xfer_need_begin(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h, int bwk, int bhk)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RG_NR_OWNFILL"); on = !(e && e[0] == '0'); }
+    if (!on) return NULL;
+    if (g_need.empty()) g_need.assign(16384, 0);
+    g_needl.clear();
+    if (w > 0 && h > 0)
+        for (int by = y / bhk; by <= (y + h - 1) / bhk; by++)
+            for (int bx = x / bwk; bx <= (x + w - 1) / bwk; bx++) {
+                const uint32_t b = (nr_tc_addr(psm, bp, bw, (uint32_t)(bx * bwk), (uint32_t)(by * bhk), NULL) >> 8) & 16383u;
+                if (!g_need[b]) { g_need[b] = 1; g_needl.push_back((uint16_t)b); }
+            }
+    return g_need.data();
+}
+static void xfer_need_end()
+{
+    for (uint16_t b : g_needl) g_need[b] = 0;
+    g_needl.clear();
 }
 
 /* ---- (apicut4) textures by upload (declarations and the scheme: above blk_write_gpu) ---- */
@@ -2710,18 +2787,20 @@ static const uint32_t *tx_decode(gpu_renderer *r, const GpuNrDraw &g, const TxRe
         if (kt.empty()) kt.assign(16384, 0);
         BlkScratch &dm = g_bs;   /* (gsm stage B: was r->dm, a 4 MB array) */
         kl.clear();
+        const BlkTab *bt = blk_tab(psm);
+        const int bwk = (int)bt->bwk, bhk = (int)bt->bhk;
+        const uint8_t *nd = xfer_need_begin(psm, tbp, bw, 0, 0, W, HD, bwk, bhk);   /* (bhitch) the blocks read below */
         for (int i = 0; i < n; i++) {
             const TxSrc &s = T.src[ord[i]];
             switch (gs_psm_bpp(s.rc.psm)) {
-            case 32: xfer_fill<32>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-            case 24: xfer_fill<24>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-            case 16: xfer_fill<16>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-            case 8: xfer_fill<8>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-            default: xfer_fill<4>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
+            case 32: xfer_fill<32>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+            case 24: xfer_fill<24>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+            case 16: xfer_fill<16>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+            case 8: xfer_fill<8>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+            default: xfer_fill<4>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
             }
         }
-        const BlkTab *bt = blk_tab(psm);
-        const int bwk = (int)bt->bwk, bhk = (int)bt->bhk;
+        xfer_need_end();
         const uint32_t msk = bt->mask;
         for (int y0 = 0; y0 < HD; y0 += bhk)
             for (int x0 = 0; x0 < W; x0 += bwk) {
@@ -2888,16 +2967,25 @@ static int own_raster(gpu_renderer *r, uint32_t bp, uint32_t bw, int psm, int x0
     if (kt.empty()) kt.assign(16384, 0);
     BlkScratch &dm = g_bs;   /* (gsm stage B: was r->dm, a 4 MB array) */
     kl.clear();
+    static int slow_us = -1;   /* (bhitch) $RG_NR_OWNSLOW=us: report raster misses slower than that (measurement) */
+    if (slow_us < 0) { const char *e = getenv("RG_NR_OWNSLOW"); slow_us = e && *e ? atoi(e) : 0; }
+    const double ts0 = slow_us ? now_us() : 0.0;
+    uint64_t opx = 0;
+    /* (bhitch) the owners swizzled into the blocks the rectangle reads only ($RG_NR_OWNFILL=0: every block of every
+     * owner, as before: a 192x32 load of a 983,040-pixel upload took ~6 ms, 4-6 loads a frame at the battle results) */
+    const uint8_t *nd = xfer_need_begin(psm, bp, bw, x0, y0, w, h, bwk, bhk);
     for (uint32_t o : owners) {
+        if (slow_us) opx += T.src[o - 1u].npx;
         const TxSrc &s = T.src[o - 1u];
         switch (gs_psm_bpp(s.rc.psm)) {
-        case 32: xfer_fill<32>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-        case 24: xfer_fill<24>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-        case 16: xfer_fill<16>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-        case 8: xfer_fill<8>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
-        default: xfer_fill<4>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl); break;
+        case 32: xfer_fill<32>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+        case 24: xfer_fill<24>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+        case 16: xfer_fill<16>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+        case 8: xfer_fill<8>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
+        default: xfer_fill<4>(s.rc, s.rc.psm, tx_bytes(s), s.npx, dm, kt.data(), kl, nd); break;
         }
     }
+    xfer_need_end();
     const BlkTab *bt = blk_tab(psm);
     const uint32_t msk = bt->mask;
     for (int y = y0; y < y0 + h; y++) {
@@ -2934,6 +3022,9 @@ static int own_raster(gpu_renderer *r, uint32_t bp, uint32_t bw, int psm, int x0
         g_c12.miss++;
         g_c12.miss_px += (uint64_t)w * (uint64_t)h;
     }
+    if (slow_us && now_us() - ts0 >= slow_us)
+        fprintf(stderr, "OWNSLOW us=%.0f rect=%dx%d@%d,%d psm=%d bp=%u bw=%u owners=%zu owner_px=%llu cached=%d\n", now_us() - ts0, w, h,
+                x0, y0, psm, bp, bw, owners.size(), (unsigned long long)opx, rkey != 0);
     g_c10.rs_n++;
     g_c10.rs_owners += owners.size();
     *why = 0;
@@ -3268,12 +3359,18 @@ static const TxPal *tx_pal_q(gpu_renderer *r, uint32_t cbp, int cpsm, int csm, u
     if (e.valid && e.k == k && e.gen == T.gen) {
         /* targets holding newer pixels in the palette's pages go to the image first (as a load did): the
          * block epochs then say whether the upload still stands */
+        if (upd_fast()) {   /* (updedup) the same test as below on the two pages, without the page sets */
+            const uint32_t p0 = e.pg[0], p1 = e.pg[1];
+            for (Rt &t : r->rts)
+                if (t.has_dirty && (t.dirty_pages.get(p0) || t.dirty_pages.get(p1))) { WbCause wc(WBC_CLUT); rt_writeback(r, t); P.n_wb++; }
+        } else {
         Pages pp;
         pp.clear();
         pp.set(e.pg[0]);
         pp.set(e.pg[1]);
         for (Rt &t : r->rts)
             if (rt_dirty_in(t, pp)) { WbCause wc(WBC_CLUT); rt_writeback(r, t); P.n_wb++; }
+        }
         uint32_t st = std::max(tr_page_stamp(e.pg[0]), tr_page_stamp(e.pg[1]));
         if (st == e.stamp) return &e;
     }
@@ -4114,6 +4211,25 @@ static int f2_compose(gpu_renderer *r, Rt &t, const GpuRect &rc)
 /* (p6) the format view cache */
 struct F2V { int id; GpuRect box; uint32_t tick; uint64_t nb; };
 static struct { uint64_t hits, built, bytes; std::unordered_map<uint64_t, F2V> m; const gpu_renderer *owner; } g_f2v;
+/* (lane trainstn) the GPU raster cache (g_f2g) and the format view cache (g_f2v) hold backend targets made at
+ * the internal resolution in force when they were built; gpu_set_scale empties both, like the twins: a hit
+ * after a live change of the scale copied an old-size target with boxes of the new scale (D3D11: invalid
+ * boxes, the copy dropped and the device removed; smaller: the wrong texels), so the map's textures,
+ * rastered once at map load, came out missing (play-test 1128a, Vedan station) */
+static void f2_caches_free(gpu_renderer *r)
+{
+    if (g_f2g.owner == r) {
+        for (auto &i : g_f2g.m) r->be->rt_destroy(i.second.id);
+        g_f2g.evicted += g_f2g.m.size();
+        g_f2g.m.clear();
+        g_f2g.bytes = 0;
+    }
+    if (g_f2v.owner == r) {
+        for (auto &i : g_f2v.m) r->be->rt_destroy(i.second.id);
+        g_f2v.m.clear();
+        g_f2v.bytes = 0;
+    }
+}
 static int f2_fview(gpu_renderer *r, Rt &t, const gs_mem_rect &rc, const uint8_t *data, uint32_t npx, uint32_t rows, uint64_t hkey = 0)
 {
     F2State &F = g_f2;
@@ -4382,6 +4498,81 @@ static void fim_stats(FILE *f)
             (unsigned long long)g_fov.copies, (unsigned long long)g_fov.ref[0], (unsigned long long)g_fov.ref[1], (unsigned long long)g_fov.ref[2],
             (unsigned long long)g_fov.ref[3], (unsigned long long)g_fov.ref[4], (unsigned long long)g_fov.ref[5]);
 }
+/* (lane updedup) $RG_UPD_CENSUS=1, measurement only: every host->local transfer classified against the ones before it
+ * (exit lines "native device upload census"): elided by the same-rectangle check; the same bytes as the last transfer
+ * into the same rectangle but refused (a block written since / a target dirty there); bytes this rectangle held before
+ * but not last (a rectangle cycling between contents); bytes last uploaded at another rectangle; new bytes; partial
+ * transfers and copies.  Per class: count, bytes, the shapes (format, width x height) with the most bytes. */
+enum { UPD_ELIDED = 0, UPD_SAME_EPOCH, UPD_SAME_DIRTY, UPD_CYCLE, UPD_MOVED, UPD_NEW, UPD_PART, UPD_N };
+struct UpdCls { uint64_t n, b; };
+static struct UpdCensus {
+    int on = -1;
+    UpdCls c[UPD_N];
+    std::unordered_map<uint64_t, uint64_t> where;              /* content hash -> key hash of its last transfer */
+    std::unordered_map<uint64_t, std::vector<uint64_t>> hist;  /* key hash -> its last 16 content hashes */
+    std::map<std::tuple<int, int, int, int>, UpdCls> shape;    /* (class, psm, w, h) */
+    uint64_t cyc_dist[6];                                      /* UPD_CYCLE: how far back (1, 2, 3-4, 5-8, 9-16) */
+} g_upd;
+static int upd_on()
+{
+    if (g_upd.on < 0) { const char *e = getenv("RG_UPD_CENSUS"); g_upd.on = e && *e && *e != '0'; }
+    return g_upd.on;
+}
+/* cls: UPD_ELIDED / UPD_SAME_* / UPD_PART as the caller knows it, -1: classify by history */
+static void upd_note(int cls, uint64_t kh, uint64_t ch, const gs_mem_rect &rc, uint32_t bytes)
+{
+    std::vector<uint64_t> &hv = g_upd.hist[kh];
+    if (cls < 0) {
+        int at = -1;
+        for (int i = (int)hv.size() - 1, k = 0; i >= 0; i--, k++)
+            if (hv[i] == ch) { at = k; break; }
+        if (at >= 0) {
+            cls = UPD_CYCLE;
+            g_upd.cyc_dist[at < 1 ? 0 : at < 2 ? 1 : at < 4 ? 2 : at < 8 ? 3 : 4]++;
+        } else
+            cls = g_upd.where.count(ch) ? UPD_MOVED : UPD_NEW;
+    }
+    g_upd.c[cls].n++;
+    g_upd.c[cls].b += bytes;
+    UpdCls &s = g_upd.shape[std::make_tuple(cls, rc.psm, (int)rc.w, (int)rc.h)];
+    s.n++;
+    s.b += bytes;
+    if (cls != UPD_PART) {
+        if (hv.empty() || hv.back() != ch) {
+            hv.push_back(ch);
+            if (hv.size() > 16) hv.erase(hv.begin());
+        }
+        g_upd.where[ch] = kh;
+    }
+}
+static void upd_print(FILE *f)
+{
+    if (!upd_on()) return;
+    static const char *const nm[UPD_N] = { "elided", "same as last there, a block written since", "same as last there, a target dirty there",
+                                           "held there before (not last)", "last uploaded at another rectangle", "new bytes", "partial / copy" };
+    uint64_t tn = 0, tb = 0;
+    for (int i = 0; i < UPD_N; i++) { tn += g_upd.c[i].n; tb += g_upd.c[i].b; }
+    fprintf(f, "native device upload census (RG_UPD_CENSUS): %llu transfers, %llu KB; rectangles %zu, distinct contents %zu\n",
+            (unsigned long long)tn, (unsigned long long)(tb >> 10), g_upd.hist.size(), g_upd.where.size());
+    for (int i = 0; i < UPD_N; i++) {
+        fprintf(f, "native device upload census:   %-44s %8llu (%5.1f%%) %9llu KB (%5.1f%%)", nm[i], (unsigned long long)g_upd.c[i].n,
+                tn ? 100.0 * g_upd.c[i].n / tn : 0.0, (unsigned long long)(g_upd.c[i].b >> 10), tb ? 100.0 * g_upd.c[i].b / tb : 0.0);
+        std::vector<std::pair<uint64_t, std::tuple<int, int, int, int>>> v;
+        for (const auto &e : g_upd.shape)
+            if (std::get<0>(e.first) == i) v.push_back({ e.second.b, e.first });
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        fprintf(f, "  top:");
+        for (size_t k = 0; k < v.size() && k < 8; k++) {
+            const UpdCls &s = g_upd.shape[v[k].second];
+            fprintf(f, " psm%d %dx%d %llux %lluKB;", std::get<1>(v[k].second), std::get<2>(v[k].second), std::get<3>(v[k].second),
+                    (unsigned long long)s.n, (unsigned long long)(s.b >> 10));
+        }
+        fprintf(f, "\n");
+    }
+    fprintf(f, "native device upload census: held there before, transfers back: 1 %llu, 2 %llu, 3-4 %llu, 5-8 %llu, 9-16 %llu\n",
+            (unsigned long long)g_upd.cyc_dist[0], (unsigned long long)g_upd.cyc_dist[1], (unsigned long long)g_upd.cyc_dist[2],
+            (unsigned long long)g_upd.cyc_dist[3], (unsigned long long)g_upd.cyc_dist[4]);
+}
 static void mem_xfer(gpu_renderer *r, const gs_mem_rect *rc0, const uint8_t *data, uint32_t npx) { mem_xfer_ex(r, rc0, data, npx, 0); }
 static void mem_xfer_ex(gpu_renderer *r, const gs_mem_rect *rc0, const uint8_t *data, uint32_t npx, int copy)
 {
@@ -4404,19 +4595,31 @@ static void mem_xfer_ex(gpu_renderer *r, const gs_mem_rect *rc0, const uint8_t *
     /* (the bytes' hash is also the blocks' content key: always) */
     int seen = r->elide[slot].used && !memcmp(r->elide[slot].key, key, sizeof key);
     /* ((apicut4) with sources on: XXH3, several times fnv64's speed; the value is a key only) */
-    uint64_t h = (tx_on(r) ? (uint64_t)XXH3_64bits(data, bytes) : fnv64(data, bytes)) ^ (kh * 31u);
+    /* ((updedup) the producer's value for these very bytes, else the same value from the AVX2 kernel when the CPU has
+     * it: nr_xxh.c) */
+    uint64_t h0;
+    if (!tx_on(r)) h0 = fnv64(data, bytes);
+    else if (upd_fast() && g_upre.p == data && g_upre.n == bytes) {
+        h0 = g_upre.h;
+        g_upre.used++;
+        if (upd_fast() == 2) { g_upre.checked++; if (gpu_upd_xxh3(data, bytes) != h0) g_upre.bad++; }
+    } else h0 = upd_fast() ? gpu_upd_xxh3(data, bytes) : (uint64_t)XXH3_64bits(data, bytes);
+    g_upre.p = NULL;
+    uint64_t h = h0 ^ (kh * 31u);
     r->x_n++;
     r->x_bytes += bytes;
+    int ucls = -1;   /* (updedup census) */
     if (!copy && npx == total && seen && r->elide[slot].hash == h) {
         /* the same bytes into the same rectangle, none of its blocks written since and no target
          * holding newer pixels there: the mirror already holds exactly these bytes */
         Elide &e = r->elide[slot];
         bool ok = true;
         for (uint16_t b : e.blocks)
-            if (tr_epoch(b) != e.epoch) { ok = false; break; }
+            if (tr_epoch(b) != e.epoch) { ok = false; ucls = UPD_SAME_EPOCH; break; }
         if (ok)
             for (const Rt &t : r->rts)
-                if (rt_dirty_in(t, tp)) { ok = false; break; }
+                if (rt_dirty_in(t, tp)) { ok = false; ucls = UPD_SAME_DIRTY; break; }
+        if (ok && upd_on()) upd_note(UPD_ELIDED, kh, h ^ (kh * 31u), rc, bytes);
         if (ok) {
             r->x_elided++;
             r->x_elided_bytes += bytes;
@@ -4430,6 +4633,7 @@ static void mem_xfer_ex(gpu_renderer *r, const gs_mem_rect *rc0, const uint8_t *
             return;
         }
     }
+    if (upd_on()) upd_note(copy || npx != total ? UPD_PART : ucls, kh, h ^ (kh * 31u), rc, bytes);
     double tB = now_us(); r->x_t[0] += tB - t0;
     if (nr_texrep_on() && !copy) nr_texrep_xfer(&rc, data, npx);   /* texture dump / replacement: the CPU copy (docs/TEXTURES.md) */
     /* targets holding newer pixels there go to the mirror first (the transfer's bits then land
@@ -4754,6 +4958,45 @@ static void mem_read_pack(const gs_mem_rect *rc, const uint8_t *src, const int16
     uint32_t at = 0, nib_acc = 0, nib_n = 0;
     uint32_t bw = rc->bw ? rc->bw : 1;
     auto push = [&](uint8_t b) { if (at < cap) out[at] = b; at++; };
+    static int fast_on = -1;
+    if (fast_on < 0) { const char *e = getenv("RG_NR_READFAST"); fast_on = e && *e ? atoi(e) : 1; }
+    if (fast_on && (rc->psm == GS_PSMCT32 || rc->psm == GS_PSMZ32 || rc->psm == GS_PSMCT24 || rc->psm == GS_PSMZ24)) {
+        /* (bprewarm) the 32-bit-word formats: the address of a pixel differs from that of the first pixel of its
+         * 8-pixel column group only in the column word bits (x & 7, y & 1; nr_texconv.c addr32), so the swizzle is
+         * done once per group, not per pixel (a whole-frame capture, ScreenFadeCaptureFrame: ~4 ms -> <1 ms on the
+         * game thread); the same words, in the same order, as the general loop below.  RG_NR_READFAST=0: off */
+        const uint32_t m = bpp == 32 ? 0xFFFFFFFFu : 0x00FFFFFFu, nb = bpp == 32 ? 4u : 3u;
+        for (uint32_t j = 0; j < rc->h; j++) {
+            const uint32_t y = (rc->y + j) & 2047u, cw0 = (y & 1u) << 1;
+            uint32_t gx = 0xFFFFFFFFu, gw = 0;
+            for (uint32_t i = 0; i < rc->w; i++) {
+                const uint32_t x = (rc->x + i) & 2047u;
+                if ((x & ~7u) != gx) {
+                    uint32_t w0, m0, sh0;
+                    gx = x & ~7u;
+                    nr_tc_word(rc->psm, rc->bp, bw, gx, y, &w0, &m0, &sh0);
+                    gw = w0 - cw0;
+                }
+                const uint32_t w = gw + ((x & 1u) | cw0 | ((x & 6u) << 1)), pg = w >> 11;
+                uint32_t word = 0;
+                if (off[pg] >= 0) memcpy(&word, src + (size_t)off[pg] * 8192u + (w & 2047u) * 4u, 4);
+                word &= m;
+                if (at + nb <= cap) { memcpy(out + at, &word, nb); at += nb; }   /* little-endian: push()'s bytes */
+                else for (uint32_t b = 0; b < nb; b++) push((uint8_t)(word >> (8 * b)));
+            }
+        }
+        while (at < cap) out[at++] = 0;
+        if (fast_on == 2) {   /* self-check (measurement): the general loop's bytes must be the same */
+            static std::vector<uint8_t> chk;
+            chk.assign(cap, 0);
+            fast_on = 0;
+            mem_read_pack(rc, src, off, chk.data(), cap);
+            fast_on = 2;
+            fprintf(stderr, "nr: READFAST check psm %d %ux%u: %s\n", rc->psm, rc->w, rc->h,
+                    memcmp(chk.data(), out, cap) ? "MISMATCH" : "same");
+        }
+        return;
+    }
     for (uint32_t j = 0; j < rc->h; j++)
         for (uint32_t i = 0; i < rc->w; i++) {
             uint32_t w, m, sh;
@@ -4848,6 +5091,17 @@ gpu_renderer *gpu_create(const gpu_config *cfg, char *err, size_t errcap)
 #if !defined(_WIN32)
         c.api = 1;
 #endif
+        /* (rt14q, docs/RAYTRACING.md "RT14q") ray tracing asked for with Direct3D 11 (display.backend = d3d11, no $RG_GPU_API)
+         * in the 64-bit exe: $RG_RT_AUTOVK=1 runs this session on Vulkan instead (both backends are at parity; the setting
+         * itself is not changed).  Proposal, off by default until the USER decides */
+        if (c.raytracing && c.api == 0 && !(api && *api) && sizeof(void *) == 8) {
+            const char *av = getenv("RG_RT_AUTOVK");
+            if (av && av[0] == '1') {
+                c.api = 1;
+                snprintf(g_be_notice, sizeof g_be_notice, "Ray tracing: using Vulkan for this session (Graphics API is Direct3D 11)");
+                fprintf(stderr, "rg gpu: %s ($RG_RT_AUTOVK=1)\n", g_be_notice);
+            }
+        }
         if (c.api == 1) {
             be = gpu_backend_vulkan_create(&c, c.scale, err, errcap);
             if (be) fprintf(stderr, "rg gpu: %s\n", be->name());
@@ -4873,7 +5127,13 @@ gpu_renderer *gpu_create(const gpu_config *cfg, char *err, size_t errcap)
 #endif
 #if defined(_WIN32)
     if (!be) {
-        if (c.raytracing) fprintf(stderr, "rg gpu: ray tracing needs the Vulkan backend (display.backend=vulkan); off\n");
+        if (c.raytracing) {
+            fprintf(stderr, "rg gpu: ray tracing needs the Vulkan backend (display.backend=vulkan); off\n");
+            /* (rt14q) the settings overlay says it too (it was stderr only: the menu row looked on and nothing changed) */
+            if (!g_be_notice[0])
+                snprintf(g_be_notice, sizeof g_be_notice, "Ray tracing is off: it needs Graphics API = Vulkan%s (restart after changing it)",
+                         sizeof(void *) == 8 ? "" : " and the 64-bit exe (play-x64)");
+        }
         c.raytracing = 0;
         be = gpu_backend_d3d11_create(&c, c.scale, err, errcap);
     }
@@ -5004,6 +5264,10 @@ void gpu_mem_stats(const gpu_renderer *r, FILE *f)
             (unsigned long long)r->clut_gpu_n, (unsigned long long)r->clut_dry_gpu, (unsigned long long)r->l2l_n,
             (unsigned long long)r->l2h_n, (unsigned long long)r->stats.early_reads, (unsigned long long)r->stats.downloads,
             r->stats.download_us / 1000.0);
+    upd_print(f);   /* (updedup) */
+    if (upd_fast())
+        fprintf(f, "native device upload hashes (RG_NR_UPDEDUP=%d): from the producer %llu (checked %llu, disagreeing %llu); AVX2 kernel %d\n",
+                upd_fast(), (unsigned long long)g_upre.used, (unsigned long long)g_upre.checked, (unsigned long long)g_upre.bad, nr_xxh3_avx2_ok());
     tgc_print(r, f);
     fprintf(f, "native targets: whole-target overwrites seen %llu, target loads not made %llu (of %llu + %llu made)\n",
                 (unsigned long long)r->tgt_ov_seen, (unsigned long long)r->tgt_ov_loads, (unsigned long long)r->tgt_ov_loads,
@@ -5519,6 +5783,7 @@ int gpu_set_scale(gpu_renderer *r, int scale)
     if (scale > 8) scale = 8;
     if (scale == r->scale) return r->scale;
     twins_free(r);
+    if (!getenv("RG_NR_SCALE_KEEPCACHE")) f2_caches_free(r);   /* (lane trainstn) $RG_NR_SCALE_KEEPCACHE=1: 1128a behaviour */
     if (r->gs) {
         /* every target back to the mirror, then gone: they reload from local
          * memory at the new scale on their next use */
@@ -5578,6 +5843,15 @@ void gpu_get_enhance(const gpu_renderer *r, gpu_enhance *e) { *e = r->enh; }
  * place in the GS stream.  Targets, coherence and the texture follow the same
  * rules as a batch (flush_batch); the state is the GS registers in force. */
 extern "C" const char *gpu_nr_backend_notice(void) { return g_be_notice; }
+/* (rt14q) a backend's own fallback notice (nr_vulkan.cpp: ray tracing unavailable on this device / driver); the first one stands */
+extern "C" void gpu_nr_backend_notice_set(const char *s)
+{
+    if (s && *s && !g_be_notice[0]) snprintf(g_be_notice, sizeof g_be_notice, "%s", s);
+}
+/* (rt14q) graphics.rt_char_shadows as last applied (nr_vulkan.cpp rt_cb: drop mode keeps the characters' ray-traced shadow
+ * indoors); updated by gpu_nr_rt_chars_shadow, which the plane-shadow draws ask every frame they draw */
+static int g_rt_csmode = 0;
+extern "C" int gpu_nr_rt_csmode_cur(void) { return g_rt_csmode; }
 extern "C" int gpu_nr_rt_prepose_on(gpu_renderer *r) { return r && r->be ? r->be->rt_prepose_on() : 0; }
 extern "C" void gpu_nr_rt_prepose(gpu_renderer *r, const struct gpu_nr_draw *d) { if (r && r->be && d) r->be->rt_prepose(d); }
 extern "C" int gpu_nr_rt_chars_shadow(gpu_renderer *r)
@@ -5589,6 +5863,7 @@ extern "C" int gpu_nr_rt_chars_shadow(gpu_renderer *r)
      * shadows show), 1 keep (the game's always drawn), 2 drop (never drawn while ray tracing runs: also indoors / at night,
      * where the ray-traced ones are faded out).  The backend: bit 0 rt4's condition, bit 1 ray tracing on with a TLAS */
     const int v = r->be->rt_chars_shadow(), m = r->enh.rt_char_shadows;
+    g_rt_csmode = m;   /* (rt14q) */
     return m == 1 ? 0 : m == 2 ? (v >> 1) & 1 : v & 1;
 }
 void gpu_nr_prims_begin(gpu_renderer *r) { (void)r; }   /* (no GS draw path natively) */
@@ -5877,7 +6152,7 @@ static int focus_prefilter(gpu_renderer *r, const Rt *ct, const GpuNrDraw &g)
     gp.zwrite = 0;
     gp.crov = 0;
     gp.direct = 0;   /* (a plain copy: the direct pipeline's blend terms are the composite's, not this draw's) */
-    gp.d_pass2 = gp.d_twice = 0;
+    gp.d_pass2 = gp.d_twice = gp.d_pass3 = 0;
     gp.rep = NULL;
     gp.aniso = 0;
     gp.tex_rt = ct->id;
@@ -6133,6 +6408,13 @@ static void direct_fill(gpu_renderer *r, const Key &k, const Derived &d, int hav
         g.d_cmask2 = g.cmask;
         g.d_fl2 = fl | 0x8000u | 0x10000u;   /* DR_HI | DR_HIONLY */
         g.d_dst2 = 2; g.d_op2 = 2;           /* S - Cd * (F - 1) */
+        /* the output merger clamps S = Cs * F to 1 before the blend: where Cs * F > 1 the second draw leaves
+         * 1 - Cd * (F - 1) (>= 0, so nothing was cut at 0), and a third draw adds max(Cs * F - 1, 0): the
+         * GS result clamped at 255.  (Without it a white flash at As ~0xFF drew 255 - Cd: the colours of
+         * what lies under it inverted -- the Revelation board's filled-slot flash, play-test 11-22.) */
+        g.d_pass3 = 1;
+        g.d_fl3 = (fl & ~0x8000u) | 0x10000u | 0x20000u;   /* DR_HIONLY | DR_HIADD (not DR_HI) */
+        g.d_cmask3 = g.cmask & 7u;                          /* colour only: the alpha is the second draw's */
         fl |= 0x4000u;                       /* DR_LO */
         r->im_direct_hi++;
     }
@@ -6321,6 +6603,8 @@ static int nr_draw_resolved(gpu_renderer *r, const Key &k, const Derived &d, con
     nr_fill(r, k, d, nr_draw_cur()->c[d.ctx].offset, nd, ct->id, ct->w, ct->h, ct->h_vp, zt ? zt->id : -1, g);
     g.im = iv;
     g.nim = niv;
+    g.ovd_task = g_ovd_task;   /* (lane imovd) */
+    g.ovd_cls = g_ovd_cls;
     if (iv && r->im_nruns > 0) { g.runs = r->im_runs; g.nruns = r->im_nruns; }
     if (iv && !r->im_crov && r->nr_sticky && r->im_crov_ok && ct->crov_sticky) {
         r->im_crov = 1;   /* (RG_NR_STICKY) */
@@ -7206,6 +7490,10 @@ int gpu_nr_im_submit_swap(gpu_renderer *r, const gs_vertex *v, int nprim, int ty
             for (int j = 0; j < nv; j++)
                 if ((r->direct_hi >= 1 && v[i * 3 + j].a > 0x80) || (r->direct_hi >= 2 && tx && (tfx != 0 || v[i * 3 + j].a >= 0x80))) { r->im_amax = 1; break; }
     }
+    /* (direct, factor above 1: the passes run over the whole batch, so primitives of one batch that overlap see each
+     * other's passes out of order -- e.g. the Revelation flash's sword badge comes out paler.  Routing or splitting
+     * such batches was measured 2026-11-23: these batches overlap nearly everywhere (text, HUD: ~1 run a primitive),
+     * and the ordered view cost Direct 10-14 % (Linux perfab), so they stay in the passes.) */
     if (why < 0 && d.abe && C == 0 && r->rov && (!d.need_depth || r->zrov) && !r->no_asat && !(dno && !(r->direct_keep & 64))) {
         /* blend factor As above 0x80 (vertex alpha 0xFF: the main menu's caption font, the card
          * screens' text): the GS multiplies by As / 128 > 1 ((Cs - Cd) * 255 >> 7 + Cd, brighter

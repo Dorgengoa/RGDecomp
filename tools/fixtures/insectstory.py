@@ -417,8 +417,12 @@ def cmd_run(a) -> int:
         phase("gamerec", f, str(res["gamerec_live_vs_card"]))
     drv = Driver(exe, card, out)
     state = s0
-    rc, log, state, m, d = drv.seg(state, f, TALK, TALK_LEN, "talk", shots=(TALK_LEN,))
-    f += TALK_LEN
+    talk, tlen = TALK, TALK_LEN
+    if a.talk:   # --talk "F:KEY,..": another way into the battle (lane dorginsect: a crew member's offer)
+        talk = [(int(x.split(":")[0]), x.split(":")[1]) for x in a.talk.split(",")]
+        tlen = max(TALK_LEN, talk[-1][0] + 300)
+    rc, log, state, m, d = drv.seg(state, f, talk, tlen, "talk", shots=(tlen,))
+    f += tlen
     rows = fac.status_rows(log)
     if not state or not any(r[1] == 5 for r in rows):
         res["verdict"] = f"talk: no INSECT overlay (last {rows[-1] if rows else '-'})"
@@ -647,6 +651,8 @@ def main(argv=None) -> int:
     r.add_argument("--intro-until", type=int, default=0,
                    help="with --team-delay: CROSS every 120 fields from 50 up to this (a long intro, e.g. the "
                         "first round's opening ceremony after the rank menu: --team-delay 1500 --intro-until 1250)")
+    r.add_argument("--talk", help="F:KEY,..: the talk segment's presses (fields from control + 20) "
+                   "instead of the receptionist's (e.g. a Dorgenark crew member's offer, lane dorginsect)")
     r.add_argument("--max-idle", type=int, default=40,
                    help="give up after this many decisions without a battle command page (verdict 'stuck')")
     r.add_argument("--battle-state", help="debug: start the battle loop at this team-phase state (no boot route)")

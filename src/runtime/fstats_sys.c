@@ -13,6 +13,8 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <intrin.h>
+#include <winternl.h>   /* NTSTATUS for d3dkmthk.h (lane ftime: GPU engine running time) */
+#include <d3dkmthk.h>
 
 typedef LONG(WINAPI *nqit_fn)(HANDLE, int, PVOID, ULONG, PULONG);
 
@@ -84,9 +86,65 @@ void rg_fstats_sys_refresh(void)
     CloseHandle(snap);
 }
 
+/* (lane ftime, measurement) this process's GPU engine running time, cumulative ms: the busiest node
+ * (on the RTX 3080 the 3D engine) and the sum over every node of every adapter.  The kernel's
+ * scheduler statistics (D3DKMTQueryStatistics, what Task Manager's per-process GPU columns read):
+ * busy time of the engine for this process's work, no timestamps in the command stream. */
+typedef NTSTATUS(APIENTRY *kmt_enum_fn)(D3DKMT_ENUMADAPTERS *);
+typedef NTSTATUS(APIENTRY *kmt_stat_fn)(const D3DKMT_QUERYSTATISTICS *);
+static struct {
+    int inited, nad;
+    kmt_stat_fn stat;
+    LUID luid[MAX_ENUM_ADAPTERS];
+    ULONG nodes[MAX_ENUM_ADAPTERS];
+} G;
+static void gpu_times(double *node_max, double *all)
+{
+    *node_max = *all = 0.0;
+    if (!G.inited) {
+        G.inited = 1;
+        HMODULE gdi = LoadLibraryA("gdi32.dll");
+        kmt_enum_fn en = gdi ? (kmt_enum_fn)(void (*)(void))GetProcAddress(gdi, "D3DKMTEnumAdapters") : NULL;
+        G.stat = gdi ? (kmt_stat_fn)(void (*)(void))GetProcAddress(gdi, "D3DKMTQueryStatistics") : NULL;
+        D3DKMT_ENUMADAPTERS ea;
+        memset(&ea, 0, sizeof ea);
+        if (!en || !G.stat || en(&ea) != 0)
+            return;
+        for (ULONG i = 0; i < ea.NumAdapters && G.nad < MAX_ENUM_ADAPTERS; i++) {
+            D3DKMT_QUERYSTATISTICS q;
+            memset(&q, 0, sizeof q);
+            q.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+            q.AdapterLuid = ea.Adapters[i].AdapterLuid;
+            if (G.stat(&q) != 0)
+                continue;
+            G.luid[G.nad] = q.AdapterLuid;
+            G.nodes[G.nad] = q.QueryResult.AdapterInformation.NodeCount;
+            G.nad++;
+        }
+    }
+    if (!G.stat)
+        return;
+    for (int a = 0; a < G.nad; a++)
+        for (ULONG n = 0; n < G.nodes[a] && n < 64; n++) {
+            D3DKMT_QUERYSTATISTICS q;
+            memset(&q, 0, sizeof q);
+            q.Type = D3DKMT_QUERYSTATISTICS_PROCESS_NODE;
+            q.AdapterLuid = G.luid[a];
+            q.hProcess = GetCurrentProcess();
+            q.QueryProcessNode.NodeId = n;
+            if (G.stat(&q) != 0)
+                continue;
+            /* RunningTime: 100 ns units */
+            double ms = (double)q.QueryResult.ProcessNodeInformation.RunningTime.QuadPart / 1e4;
+            *all += ms;
+            if (ms > *node_max) *node_max = ms;
+        }
+}
+
 void rg_fstats_sys_sample(rg_fstats_sys *s)
 {
     memset(s, 0, sizeof *s);
+    gpu_times(&s->gpu_ms, &s->gpu_all_ms);
     double r = cyc_rate();
     ULONG64 cyc = 0;
     if (QueryProcessCycleTime(GetCurrentProcess(), &cyc))

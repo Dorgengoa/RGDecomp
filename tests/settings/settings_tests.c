@@ -632,6 +632,27 @@ static int t_save_load(void)
     return 0;
 }
 
+/* gameplay.dorgenark_insectron (lane dorginsect): a gameplay bool, on by default, off in Original */
+static int t_dorgenark_insectron(void)
+{
+    rg_settings *s = mk();
+    char err[256];
+    int i = rg_settings_find(s, "gameplay.dorgenark_insectron");
+    CHECK(i >= 0);
+    CHECK_EQ(rg_settings_def(s, i)->type, RG_SET_BOOL);
+    CHECK(rg_settings_def(s, i)->flags & RG_SETF_GAMEPLAY);
+    CHECK_EQ(rg_settings_get_bool(s, "gameplay.dorgenark_insectron"), 1);
+    CHECK_EQ(rg_settings_apply_preset(s, "original"), 0);
+    CHECK_EQ(rg_settings_get_bool(s, "gameplay.dorgenark_insectron"), 0);
+    CHECK_EQ(rg_settings_apply_preset(s, "default"), 0);
+    CHECK_EQ(rg_settings_get_bool(s, "gameplay.dorgenark_insectron"), 1);
+    CHECK_EQ(rg_settings_parse(s, "[gameplay]\ndorgenark_insectron = false\n", "t.ini"), 0);
+    CHECK_EQ(rg_settings_get_bool(s, "gameplay.dorgenark_insectron"), 0);
+    (void)err;
+    rg_settings_destroy(s);
+    return 0;
+}
+
 static int t_core_defs(void)
 {
     rg_settings *s = mk();
@@ -3778,7 +3799,7 @@ typedef struct test { const char *name; int (*fn)(void); } test;
 static const test k_tests[] = {
     { "registry_types", t_registry_types }, { "ini_parse", t_ini_parse }, { "ini_roundtrip", t_ini_roundtrip }, { "retired_ids", t_retired_ids },
     { "presets", t_presets }, { "cmdline", t_cmdline }, { "change_tracking", t_change_tracking },
-    { "display_trial", t_display_trial }, { "save_load", t_save_load }, { "core_defs", t_core_defs },
+    { "display_trial", t_display_trial }, { "save_load", t_save_load }, { "core_defs", t_core_defs }, { "dorgenark_insectron", t_dorgenark_insectron },
     { "menu_keyboard", t_menu_keyboard }, { "menu_gamepad", t_menu_gamepad },
     { "invalid_control", t_invalid_control },
     { "binding_text", t_binding_text }, { "default_layout", t_default_layout }, { "ds2_report", t_ds2_report },

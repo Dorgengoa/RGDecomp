@@ -5,7 +5,11 @@
  * anchored as the whole window on its first frame instead of by its left corner piece (the
  * "Can't fight until the gauge refills!" box jumped 64 px left for one frame at 16:9).
  * Only widgets whose extent is centred (cluster rule); no-op at 4:3 (the layout hooks are
- * inactive).  RG_LAYOUT_WIDGET_EXTENT=0: off. */
+ * inactive).  RG_LAYOUT_WIDGET_EXTENT=0: off.
+ * (bhudwide 2026-11-30, USER play-test 1128a "ally suggestions move side to side"): each widget's
+ * root (the top of its parent chain) goes to rg_layout_widget_root, so the field / battle HUD's
+ * pop-ups (bracketed by the normal_FieldHudDraw_4f54e0 override) keep one anchor while they open,
+ * grow and scroll (docs/WIDESCREEN.md "Battle HUD pop-ups"). */
 /* rgp:protos */
 #line 1
 #include "types.h"
@@ -105,6 +109,11 @@ extern u8 D_004DB150[];
 void rg_layout_elem_begin(float x0_px, float x1_px);
 void rg_layout_elem_end(void);
 int rg_layout_active(void);
+/* (widecenter) the widget being drawn: menu content placement per widget (src/settings/rg_layout.c) */
+void rg_layout_widget_begin(const void *ctx, const void *name, int x, int y);
+void rg_layout_widget_end(void);
+void rg_layout_widget_extent(float x0, float x1);
+void rg_layout_widget_root(int root_id);
 int rg_layout_cluster_anchor(float x0, float x1, float left, float width);
 }
 #include <stdlib.h>
@@ -117,12 +126,9 @@ typedef struct RgImg {
     u16 h1C;
 } RgImg;
 /* the horizontal extent (screen pixels) of a sprite list as UiDrawSpriteMaybe_2929d0 draws it at x */
-static int rg_widget_extent(const Sprite *spr, s32 x, f32 *x0, f32 *x1)
+static int rg_widget_extent_raw(const Sprite *spr, s32 x, f32 *x0, f32 *x1)
 {
-    static int on = -1;
     int any = 0;
-    if (on < 0) { const char *e = getenv("RG_LAYOUT_WIDGET_EXTENT"); on = !(e && e[0] == '0'); }
-    if (!on || !rg_layout_active()) return 0;
     for (; spr->id != -1; spr++) {
         const RgImg *img = (const RgImg *)spr;
         s32 w = img->h4 <= 0 ? img->hC : img->h4, sx = img->h18 <= 0 ? w : img->h18;
@@ -135,6 +141,17 @@ static int rg_widget_extent(const Sprite *spr, s32 x, f32 *x0, f32 *x1)
         if (!any || b > *x1) *x1 = b;
         any = 1;
     }
+    return any;
+}
+static int rg_widget_extent(const Sprite *spr, s32 x, f32 *x0, f32 *x1)
+{
+    static int on = -1;
+    int any;
+    if (on < 0) { const char *e = getenv("RG_LAYOUT_WIDGET_EXTENT"); on = !(e && e[0] == '0'); }
+    if (!on || !rg_layout_active()) return 0;
+    any = rg_widget_extent_raw(spr, x, x0, x1);
+    /* (widedlg) the extent also tells the menu content placement which widget is one window */
+    if (any) rg_layout_widget_extent(*x0, *x1);
     /* only a centred widget nearly as wide as the screen (a message window); the party HUD's
      * widgets (a panel's pieces, the 0..397 rule over the row) keep their pieces' own rectangles:
      * widened, they changed what the HUD's first frame inherits */
@@ -165,6 +182,7 @@ void UiDrawWidgets_291910(Ctx *ctx) {
     Prim *prim;
     Text *txt;
     s32 ctxHandle;
+    s32 root;            /* (bhudwide) the widget tree's root id (rg_layout_widget_root) */
 
     gfx = GetDrawCtx_15de80();
     db = GetDrawCtxNameTable_15de40();
@@ -179,12 +197,14 @@ void UiDrawWidgets_291910(Ctx *ctx) {
         ok = 1;
         x = (s32)e->x;
         y = (s32)e->y;
+        root = e->pad0;
         for (i = 0; i < 4; i++) {
             col[i] = e->color[i];
             mul[i] = 1.0f;
         }
         if (e->parent != 0) {
             for (p = UiFindWidget_290460(ctx, e->parent); p != 0; p = p->next) {
+                root = *(u16 *)p;
                 x = (s32)((f32)x + p->x);
                 y = (s32)((f32)y + p->y);
                 for (i = 0; i < 4; i++) {
@@ -199,6 +219,8 @@ void UiDrawWidgets_291910(Ctx *ctx) {
         }
         if (col[3] <= 0.0f) goto next;
         if (!ok) goto next;
+        rg_layout_widget_begin(ctx, e->name, x, y);
+        rg_layout_widget_root(root);
         if ((ctx->cur = NameTableFindByName_159fb0(db, e->name, ctx->key)) == 0) {
             ctx->cur = NameTableFindByName_159fb0(db, e->name, -1);
         }
@@ -280,6 +302,7 @@ void UiDrawWidgets_291910(Ctx *ctx) {
             drawText = 1;
         }
     next:
+        rg_layout_widget_end();
         node = node->next;
     }
     node = ctx->list;
@@ -292,11 +315,13 @@ void UiDrawWidgets_291910(Ctx *ctx) {
         if (e->texts == 0 || e->color[3] <= 0.0f) { node = node->next; continue; }
         x = (s32)e->x;
         y = (s32)e->y;
+        root = e->pad0;
         for (i = 0; i < 4; i++) {
             col[i] = e->color[i];
         }
         if (e->parent != 0) {
             for (p = UiFindWidget_290460(ctx, e->parent); p != 0; p = p->next) {
+                root = *(u16 *)p;
                 x = (s32)((f32)x + p->x);
                 y = (s32)((f32)y + p->y);
                 for (i = 0; i < 4; i++) {
@@ -306,6 +331,8 @@ void UiDrawWidgets_291910(Ctx *ctx) {
         }
         if (col[3] <= 0.0f) goto next2;
         if (e->flags & 0x400) goto next2;
+        rg_layout_widget_begin(ctx, e->name, x, y);
+        rg_layout_widget_root(root);
         txt = (Text *)e->texts;
         TextStyleInitWithFontType_2931c0(D_004DB150, (long long)(txt->font));
         if (e->cb != 0) e->cb(0, spr, x, y, 1);
@@ -324,6 +351,7 @@ void UiDrawWidgets_291910(Ctx *ctx) {
         }
         if (e->cb != 0) e->cb(0, spr, x, y, 0);
     next2:
+        rg_layout_widget_end();
         node = node->next;
     }
 }

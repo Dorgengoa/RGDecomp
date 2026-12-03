@@ -88,7 +88,10 @@ void nr_place(float4 clip, inout VSOut o)
     // perspective-correctly
     o.pos.x = (sx - NM_WINDOW.x) * w * NM_WINDOW.z - w;
     o.pos.y = w - (sy - NM_WINDOW.y) * w * NM_WINDOW.w;
-    o.pos.z = z * (1.0 / 4294967296.0) * w;  // the targets hold Z / 2^32 (docs/GPU.md)
+    // (lane zcull) R[23].w bit 128: the depth twin's 2-unit bias toward "far" (NR_ZDSV's pos.z - 2 / 2^32) moved
+    // here, so the pixel shader outputs no depth (nr_d3d11.cpp nr_zcull_d3d11.inc, $RG_NR_ZCULL bit 8)
+    const float zsh = (asuint(R[23].w) & 128u) ? 2.0 : 0.0;
+    o.pos.z = (z - zsh) * (1.0 / 4294967296.0) * w;  // the targets hold Z / 2^32 (docs/GPU.md)
     // a vertex behind the eye (w <= 0, its triangle crosses the near plane): Z = clip.z / w is
     // meaningless there and the clamp above pinned it to 0 or the maximum, which bent the depth
     // of the whole triangle (interpolated in clip space) and its near-plane clip point; the
@@ -97,7 +100,7 @@ void nr_place(float4 clip, inout VSOut o)
     if (!(w > 0.0)) {
         float zl = clip.z;
         if (var & (NRV_ZSCALE | NRV_REFRACT | NRV_PROJ)) zl *= NM_DEPTH.x;
-        o.pos.z = zl * (1.0 / 4294967296.0);
+        o.pos.z = (zl - zsh * w) * (1.0 / 4294967296.0);
     }
     o.pos.w = w;
     o.nearf = w > 0.0 ? 0.0 : 1.0;

@@ -235,22 +235,33 @@ struct GpuNrDraw {
      *            depth write d_zwrite2 and colour mask d_cmask2 (AFAIL: the pixels failing the alpha
      *            test; blend factor above 1: the pixels with As > 0x80)
      *   d_twice: the draw is made twice (blend factor Ad on a GS alpha scale of 0x80 = 1: Ad / 255
-     *            twice = Ad / 128) */
+     *            twice = Ad / 128)
+     *   d_pass3: after d_pass2 (factor above 1), a third draw of the same pixels with cb row 1.x =
+     *            d_fl3 (DR_HIADD), blend S + Cd (src one, dst one, add), no depth write, colour mask
+     *            d_cmask3: adds back max(Cs * F - 1, 0), the part of the source term the output
+     *            merger's [0, 1] source clamp cut from d_pass2 (S - Cd * (F - 1) with S <= 1) */
     int direct;
     int d_dst, d_op, d_src, d_dst_sw, d_op_sw;
     int d_pass2, d_zwrite2, d_dst2, d_op2;
     uint32_t d_cmask2, d_fl2;
+    int d_pass3;
+    uint32_t d_cmask3, d_fl3;
     int d_twice;
     /* (lane vkdirect 2026-11-14) graphics.pipeline = direct is in force for this draw's frame (every
      * draw, meshes too; `direct` above is set only for the immediates the direct shaders draw).  The
      * Vulkan backend keeps depth targets as real depth attachments (D32) while it is set: no ordered
      * depth view.  D3D11 does not read it (its depth twin serves both modes) */
     int direct_mode;
+    /* (lane imovd) RG_NR_OVD census only: the immediate batch's game task (NULL: not set) and screen-effect class
+     * (nr_sfx.h NR_SFX_*, -1 unclassified) */
+    const char *ovd_task;
+    int ovd_cls;
 };
 
 /* GpuBackend::prof_tag categories (interpolated passes, nr_iprec.cpp) */
 enum GpuProfTag { GPT_GAME = 0, GPT_SAVE, GPT_PRE, GPT_CREATE, GPT_CLEAR, GPT_LOAD, GPT_COPY, GPT_REINT, GPT_MESH, GPT_IM,
                   GPT_RESTORE, GPT_COMPOSE_PASS, GPT_COMPOSE, GPT_N };
+enum { GPT_GTAG = 200 };   /* (lane ipass) real-frame segments: GPT_GTAG + category ($RG_IPASS_GTAG) */
 
 /* (gsm stage B) GPU_GS_IMAGE: the backend keeps the 4 MB GS local-memory image (the GS-model renderer, src/gpu
  * gpu_core.cpp: the oracle's).  The native-only device (RG_NATIVE_ONLY) has none: its store is GpuBackend::store_* */

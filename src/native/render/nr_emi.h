@@ -54,7 +54,7 @@ extern "C" int rg_png_write(const char *path, const uint32_t *rgba, uint32_t w, 
 
 namespace nremi {
 
-enum { V_SKIN = 1, V_SCROLL = 2, V_VCOL = 4, V_ZSCALE = 8, V_ENVMAP = 64, V_LIGHT = 128, V_REFRACT = 1024, V_IM = 2048, V_REFLECT = 4096 };
+enum { V_SKIN = 1, V_SCROLL = 2, V_VCOL = 4, V_ZSCALE = 8, V_ENVMAP = 64, V_LIGHT = 128, V_REFRACT = 1024, V_IM = 2048, V_REFLECT = 4096, V_UVWIDE = 0x2000 };
 
 /* the content key of w x h RGBA8 texels (FNV-1a over 32-bit words, w / h mixed in, a final avalanche) */
 static inline uint64_t emi_key(const uint32_t *px, int w, int h)
@@ -448,7 +448,7 @@ public:
         if (!im && !chr && !(var & (V_VCOL | V_LIGHT))) c.n[6]++;
         if (!im && (var & V_LIGHT)) c.n[7]++;
         if (c.last != frame) { c.frames++; c.last = frame; }
-        c.var_or |= var & 0x1FFFu;
+        c.var_or |= var & 0x7FFFu;
         c.alpha_last = ab | ((uint32_t)abe << 8);
         if (im && imv) {
             for (uint32_t i = 0; i + 2 < nvtx; i += 3) {
@@ -565,8 +565,8 @@ public:
                 lo[j] = std::min(lo[j], P[3 * i + j]); hi[j] = std::max(hi[j], P[3 * i + j]);
             }
             const int16_t *uvp = (const int16_t *)(v + 28 * i + 12);
-            UV[2 * i] = uvp[0] / 32768.0f * cb[6][0] + ((var & V_SCROLL) ? cb[6][2] : 0.0f);
-            UV[2 * i + 1] = uvp[1] / 32768.0f * cb[6][1] + ((var & V_SCROLL) ? cb[6][3] : 0.0f);
+            UV[2 * i] = uvp[0] / 32768.0f * cb[6][0] + ((var & V_SCROLL) ? cb[6][2] : 0.0f) + ((var & V_UVWIDE) ? cb[6][0] : 0.0f);   /* (rtshadow: NRV_UVWIDE) */
+            UV[2 * i + 1] = uvp[1] / 32768.0f * cb[6][1] + ((var & V_SCROLL) ? cb[6][3] : 0.0f) + ((var & V_UVWIDE) ? cb[6][1] : 0.0f);
             float m[3];
             for (int j = 0; j < 3; j++) {
                 float base = (var & V_LIGHT) ? cb[21][j] + 0.7f * cb[17][j] : cb[7][j];
